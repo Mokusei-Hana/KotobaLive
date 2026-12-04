@@ -1,0 +1,27 @@
+# Internal planning & agent configuration
+docs/
+AGENTS.md
+
+# Node / pnpm
+node_modules/
+dist/
+.pnpm-store/
+
+# Rust / Tauri
+target/
+src-tauri/target/
+
+# AI models & local databases
+*.bin
+*.gguf
+*.ggml
+*.onnx
+*.db
+*.sqlite*
+
+# Environment & editor temporary files
+.env*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
