@@ -1,0 +1,29 @@
+[package]
+name = "kotobalive"
+version = "0.1.0"
+description = "KotobaLive - AI real-time Japanese subtitle and immersive language learning desktop app"
+authors = ["KotobaLive Contributors"]
+edition = "2021"
+rust-version = "1.82"
+
+[lib]
+name = "kotobalive_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+uuid = { version = "1", features = ["v4"] }
+csv = "1"
+
+[dev-dependencies]
+tempfile = "3"
