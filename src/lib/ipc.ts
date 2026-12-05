@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type SubtitleDisplayMode =
@@ -184,6 +185,75 @@ export interface GlossaryImportResult {
   imported_entries: number;
 }
 
+export type AudioSourceMode =
+  | { mode: "system_device"; device_id?: string | null }
+  | { mode: "process_loopback"; pid: number }
+  | { mode: "microphone"; device_id?: string | null };
+
+export interface AudioCaptureCapabilities {
+  os_build: number;
+  supports_process_loopback: boolean;
+  fallback_notice: string | null;
+}
+
+export interface AudioOutputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioInputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioProcessSession {
+  pid: number;
+  process_name: string;
+  display_name: string;
+  is_active: boolean;
+}
+
+export interface AudioLevelEvent {
+  rms: number;
+  peak: number;
+}
+
+export interface AudioRuntimeStatus {
+  running: boolean;
+  active_mode: AudioSourceMode | null;
+  degraded_from_process: boolean;
+  target_label: string | null;
+  rms_level: number;
+}
+
+export interface SerializedAppError {
+  code: string;
+  message: string;
+  os_build?: number;
+  fallback_notice?: string;
+}
+
+export function parseAppError(err: unknown): SerializedAppError {
+  if (err && typeof err === "object" && "code" in err && "message" in err) {
+    const obj = err as Record<string, unknown>;
+    return {
+      code: String(obj.code),
+      message: String(obj.message),
+      os_build: typeof obj.os_build === "number" ? obj.os_build : undefined,
+      fallback_notice:
+        typeof obj.fallback_notice === "string"
+          ? obj.fallback_notice
+          : undefined,
+    };
+  }
+  return {
+    code: "UNKNOWN_ERROR",
+    message: typeof err === "string" ? err : String(err),
+  };
+}
+
 export const ipc = {
   appPing: () => invoke<AppHealthInfo>("app_ping"),
   configGet: () => invoke<AppConfig>("config_get"),
@@ -223,4 +293,28 @@ export const ipc = {
 
   overlayToggleVisibility: (visible: boolean) =>
     invoke<boolean>("overlay_toggle_visibility", { visible }),
+
+  audioGetCapabilities: () =>
+    invoke<AudioCaptureCapabilities>("audio_get_capabilities"),
+  audioListDevices: () => invoke<AudioOutputDevice[]>("audio_list_devices"),
+  audioListInputDevices: () =>
+    invoke<AudioInputDevice[]>("audio_list_input_devices"),
+  audioListProcesses: () =>
+    invoke<AudioProcessSession[]>("audio_list_processes"),
+  audioStartCapture: (
+    source: AudioSourceMode,
+    degradedFromProcess = false,
+  ) =>
+    invoke<AudioRuntimeStatus>("audio_start_capture", {
+      source,
+      degradedFromProcess,
+    }),
+  audioStopCapture: () => invoke<AudioRuntimeStatus>("audio_stop_capture"),
+  audioGetStatus: () => invoke<AudioRuntimeStatus>("audio_get_status"),
+  onAudioLevel: (handler: (event: AudioLevelEvent) => void): Promise<UnlistenFn> =>
+    listen<AudioLevelEvent>("audio:level", (e) => handler(e.payload)),
+  onAudioStatus: (
+    handler: (status: AudioRuntimeStatus) => void,
+  ): Promise<UnlistenFn> =>
+    listen<AudioRuntimeStatus>("audio:status", (e) => handler(e.payload)),
 };

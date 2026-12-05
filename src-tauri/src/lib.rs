@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod commands;
 pub mod config;
 pub mod db;
@@ -8,13 +9,16 @@ pub mod paths;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use tauri::{Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tracing::info;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
+use crate::audio::{
+    create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
+};
 use crate::config::ConfigStore;
 use crate::db::Database;
 use crate::glossary::GlossaryStore;
@@ -25,7 +29,22 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub db: Database,
     pub glossary: GlossaryStore,
+    pub audio: Arc<dyn AudioCapture>,
     _log_guard: Mutex<Option<WorkerGuard>>,
+}
+
+struct TauriAudioEventSink {
+    app: AppHandle,
+}
+
+impl AudioEventSink for TauriAudioEventSink {
+    fn on_level(&self, level: AudioLevelEvent) {
+        let _ = self.app.emit("audio:level", &level);
+    }
+
+    fn on_status(&self, status: AudioRuntimeStatus) {
+        let _ = self.app.emit("audio:status", &status);
+    }
 }
 
 fn init_logging(logs_dir: &Path) -> WorkerGuard {
@@ -55,6 +74,10 @@ pub fn run() {
             let config = Arc::new(ConfigStore::load_or_init(paths.config_file.clone())?);
             let db = Database::open(&paths.db_file)?;
             let glossary = GlossaryStore::new(db.clone());
+            let audio_sink = Arc::new(TauriAudioEventSink {
+                app: app.handle().clone(),
+            });
+            let audio = create_audio_capture(audio_sink);
 
             info!(
                 data_dir = %paths.data_dir.display(),
@@ -66,6 +89,7 @@ pub fn run() {
                 config,
                 db,
                 glossary,
+                audio,
                 _log_guard: Mutex::new(Some(log_guard)),
             });
 
@@ -74,6 +98,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { .. } = event {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        let _ = state.audio.stop_capture();
+                    }
                     window.app_handle().exit(0);
                 }
             }
@@ -93,6 +120,13 @@ pub fn run() {
             commands::glossary_export,
             commands::glossary_import,
             commands::overlay_toggle_visibility,
+            commands::audio_get_capabilities,
+            commands::audio_list_devices,
+            commands::audio_list_input_devices,
+            commands::audio_list_processes,
+            commands::audio_start_capture,
+            commands::audio_stop_capture,
+            commands::audio_get_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

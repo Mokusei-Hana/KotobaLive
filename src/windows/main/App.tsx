@@ -47,6 +47,7 @@ import type {
   ThemeMode,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
+import { AudioCapturePanel } from "./AudioCapturePanel";
 
 const FALLBACK_CONFIG: AppConfig = {
   theme: "system",
@@ -211,7 +212,7 @@ const SAMPLE_TOKENS: RubyToken[] = [
   { surface: "してた。", ruby: [{ text: "してた。" }], lookup_able: false },
 ];
 
-type PreviewTab = "accent" | "primitives" | "presets";
+type PreviewTab = "audio" | "accent" | "primitives" | "presets";
 
 export function MainApp() {
   const {
@@ -227,7 +228,7 @@ export function MainApp() {
   } = useAppStore();
 
   const [draft, setDraft] = useState<AppConfig>(FALLBACK_CONFIG);
-  const [activeTab, setActiveTab] = useState<PreviewTab>("accent");
+  const [activeTab, setActiveTab] = useState<PreviewTab>("audio");
   const [companionMode, setCompanionMode] = useState(false);
   const [selectedToken, setSelectedToken] = useState<RubyToken | null>(
     SAMPLE_TOKENS[3] ?? null,
@@ -350,6 +351,11 @@ export function MainApp() {
           onChange={setActiveTab}
           items={[
             {
+              value: "audio",
+              label: "音频捕获",
+              icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.5} />,
+            },
+            {
               value: "accent",
               label: "推色与同步",
               icon: <Palette className="h-3.5 w-3.5" strokeWidth={1.5} />,
@@ -418,6 +424,10 @@ export function MainApp() {
             </IconButton>
           </div>
         </div>
+
+        {activeTab === "audio" && (
+          <AudioCapturePanel onNotice={setNotice} />
+        )}
 
         {activeTab === "accent" && (
           <section className="flex flex-col gap-4">

@@ -1,0 +1,1846 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, ManuallyDrop};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Media::Audio::{
+    eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionState,
+    AudioSessionStateActive, AudioSessionStateExpired, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+};
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, OpenProcess,
+    QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows_core::{implement, w, Interface, Ref, BOOL, HRESULT, PCWSTR, PWSTR};
+
+use crate::audio::capabilities::{
+    detect_capabilities, ensure_process_loopback_supported, process_loopback_fallback_notice,
+    AudioCaptureCapabilities,
+};
+use crate::audio::resampler::{
+    decode_to_mono_f32, AudioInputFormat, AudioResampler, LevelAccumulator, SampleFormat,
+};
+use crate::audio::{
+    AudioCapture, AudioChunk, AudioEventSink, AudioInputDevice, AudioLevelEvent, AudioOutputDevice,
+    AudioProcessSession, AudioRuntimeStatus, AudioSourceMode, PcmSubscription,
+    PCM_CHANNEL_CAPACITY,
+};
+use crate::error::{AppError, AppResult};
+
+/// ~18Hz UI level meter cadence (within 15-20Hz budget).
+const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(55);
+/// Timeout on WaitForMultipleObjects for event-driven streams so silence resets RMS cleanly.
+const WAIT_TIMEOUT_MS: u32 = 100;
+/// Polling wait interval for pre-Win10-1703 render loopback (which lacks event callback support).
+const LEGACY_LOOPBACK_POLL_MS: u32 = 10;
+/// Minimum Windows 10 build (1703 Creators Update) supporting event-driven render loopback.
+const MIN_EVENT_DRIVEN_LOOPBACK_BUILD: u32 = 15063;
+/// 50ms WASAPI shared buffer duration (in 100ns ticks) for render/capture endpoints.
+const WASAPI_BUFFER_DURATION_HNS: i64 = 500_000;
+/// Maximum wait for ActivateAudioInterfaceAsync completion.
+const ACTIVATION_TIMEOUT_MS: u32 = 5_000;
+
+const ENDPOINT_CHANGE_NONE: u8 = 0;
+const ENDPOINT_CHANGE_DEFAULT_SWITCHED: u8 = 1;
+const ENDPOINT_CHANGE_INVALIDATED: u8 = 2;
+
+struct ComGuard {
+    initialized: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> AppResult<Self> {
+        // SAFETY: Paired with `CoUninitialize` in Drop only when initialization succeeds.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self { initialized: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self { initialized: false })
+        } else {
+            Err(AppError::AudioCapture(format!(
+                "COM initialization failed: {hr:?}"
+            )))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: Matches successful `CoInitializeEx` on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 event and process synchronization handles can be signaled/closed across threads.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    fn create_event(manual_reset: bool) -> AppResult<Self> {
+        // SAFETY: Valid parameters for unnamed Win32 event object.
+        let handle = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }
+            .map_err(|err| AppError::AudioCapture(format!("CreateEventW failed: {err}")))?;
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: Handle is owned and valid while `OwnedHandle` is alive.
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: Owned handle is closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct CoTaskMemGuard<T>(*mut T);
+
+impl<T> Drop for CoTaskMemGuard<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Memory was allocated by COM via CoTaskMemAlloc.
+            unsafe { CoTaskMemFree(Some(self.0 as *const c_void)) };
+        }
+    }
+}
+
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    fn enter_pro_audio() -> Self {
+        let mut task_index = 0u32;
+        // SAFETY: Standard MMCSS call for real-time audio threads.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }.ok();
+        Self(handle)
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: Reverts characteristics registered on this thread.
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct LoopbackActivationHandler {
+    done_event: Arc<OwnedHandle>,
+}
+
+impl IAgileObject_Impl for LoopbackActivationHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for LoopbackActivationHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows_core::Result<()> {
+        self.done_event.signal();
+        Ok(())
+    }
+}
+
+/// Watches Windows endpoint hot-unplug and default-device transitions so default
+/// loopback/microphone sources follow system switches and explicit endpoints report
+/// disconnect immediately even during silence.
+#[implement(IMMNotificationClient, IAgileObject)]
+struct EndpointNotificationClient {
+    flow: EDataFlow,
+    follow_default: bool,
+    bound_device_id: Arc<RwLock<String>>,
+    change_kind: Arc<AtomicU8>,
+    notify_event: Arc<OwnedHandle>,
+}
+
+impl IAgileObject_Impl for EndpointNotificationClient_Impl {}
+
+impl EndpointNotificationClient {
+    fn matches_bound(&self, pwstr_id: &PCWSTR) -> bool {
+        let Ok(changed_id) = (unsafe { pwstr_id.to_string() }) else {
+            return false;
+        };
+        let Ok(bound) = self.bound_device_id.read() else {
+            return false;
+        };
+        bound.eq_ignore_ascii_case(&changed_id)
+    }
+}
+
+impl IMMNotificationClient_Impl for EndpointNotificationClient_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        pwstrdeviceid: &PCWSTR,
+        dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        if dwnewstate != DEVICE_STATE_ACTIVE && self.matches_bound(pwstrdeviceid) {
+            let kind = if self.follow_default {
+                ENDPOINT_CHANGE_DEFAULT_SWITCHED
+            } else {
+                ENDPOINT_CHANGE_INVALIDATED
+            };
+            self.change_kind.store(kind, Ordering::Release);
+            self.notify_event.signal();
+        }
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        if self.matches_bound(pwstrdeviceid) {
+            let kind = if self.follow_default {
+                ENDPOINT_CHANGE_DEFAULT_SWITCHED
+            } else {
+                ENDPOINT_CHANGE_INVALIDATED
+            };
+            self.change_kind.store(kind, Ordering::Release);
+            self.notify_event.signal();
+        }
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        if !self.follow_default || flow != self.flow {
+            return Ok(());
+        }
+        let role_matches =
+            role == eConsole || (self.flow == eCapture && role == eCommunications);
+        if !role_matches {
+            return Ok(());
+        }
+        // Always wake the capture worker and let it compare the live default endpoint ID
+        // against its active `bound_device_id` to avoid A->B->A rebind race windows.
+        self.change_kind
+            .store(ENDPOINT_CHANGE_DEFAULT_SWITCHED, Ordering::Release);
+        self.notify_event.signal();
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+struct EndpointWatcher {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    bound_device_id: Arc<RwLock<String>>,
+    change_kind: Arc<AtomicU8>,
+    notify_event: Arc<OwnedHandle>,
+}
+
+impl EndpointWatcher {
+    fn register(flow: EDataFlow, follow_default: bool, initial_device_id: String) -> AppResult<Self> {
+        let enumerator = create_device_enumerator()?;
+        let bound_device_id = Arc::new(RwLock::new(initial_device_id));
+        let change_kind = Arc::new(AtomicU8::new(ENDPOINT_CHANGE_NONE));
+        let notify_event = Arc::new(OwnedHandle::create_event(false)?);
+        let client: IMMNotificationClient = EndpointNotificationClient {
+            flow,
+            follow_default,
+            bound_device_id: bound_device_id.clone(),
+            change_kind: change_kind.clone(),
+            notify_event: notify_event.clone(),
+        }
+        .into();
+
+        // SAFETY: Paired with `UnregisterEndpointNotificationCallback` in `Drop`.
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.map_err(|e| {
+            AppError::AudioCapture(format!(
+                "RegisterEndpointNotificationCallback failed: {e}"
+            ))
+        })?;
+
+        Ok(Self {
+            enumerator,
+            client,
+            bound_device_id,
+            change_kind,
+            notify_event,
+        })
+    }
+
+    fn update_bound_device(&self, new_id: String) {
+        if let Ok(mut guard) = self.bound_device_id.write() {
+            *guard = new_id;
+        }
+    }
+
+    fn take_change(&self) -> u8 {
+        self.change_kind.swap(ENDPOINT_CHANGE_NONE, Ordering::AcqRel)
+    }
+
+    fn event_handle(&self) -> HANDLE {
+        self.notify_event.raw()
+    }
+}
+
+impl Drop for EndpointWatcher {
+    fn drop(&mut self) {
+        // SAFETY: Unregisters the callback registered in `register`.
+        unsafe {
+            let _ = self
+                .enumerator
+                .UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
+struct ActiveCapture {
+    stop_flag: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+struct CaptureRegistry {
+    next_session_id: u64,
+    current_session_id: u64,
+    active: Option<ActiveCapture>,
+    /// Join handles of self-exited workers retained so the controller always joins them cleanly.
+    retired_handles: Vec<JoinHandle<()>>,
+}
+
+/// Single serialized commit point for all runtime status transitions and `audio:status`
+/// emissions. Enforces strict ordering so a retiring worker can never publish after a
+/// newer session starts or race ahead of its own startup publish.
+struct StatusCoordinator {
+    commit_lock: Mutex<()>,
+    registry: Mutex<CaptureRegistry>,
+    status: RwLock<AudioRuntimeStatus>,
+    sink: Arc<dyn AudioEventSink>,
+}
+
+impl StatusCoordinator {
+    fn new(sink: Arc<dyn AudioEventSink>) -> Self {
+        Self {
+            commit_lock: Mutex::new(()),
+            registry: Mutex::new(CaptureRegistry {
+                next_session_id: 1,
+                current_session_id: 0,
+                active: None,
+                retired_handles: Vec::new(),
+            }),
+            status: RwLock::new(AudioRuntimeStatus::default()),
+            sink,
+        }
+    }
+
+    fn allocate_session_id(&self) -> u64 {
+        let mut reg = self.registry.lock().expect("capture registry poisoned");
+        let id = reg.next_session_id;
+        reg.next_session_id += 1;
+        id
+    }
+
+    fn commit_started(
+        &self,
+        session_id: u64,
+        active: ActiveCapture,
+        runtime_status: AudioRuntimeStatus,
+    ) {
+        let _commit = self.commit_lock.lock().expect("status commit lock poisoned");
+        {
+            let mut reg = self.registry.lock().expect("capture registry poisoned");
+            reg.current_session_id = session_id;
+            reg.active = Some(active);
+        }
+        {
+            let mut st = self.status.write().expect("audio status lock poisoned");
+            *st = runtime_status.clone();
+        }
+        self.sink.on_status(runtime_status);
+    }
+
+    /// Updates `target_label` when a default-following stream rebinds to a new default device.
+    fn commit_target_rebound(&self, session_id: u64, new_label: String) {
+        let _commit = self.commit_lock.lock().expect("status commit lock poisoned");
+        let is_current = {
+            let reg = self.registry.lock().expect("capture registry poisoned");
+            reg.current_session_id == session_id
+        };
+        if !is_current {
+            return;
+        }
+        let updated = {
+            let mut st = self.status.write().expect("audio status lock poisoned");
+            if !st.running {
+                return;
+            }
+            st.target_label = Some(new_label);
+            st.clone()
+        };
+        self.sink.on_status(updated);
+    }
+
+    /// Commits an unexpected stop (target process exit or device removal) only if this
+    /// worker is still the current session, preserving its `JoinHandle` for controller cleanup.
+    fn commit_worker_interrupted(&self, session_id: u64, stop_flag: &AtomicBool, reason: &str) {
+        let _commit = self.commit_lock.lock().expect("status commit lock poisoned");
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let is_current = {
+            let mut reg = self.registry.lock().expect("capture registry poisoned");
+            if reg.current_session_id == session_id {
+                reg.current_session_id = 0;
+                if let Some(mut active) = reg.active.take() {
+                    if let Some(handle) = active.join_handle.take() {
+                        reg.retired_handles.push(handle);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if is_current {
+            let stopped = AudioRuntimeStatus::default();
+            {
+                let mut st = self.status.write().expect("audio status lock poisoned");
+                *st = stopped.clone();
+            }
+            self.sink.on_level(AudioLevelEvent {
+                rms: 0.0,
+                peak: 0.0,
+            });
+            self.sink.on_status(stopped);
+            info!(session_id, reason, "Capture interrupted and status notified");
+        }
+    }
+
+    fn detach_active_and_retired(&self) -> (Option<ActiveCapture>, Vec<JoinHandle<()>>) {
+        let _commit = self.commit_lock.lock().expect("status commit lock poisoned");
+        let mut reg = self.registry.lock().expect("capture registry poisoned");
+        reg.current_session_id = 0;
+        if let Some(session) = reg.active.as_ref() {
+            session.stop_flag.store(true, Ordering::Release);
+        }
+        let active = reg.active.take();
+        let retired = std::mem::take(&mut reg.retired_handles);
+        (active, retired)
+    }
+
+    fn commit_stopped(&self, emit_status: bool) -> AudioRuntimeStatus {
+        let _commit = self.commit_lock.lock().expect("status commit lock poisoned");
+        let next_status = AudioRuntimeStatus::default();
+        {
+            let mut st = self.status.write().expect("audio status lock poisoned");
+            *st = next_status.clone();
+        }
+        if emit_status {
+            self.sink.on_level(AudioLevelEvent {
+                rms: 0.0,
+                peak: 0.0,
+            });
+            self.sink.on_status(next_status.clone());
+        }
+        next_status
+    }
+
+    fn update_level(&self, session_id: u64, rms: f32, peak: f32) {
+        let is_current = {
+            let reg = self.registry.lock().expect("capture registry poisoned");
+            reg.current_session_id == session_id
+        };
+        if !is_current {
+            return;
+        }
+        if let Ok(mut st) = self.status.write() {
+            if st.running {
+                st.rms_level = rms;
+            }
+        }
+        self.sink.on_level(AudioLevelEvent { rms, peak });
+    }
+
+    fn current_status(&self) -> AudioRuntimeStatus {
+        self.status
+            .read()
+            .expect("audio status lock poisoned")
+            .clone()
+    }
+}
+
+pub struct WindowsWasapiCapture {
+    /// Serializes external `start_capture` / `stop_capture` operations without blocking
+    /// `status()` reads or worker-thread unexpected-exit updates.
+    op_lock: Mutex<()>,
+    coordinator: Arc<StatusCoordinator>,
+    pcm_tx: broadcast::Sender<Arc<AudioChunk>>,
+}
+
+impl WindowsWasapiCapture {
+    pub fn new(sink: Arc<dyn AudioEventSink>) -> Self {
+        let (pcm_tx, _) = broadcast::channel(PCM_CHANNEL_CAPACITY);
+        Self {
+            op_lock: Mutex::new(()),
+            coordinator: Arc::new(StatusCoordinator::new(sink)),
+            pcm_tx,
+        }
+    }
+
+    fn stop_active_unlocked(&self, emit_status: bool) -> AudioRuntimeStatus {
+        let (active, retired) = self.coordinator.detach_active_and_retired();
+
+        if let Some(mut session) = active {
+            session.stop_event.signal();
+            if let Some(handle) = session.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+        for handle in retired {
+            let _ = handle.join();
+        }
+
+        self.coordinator.commit_stopped(emit_status)
+    }
+}
+
+impl Drop for WindowsWasapiCapture {
+    fn drop(&mut self) {
+        let _ = self.stop_active_unlocked(false);
+    }
+}
+
+impl AudioCapture for WindowsWasapiCapture {
+    fn capabilities(&self) -> AudioCaptureCapabilities {
+        detect_capabilities()
+    }
+
+    fn list_output_devices(&self) -> AppResult<Vec<AudioOutputDevice>> {
+        let _com = ComGuard::init_mta()?;
+        let enumerator = create_device_enumerator()?;
+        let default_id = get_default_endpoint_id(&enumerator, eRender, eConsole);
+        let devices = enumerate_endpoints(&enumerator, eRender)?;
+        Ok(devices
+            .into_iter()
+            .map(|(id, name)| AudioOutputDevice {
+                is_default: default_id.as_deref() == Some(id.as_str()),
+                id,
+                name,
+            })
+            .collect())
+    }
+
+    fn list_input_devices(&self) -> AppResult<Vec<AudioInputDevice>> {
+        let _com = ComGuard::init_mta()?;
+        let enumerator = create_device_enumerator()?;
+        let default_id = get_default_endpoint_id(&enumerator, eCapture, eConsole)
+            .or_else(|| get_default_endpoint_id(&enumerator, eCapture, eCommunications));
+        let devices = enumerate_endpoints(&enumerator, eCapture)?;
+        Ok(devices
+            .into_iter()
+            .map(|(id, name)| AudioInputDevice {
+                is_default: default_id.as_deref() == Some(id.as_str()),
+                id,
+                name,
+            })
+            .collect())
+    }
+
+    fn list_processes(&self) -> AppResult<Vec<AudioProcessSession>> {
+        let _com = ComGuard::init_mta()?;
+        enumerate_audio_processes()
+    }
+
+    fn start_capture(
+        &self,
+        source: AudioSourceMode,
+        degraded_from_process: bool,
+    ) -> AppResult<AudioRuntimeStatus> {
+        let _op_guard = self.op_lock.lock().expect("audio op lock poisoned");
+
+        // Enforce explicit Win10 Process Loopback gate BEFORE touching any running session:
+        // never silently downgrade to whole-system loopback.
+        let caps = self.capabilities();
+        if let AudioSourceMode::ProcessLoopback { pid } = &source {
+            ensure_process_loopback_supported(&caps)?;
+            if *pid == 0 || *pid == std::process::id() {
+                return Err(AppError::ProcessLoopbackFailed {
+                    pid: *pid,
+                    reason: "无法捕获无效 PID 或 KotobaLive 自身进程的音频".to_string(),
+                    fallback_notice: process_loopback_fallback_notice(Some(caps.os_build)),
+                });
+            }
+        }
+
+        // Stop any existing capture session cleanly and reclaim retired worker handles.
+        self.stop_active_unlocked(false);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(OwnedHandle::create_event(true)?);
+        let session_id = self.coordinator.allocate_session_id();
+
+        // Two-phase handshake:
+        // 1) Worker initializes & starts WASAPI stream, sends `ack_tx(Ok(target_label))`.
+        // 2) Controller commits `running = true` & emits `audio:status` under `commit_lock`,
+        //    then releases `gate_tx` so the worker enters its capture/exit-monitoring loop.
+        // This guarantees a fast-exiting target can never emit `stopped` before `started`.
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<AppResult<String>>(1);
+        let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+
+        let worker_source = source.clone();
+        let worker_stop_flag = stop_flag.clone();
+        let worker_stop_event = stop_event.clone();
+        let worker_coordinator = self.coordinator.clone();
+        let worker_pcm_tx = self.pcm_tx.clone();
+        let os_build = caps.os_build;
+
+        let join_handle = thread::Builder::new()
+            .name(format!("kotobalive-wasapi-{session_id}"))
+            .spawn(move || {
+                capture_thread_main(
+                    session_id,
+                    os_build,
+                    worker_source,
+                    worker_stop_flag,
+                    worker_stop_event,
+                    ack_tx,
+                    gate_rx,
+                    worker_coordinator,
+                    worker_pcm_tx,
+                );
+            })
+            .map_err(|err| {
+                AppError::AudioCapture(format!("Failed to spawn audio capture thread: {err}"))
+            })?;
+
+        let target_label = match ack_rx.recv() {
+            Ok(Ok(label)) => label,
+            Ok(Err(err)) => {
+                drop(gate_tx);
+                let _ = join_handle.join();
+                let _ = self.coordinator.commit_stopped(true);
+                return Err(err);
+            }
+            Err(_) => {
+                drop(gate_tx);
+                let _ = join_handle.join();
+                let _ = self.coordinator.commit_stopped(true);
+                return Err(AppError::AudioCapture(
+                    "Audio capture thread exited before initialization completed".to_string(),
+                ));
+            }
+        };
+
+        let is_degraded =
+            degraded_from_process && matches!(source, AudioSourceMode::SystemDevice { .. });
+        let runtime_status = AudioRuntimeStatus {
+            running: true,
+            active_mode: Some(source),
+            degraded_from_process: is_degraded,
+            target_label: Some(target_label),
+            rms_level: 0.0,
+        };
+
+        self.coordinator.commit_started(
+            session_id,
+            ActiveCapture {
+                stop_flag,
+                stop_event,
+                join_handle: Some(join_handle),
+            },
+            runtime_status.clone(),
+        );
+
+        // Release worker into the live capture loop now that `running` status is published.
+        let _ = gate_tx.send(());
+        Ok(runtime_status)
+    }
+
+    fn stop_capture(&self) -> AppResult<AudioRuntimeStatus> {
+        let _op_guard = self.op_lock.lock().expect("audio op lock poisoned");
+        Ok(self.stop_active_unlocked(true))
+    }
+
+    fn status(&self) -> AudioRuntimeStatus {
+        self.coordinator.current_status()
+    }
+
+    fn subscribe_pcm(&self) -> PcmSubscription {
+        PcmSubscription::new(self.pcm_tx.subscribe())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_thread_main(
+    session_id: u64,
+    os_build: u32,
+    source: AudioSourceMode,
+    stop_flag: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
+    ack_tx: mpsc::SyncSender<AppResult<String>>,
+    gate_rx: mpsc::Receiver<()>,
+    coordinator: Arc<StatusCoordinator>,
+    pcm_tx: broadcast::Sender<Arc<AudioChunk>>,
+) {
+    let _com = match ComGuard::init_mta() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = ack_tx.send(Err(err));
+            return;
+        }
+    };
+
+    let _mmcss = MmcssGuard::enter_pro_audio();
+
+    let mut stream = match initialize_capture_stream(&source, os_build) {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = ack_tx.send(Err(err));
+            return;
+        }
+    };
+
+    let mut resampler = match AudioResampler::new(stream.input_format.sample_rate) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = ack_tx.send(Err(err));
+            return;
+        }
+    };
+
+    // SAFETY: `audio_client` is initialized and valid on this MTA thread.
+    if let Err(err) = unsafe { stream.audio_client.Start() } {
+        let app_err = match source {
+            AudioSourceMode::ProcessLoopback { pid } => AppError::ProcessLoopbackFailed {
+                pid,
+                reason: format!("启动进程音频捕获失败: {err}"),
+                fallback_notice: process_loopback_fallback_notice(Some(os_build)),
+            },
+            _ => AppError::AudioCapture(format!("IAudioClient::Start failed: {err}")),
+        };
+        let _ = ack_tx.send(Err(app_err));
+        return;
+    }
+
+    info!(
+        session_id,
+        ?source,
+        sample_rate = stream.input_format.sample_rate,
+        channels = stream.input_format.channels,
+        sample_format = ?stream.input_format.sample_format,
+        event_driven = stream.audio_event.is_some(),
+        target = %stream.target_label,
+        "WASAPI audio capture started"
+    );
+
+    if ack_tx.send(Ok(stream.target_label.clone())).is_err() {
+        unsafe {
+            let _ = stream.audio_client.Stop();
+        }
+        return;
+    }
+
+    // Wait until controller has committed `running = true` and emitted initial `audio:status`.
+    if gate_rx.recv().is_err() {
+        unsafe {
+            let _ = stream.audio_client.Stop();
+        }
+        return;
+    }
+
+    let mut mono_buf: Vec<f32> = Vec::with_capacity(2048);
+    let mut level_acc = LevelAccumulator::default();
+    let mut last_level_emit = Instant::now();
+    let mut last_audio_at = Instant::now();
+    let mut last_emitted_nonzero = false;
+    let mut last_chunk_ts_ms: i64 = 0;
+    let mut ended_reason: Option<&'static str> = None;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut wait_handles = Vec::with_capacity(4);
+        wait_handles.push(stop_event.raw()); // index 0: explicit stop
+
+        let audio_idx = stream.audio_event.as_ref().map(|ev| {
+            let idx = wait_handles.len() as u32;
+            wait_handles.push(ev.raw());
+            idx
+        });
+        let proc_idx = stream.process_handle.as_ref().map(|ph| {
+            let idx = wait_handles.len() as u32;
+            wait_handles.push(ph.raw());
+            idx
+        });
+        let notify_idx = stream.endpoint_watcher.as_ref().map(|ew| {
+            let idx = wait_handles.len() as u32;
+            wait_handles.push(ew.event_handle());
+            idx
+        });
+
+        let timeout_ms = if audio_idx.is_some() {
+            WAIT_TIMEOUT_MS
+        } else {
+            LEGACY_LOOPBACK_POLL_MS
+        };
+
+        // SAFETY: All handles in `wait_handles` stay valid for the duration of the wait.
+        let wait_result = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
+
+        if wait_result == WAIT_OBJECT_0 {
+            break;
+        }
+
+        if proc_idx.is_some_and(|idx| wait_result.0 == WAIT_OBJECT_0.0 + idx) {
+            info!(session_id, "Target process exited; stopping process loopback");
+            ended_reason = Some("target_process_exited");
+            break;
+        }
+
+        if notify_idx.is_some_and(|idx| wait_result.0 == WAIT_OBJECT_0.0 + idx) {
+            let change = stream
+                .endpoint_watcher
+                .as_ref()
+                .map_or(ENDPOINT_CHANGE_NONE, EndpointWatcher::take_change);
+            match handle_endpoint_change(
+                change,
+                session_id,
+                os_build,
+                &source,
+                &mut stream,
+                &mut resampler,
+                &coordinator,
+            ) {
+                EndpointChangeOutcome::Continue => {
+                    last_audio_at = Instant::now();
+                    continue;
+                }
+                EndpointChangeOutcome::Stop(reason) => {
+                    ended_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+
+        let should_drain =
+            audio_idx.is_some_and(|idx| wait_result.0 == WAIT_OBJECT_0.0 + idx)
+                || (audio_idx.is_none() && wait_result == WAIT_TIMEOUT);
+
+        if should_drain {
+            match drain_capture_packets(
+                &stream.capture_client,
+                &stream.input_format,
+                &mut mono_buf,
+                &mut resampler,
+                &mut level_acc,
+                &pcm_tx,
+                &mut last_chunk_ts_ms,
+            ) {
+                Ok(received_audio) => {
+                    if received_audio {
+                        last_audio_at = Instant::now();
+                    }
+                }
+                Err(hr) => {
+                    if hr == AUDCLNT_E_DEVICE_INVALIDATED && is_default_following(&source) {
+                        match handle_endpoint_change(
+                            ENDPOINT_CHANGE_DEFAULT_SWITCHED,
+                            session_id,
+                            os_build,
+                            &source,
+                            &mut stream,
+                            &mut resampler,
+                            &coordinator,
+                        ) {
+                            EndpointChangeOutcome::Continue => continue,
+                            EndpointChangeOutcome::Stop(reason) => {
+                                ended_reason = Some(reason);
+                                break;
+                            }
+                        }
+                    }
+                    if hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING {
+                        warn!(session_id, ?hr, "Audio endpoint invalidated or disconnected");
+                    } else {
+                        warn!(session_id, ?hr, "WASAPI packet read failed; stopping capture");
+                    }
+                    ended_reason = Some("device_disconnected_or_error");
+                    break;
+                }
+            }
+
+            if last_level_emit.elapsed() >= LEVEL_EMIT_INTERVAL {
+                if let Some((rms, peak)) = level_acc.take_level() {
+                    coordinator.update_level(session_id, rms, peak);
+                    last_emitted_nonzero = rms > 0.0 || peak > 0.0;
+                    last_level_emit = Instant::now();
+                } else if last_emitted_nonzero && last_audio_at.elapsed() >= Duration::from_millis(120) {
+                    coordinator.update_level(session_id, 0.0, 0.0);
+                    last_emitted_nonzero = false;
+                    last_level_emit = Instant::now();
+                }
+            }
+        } else if wait_result == WAIT_TIMEOUT {
+            // Event-driven stream silence: decay meter cleanly to zero once, then stay idle.
+            if last_emitted_nonzero && last_audio_at.elapsed() >= Duration::from_millis(120) {
+                let _ = level_acc.take_level();
+                coordinator.update_level(session_id, 0.0, 0.0);
+                last_emitted_nonzero = false;
+                last_level_emit = Instant::now();
+            }
+        } else {
+            warn!(
+                session_id,
+                wait_code = wait_result.0,
+                "Unexpected WaitForMultipleObjects result; stopping capture"
+            );
+            ended_reason = Some("wait_error");
+            break;
+        }
+    }
+
+    // SAFETY: Stop stream before COM interfaces drop on this thread.
+    unsafe {
+        let _ = stream.audio_client.Stop();
+    }
+    drop(stream);
+
+    if let Some(reason) = ended_reason {
+        coordinator.commit_worker_interrupted(session_id, &stop_flag, reason);
+    } else {
+        debug!(session_id, "WASAPI audio capture stopped cleanly");
+    }
+}
+
+enum EndpointChangeOutcome {
+    Continue,
+    Stop(&'static str),
+}
+
+fn is_default_following(source: &AudioSourceMode) -> bool {
+    match source {
+        AudioSourceMode::SystemDevice { device_id } | AudioSourceMode::Microphone { device_id } => {
+            device_id.as_deref().is_none_or(|id| id.trim().is_empty())
+        }
+        AudioSourceMode::ProcessLoopback { .. } => false,
+    }
+}
+
+fn handle_endpoint_change(
+    change: u8,
+    session_id: u64,
+    os_build: u32,
+    source: &AudioSourceMode,
+    stream: &mut InitializedStream,
+    resampler: &mut AudioResampler,
+    coordinator: &StatusCoordinator,
+) -> EndpointChangeOutcome {
+    match change {
+        ENDPOINT_CHANGE_INVALIDATED => {
+            warn!(session_id, "Bound audio endpoint removed or disabled");
+            EndpointChangeOutcome::Stop("device_removed")
+        }
+        ENDPOINT_CHANGE_DEFAULT_SWITCHED if is_default_following(source) => {
+            let (flow, is_loopback) = match source {
+                AudioSourceMode::SystemDevice { .. } => (eRender, true),
+                AudioSourceMode::Microphone { .. } => (eCapture, false),
+                AudioSourceMode::ProcessLoopback { .. } => {
+                    return EndpointChangeOutcome::Continue;
+                }
+            };
+            // Skip redundant rebind if the live default endpoint already matches our active stream.
+            if let Ok(enumerator) = create_device_enumerator() {
+                if let Some(live_default) = current_default_endpoint_id(&enumerator, flow) {
+                    if !stream.bound_device_id.is_empty()
+                        && live_default.eq_ignore_ascii_case(&stream.bound_device_id)
+                    {
+                        return EndpointChangeOutcome::Continue;
+                    }
+                }
+            }
+            // Stop old audio client before opening the newly selected default endpoint.
+            unsafe {
+                let _ = stream.audio_client.Stop();
+            }
+            match open_endpoint_audio_client(flow, None, is_loopback, os_build) {
+                Ok((audio_client, capture_client, audio_event, input_format, new_id, new_label)) => {
+                    let next_resampler = match AudioResampler::new(input_format.sample_rate) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!(session_id, %err, "Failed to rebuild resampler after default switch");
+                            return EndpointChangeOutcome::Stop("rebind_resampler_failed");
+                        }
+                    };
+                    if let Err(err) = unsafe { audio_client.Start() } {
+                        warn!(session_id, %err, "Failed to start rebound default audio endpoint");
+                        return EndpointChangeOutcome::Stop("rebind_start_failed");
+                    }
+                    stream.audio_client = audio_client;
+                    stream.capture_client = capture_client;
+                    stream.audio_event = audio_event;
+                    stream.input_format = input_format;
+                    stream.bound_device_id = new_id.clone();
+                    stream.target_label = new_label.clone();
+                    if let Some(watcher) = stream.endpoint_watcher.as_ref() {
+                        watcher.update_bound_device(new_id);
+                    }
+                    *resampler = next_resampler;
+                    info!(
+                        session_id,
+                        target = %new_label,
+                        sample_rate = input_format.sample_rate,
+                        "Rebound default audio endpoint after system change"
+                    );
+                    coordinator.commit_target_rebound(session_id, new_label);
+                    EndpointChangeOutcome::Continue
+                }
+                Err(err) => {
+                    warn!(session_id, %err, "No replacement default audio endpoint available");
+                    EndpointChangeOutcome::Stop("default_device_unavailable")
+                }
+            }
+        }
+        _ => EndpointChangeOutcome::Continue,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_capture_packets(
+    capture_client: &IAudioCaptureClient,
+    input_format: &AudioInputFormat,
+    mono_buf: &mut Vec<f32>,
+    resampler: &mut AudioResampler,
+    level_acc: &mut LevelAccumulator,
+    pcm_tx: &broadcast::Sender<Arc<AudioChunk>>,
+    last_chunk_ts_ms: &mut i64,
+) -> Result<bool, HRESULT> {
+    let mut got_any = false;
+
+    loop {
+        // SAFETY: Valid IAudioCaptureClient initialized on this thread.
+        let packet_frames = unsafe { capture_client.GetNextPacketSize() }.map_err(|e| e.code())?;
+        if packet_frames == 0 {
+            break;
+        }
+
+        let mut data_ptr = std::ptr::null_mut::<u8>();
+        let mut num_frames = 0u32;
+        let mut flags = 0u32;
+
+        // SAFETY: Paired with `ReleaseBuffer(num_frames)` below on every non-error path.
+        unsafe {
+            capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+        }
+        .map_err(|e| e.code())?;
+
+        let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+        let frame_count = num_frames as usize;
+
+        if frame_count > 0 {
+            got_any = true;
+            if is_silent {
+                mono_buf.clear();
+                mono_buf.resize(frame_count, 0.0);
+            } else {
+                let byte_len = frame_count * input_format.block_align();
+                // SAFETY: `GetBuffer` guarantees `data_ptr` is readable for `num_frames * block_align` bytes
+                // until `ReleaseBuffer` is called.
+                let raw_slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                decode_to_mono_f32(raw_slice, input_format, mono_buf);
+            }
+        } else {
+            mono_buf.clear();
+        }
+
+        // Release WASAPI buffer immediately before running resampling/broadcast.
+        // SAFETY: Matches the preceding `GetBuffer` call.
+        unsafe { capture_client.ReleaseBuffer(num_frames) }.map_err(|e| e.code())?;
+
+        if !mono_buf.is_empty() {
+            level_acc.push(mono_buf);
+            if let Err(err) = resampler.push_mono(mono_buf, |chunk_samples| {
+                let now = now_unix_ms();
+                let ts = if now <= *last_chunk_ts_ms {
+                    *last_chunk_ts_ms + 1
+                } else {
+                    now
+                };
+                *last_chunk_ts_ms = ts;
+                let _ = pcm_tx.send(Arc::new(AudioChunk {
+                    samples: chunk_samples,
+                    timestamp_ms: ts,
+                }));
+            }) {
+                warn!(%err, "Audio resampling failed on captured packet");
+            }
+        }
+    }
+
+    Ok(got_any)
+}
+
+struct InitializedStream {
+    audio_client: IAudioClient,
+    capture_client: IAudioCaptureClient,
+    audio_event: Option<OwnedHandle>,
+    process_handle: Option<OwnedHandle>,
+    endpoint_watcher: Option<EndpointWatcher>,
+    bound_device_id: String,
+    input_format: AudioInputFormat,
+    target_label: String,
+}
+
+fn initialize_capture_stream(
+    source: &AudioSourceMode,
+    os_build: u32,
+) -> AppResult<InitializedStream> {
+    match source {
+        AudioSourceMode::SystemDevice { device_id } => {
+            initialize_endpoint_stream(eRender, device_id.as_deref(), true, os_build)
+        }
+        AudioSourceMode::Microphone { device_id } => {
+            initialize_endpoint_stream(eCapture, device_id.as_deref(), false, os_build)
+        }
+        AudioSourceMode::ProcessLoopback { pid } => {
+            initialize_process_loopback_stream(*pid, os_build)
+        }
+    }
+}
+
+fn initialize_endpoint_stream(
+    flow: EDataFlow,
+    device_id: Option<&str>,
+    is_loopback: bool,
+    os_build: u32,
+) -> AppResult<InitializedStream> {
+    let follow_default = device_id.is_none_or(|id| id.trim().is_empty());
+    let (mut audio_client, mut capture_client, mut audio_event, mut input_format, mut bound_id, mut target_label) =
+        open_endpoint_audio_client(flow, device_id, is_loopback, os_build)?;
+
+    let endpoint_watcher = EndpointWatcher::register(flow, follow_default, bound_id.clone())?;
+
+    // Re-check default endpoint once after callback registration to close any A->B
+    // switch window between `open_endpoint_audio_client` and `RegisterEndpointNotificationCallback`.
+    if follow_default {
+        if let Ok(enumerator) = create_device_enumerator() {
+            if let Some(live_default) = current_default_endpoint_id(&enumerator, flow) {
+                if !bound_id.is_empty() && !live_default.eq_ignore_ascii_case(&bound_id) {
+                    let reopened = open_endpoint_audio_client(flow, None, is_loopback, os_build)?;
+                    audio_client = reopened.0;
+                    capture_client = reopened.1;
+                    audio_event = reopened.2;
+                    input_format = reopened.3;
+                    bound_id = reopened.4;
+                    target_label = reopened.5;
+                    endpoint_watcher.update_bound_device(bound_id.clone());
+                }
+            }
+        }
+    }
+
+    Ok(InitializedStream {
+        audio_client,
+        capture_client,
+        audio_event,
+        process_handle: None,
+        endpoint_watcher: Some(endpoint_watcher),
+        bound_device_id: bound_id,
+        input_format,
+        target_label,
+    })
+}
+
+type OpenedEndpoint = (
+    IAudioClient,
+    IAudioCaptureClient,
+    Option<OwnedHandle>,
+    AudioInputFormat,
+    String,
+    String,
+);
+
+fn open_endpoint_audio_client(
+    flow: EDataFlow,
+    device_id: Option<&str>,
+    is_loopback: bool,
+    os_build: u32,
+) -> AppResult<OpenedEndpoint> {
+    let enumerator = create_device_enumerator()?;
+    let device = resolve_endpoint(&enumerator, flow, device_id)?;
+    let bound_id = get_device_id(&device).unwrap_or_default();
+    let friendly_name = get_device_friendly_name(&device).unwrap_or_else(|| {
+        if is_loopback {
+            "默认输出设备".to_string()
+        } else {
+            "默认麦克风".to_string()
+        }
+    });
+
+    // SAFETY: Standard IMMDevice::Activate for IAudioClient.
+    let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+        AppError::AudioDeviceUnavailable(format!("激活音频设备「{friendly_name}」失败: {e}"))
+    })?;
+
+    // SAFETY: Mix format pointer is freed by `CoTaskMemGuard`.
+    let mix_fmt_ptr = unsafe { audio_client.GetMixFormat() }
+        .map_err(|e| AppError::AudioCapture(format!("GetMixFormat failed: {e}")))?;
+    let _fmt_guard = CoTaskMemGuard(mix_fmt_ptr);
+
+    let input_format = parse_wave_format(mix_fmt_ptr)?;
+
+    // Pre-Win10 1703 (Build < 15063) does not signal event handles for render loopback;
+    // fall back to lightweight 10ms polling only on those legacy builds.
+    let use_event_callback = !is_loopback || os_build == 0 || os_build >= MIN_EVENT_DRIVEN_LOOPBACK_BUILD;
+    let mut stream_flags = if use_event_callback {
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+    } else {
+        0
+    };
+    if is_loopback {
+        stream_flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    }
+
+    // SAFETY: `mix_fmt_ptr` is valid for the duration of `Initialize`.
+    unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            stream_flags,
+            WASAPI_BUFFER_DURATION_HNS,
+            0,
+            mix_fmt_ptr,
+            None,
+        )
+    }
+    .map_err(|e| {
+        AppError::AudioCapture(format!(
+            "初始化音频流「{friendly_name}」失败（可能被独占占用）: {e}"
+        ))
+    })?;
+
+    let audio_event = if use_event_callback {
+        let ev = OwnedHandle::create_event(false)?;
+        // SAFETY: `ev` outlives the capture stream.
+        unsafe { audio_client.SetEventHandle(ev.raw()) }
+            .map_err(|e| AppError::AudioCapture(format!("SetEventHandle failed: {e}")))?;
+        Some(ev)
+    } else {
+        None
+    };
+
+    // SAFETY: Valid initialized `IAudioClient`.
+    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
+        .map_err(|e| AppError::AudioCapture(format!("GetService<IAudioCaptureClient> failed: {e}")))?;
+
+    Ok((
+        audio_client,
+        capture_client,
+        audio_event,
+        input_format,
+        bound_id,
+        friendly_name,
+    ))
+}
+
+fn initialize_process_loopback_stream(pid: u32, os_build: u32) -> AppResult<InitializedStream> {
+    let fallback_notice = process_loopback_fallback_notice(Some(os_build));
+
+    // Open target process for synchronization so we detect process exit immediately and
+    // verify the PID is alive before activating the virtual loopback interface.
+    // SAFETY: Standard Win32 OpenProcess with SYNCHRONIZE right.
+    let proc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        .map(OwnedHandle)
+        .map_err(|e| AppError::ProcessLoopbackFailed {
+            pid,
+            reason: format!("无法打开目标进程（可能已退出或权限不足）: {e}"),
+            fallback_notice: fallback_notice.clone(),
+        })?;
+
+    // Verify process has not already exited.
+    let already_exited = unsafe { WaitForSingleObject(proc_handle.raw(), 0) } == WAIT_OBJECT_0;
+    if already_exited {
+        return Err(AppError::ProcessLoopbackFailed {
+            pid,
+            reason: "目标进程已退出".to_string(),
+            fallback_notice,
+        });
+    }
+
+    let target_label = resolve_process_label(pid);
+
+    let done_event = Arc::new(OwnedHandle::create_event(true)?);
+    let handler: IActivateAudioInterfaceCompletionHandler = LoopbackActivationHandler {
+        done_event: done_event.clone(),
+    }
+    .into();
+
+    let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+
+    // Wrap stack-allocated params in ManuallyDrop<PROPVARIANT> so Drop never calls
+    // CoTaskMemFree on our stack memory. `activation_params` stays alive past completion.
+    let prop_variant = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&mut activation_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS)
+                            .cast::<u8>(),
+                    },
+                },
+            }),
+        },
+    });
+
+    // SAFETY: `prop_variant` and `activation_params` stay valid until `done_event` completes.
+    let operation = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop_variant),
+            &handler,
+        )
+    }
+    .map_err(|e| AppError::ProcessLoopbackFailed {
+        pid,
+        reason: format!("ActivateAudioInterfaceAsync 调用失败: {e}"),
+        fallback_notice: fallback_notice.clone(),
+    })?;
+
+    let wait_res = unsafe { WaitForSingleObject(done_event.raw(), ACTIVATION_TIMEOUT_MS) };
+    if wait_res != WAIT_OBJECT_0 {
+        return Err(AppError::ProcessLoopbackFailed {
+            pid,
+            reason: "等待单应用音频回环接口激活超时".to_string(),
+            fallback_notice,
+        });
+    }
+
+    let mut activate_hr = HRESULT(0);
+    let mut activated_unknown = None;
+    // SAFETY: Operation has completed as signaled by `done_event`.
+    unsafe { operation.GetActivateResult(&mut activate_hr, &mut activated_unknown) }.map_err(
+        |e| AppError::ProcessLoopbackFailed {
+            pid,
+            reason: format!("读取进程回环激活结果失败: {e}"),
+            fallback_notice: fallback_notice.clone(),
+        },
+    )?;
+
+    activate_hr.ok().map_err(|e| AppError::ProcessLoopbackFailed {
+        pid,
+        reason: format!("进程回环激活返回错误: {e}"),
+        fallback_notice: fallback_notice.clone(),
+    })?;
+
+    let audio_client: IAudioClient = activated_unknown
+        .ok_or_else(|| AppError::ProcessLoopbackFailed {
+            pid,
+            reason: "进程回环未返回 IAudioClient 接口".to_string(),
+            fallback_notice: fallback_notice.clone(),
+        })?
+        .cast()
+        .map_err(|e| AppError::ProcessLoopbackFailed {
+            pid,
+            reason: format!("转换 IAudioClient 接口失败: {e}"),
+            fallback_notice: fallback_notice.clone(),
+        })?;
+
+    // Process Loopback virtual endpoints do not support `GetMixFormat`; callers supply
+    // a standard format directly and Windows audio engine supplies matching samples.
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+        nChannels: 2,
+        nSamplesPerSec: 48_000,
+        nAvgBytesPerSec: 48_000 * 2 * 4,
+        nBlockAlign: 2 * 4,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+
+    let audio_event = OwnedHandle::create_event(false)?;
+
+    // SAFETY: `wfx` is a valid WAVEFORMATEX structure for process loopback shared mode.
+    unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            0,
+            0,
+            &wfx,
+            None,
+        )
+    }
+    .map_err(|e| AppError::ProcessLoopbackFailed {
+        pid,
+        reason: format!("初始化进程回环 IAudioClient 失败: {e}"),
+        fallback_notice: fallback_notice.clone(),
+    })?;
+
+    // SAFETY: `audio_event` outlives the capture stream.
+    unsafe { audio_client.SetEventHandle(audio_event.raw()) }.map_err(|e| {
+        AppError::ProcessLoopbackFailed {
+            pid,
+            reason: format!("SetEventHandle 失败: {e}"),
+            fallback_notice: fallback_notice.clone(),
+        }
+    })?;
+
+    // SAFETY: `audio_client` is initialized.
+    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }.map_err(|e| {
+        AppError::ProcessLoopbackFailed {
+            pid,
+            reason: format!("GetService<IAudioCaptureClient> 失败: {e}"),
+            fallback_notice,
+        }
+    })?;
+
+    Ok(InitializedStream {
+        audio_client,
+        capture_client,
+        audio_event: Some(audio_event),
+        process_handle: Some(proc_handle),
+        endpoint_watcher: None,
+        bound_device_id: String::new(),
+        input_format: AudioInputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+        },
+        target_label,
+    })
+}
+
+fn parse_wave_format(ptr: *const WAVEFORMATEX) -> AppResult<AudioInputFormat> {
+    if ptr.is_null() {
+        return Err(AppError::AudioCapture(
+            "WASAPI returned null WAVEFORMATEX".to_string(),
+        ));
+    }
+
+    // SAFETY: Caller guarantees `ptr` points to a valid `WAVEFORMATEX` (and `WAVEFORMATEXTENSIBLE`
+    // when `wFormatTag == WAVE_FORMAT_EXTENSIBLE`).
+    let wfx = unsafe { *ptr };
+    let sample_rate = wfx.nSamplesPerSec;
+    let channels = wfx.nChannels;
+    let bits = wfx.wBitsPerSample;
+
+    let sample_format = match wfx.wFormatTag as u32 {
+        WAVE_FORMAT_IEEE_FLOAT => SampleFormat::F32,
+        WAVE_FORMAT_PCM => match bits {
+            8 => SampleFormat::U8,
+            16 => SampleFormat::I16,
+            24 => SampleFormat::I24Packed,
+            32 => SampleFormat::I32,
+            other => {
+                return Err(AppError::AudioCapture(format!(
+                    "Unsupported PCM bit depth: {other}"
+                )))
+            }
+        },
+        WAVE_FORMAT_EXTENSIBLE => {
+            let ext = unsafe { *(ptr as *const WAVEFORMATEXTENSIBLE) };
+            let sub_format = ext.SubFormat;
+            let valid_bits = unsafe { ext.Samples.wValidBitsPerSample };
+            if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                SampleFormat::F32
+            } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
+                match (bits, valid_bits) {
+                    (8, _) => SampleFormat::U8,
+                    (16, _) => SampleFormat::I16,
+                    (24, _) => SampleFormat::I24Packed,
+                    (32, 24) => SampleFormat::I24InI32,
+                    (32, _) => SampleFormat::I32,
+                    _ => {
+                        return Err(AppError::AudioCapture(format!(
+                            "Unsupported extensible PCM format: bits={bits}, valid={valid_bits}"
+                        )))
+                    }
+                }
+            } else {
+                return Err(AppError::AudioCapture(format!(
+                    "Unsupported WAVEFORMATEXTENSIBLE SubFormat: {sub_format:?}"
+                )));
+            }
+        }
+        other => {
+            return Err(AppError::AudioCapture(format!(
+                "Unsupported WAVEFORMATEX tag: {other}"
+            )))
+        }
+    };
+
+    Ok(AudioInputFormat {
+        sample_rate,
+        channels,
+        sample_format,
+    })
+}
+
+fn create_device_enumerator() -> AppResult<IMMDeviceEnumerator> {
+    // SAFETY: Standard COM activation for MMDeviceEnumerator.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| AppError::AudioCapture(format!("Failed to create MMDeviceEnumerator: {e}")))
+}
+
+fn resolve_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    device_id: Option<&str>,
+) -> AppResult<IMMDevice> {
+    if let Some(id) = device_id.filter(|s| !s.trim().is_empty()) {
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is null-terminated UTF-16.
+        return unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(|e| {
+            AppError::AudioDeviceUnavailable(format!("未找到指定的音频设备 ({id}): {e}"))
+        });
+    }
+
+    // SAFETY: Standard default endpoint query.
+    let primary = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) };
+    match primary {
+        Ok(dev) => Ok(dev),
+        Err(_) if flow == eCapture => {
+            unsafe { enumerator.GetDefaultAudioEndpoint(flow, eCommunications) }.map_err(|e| {
+                AppError::AudioDeviceUnavailable(format!("未检测到可用的默认麦克风设备: {e}"))
+            })
+        }
+        Err(e) => {
+            let kind = if flow == eRender {
+                "输出设备"
+            } else {
+                "麦克风设备"
+            };
+            Err(AppError::AudioDeviceUnavailable(format!(
+                "未检测到可用的默认{kind}: {e}"
+            )))
+        }
+    }
+}
+
+fn get_default_endpoint_id(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    role: ERole,
+) -> Option<String> {
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.ok()?;
+    get_device_id(&device).ok()
+}
+
+fn current_default_endpoint_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<String> {
+    get_default_endpoint_id(enumerator, flow, eConsole).or_else(|| {
+        if flow == eCapture {
+            get_default_endpoint_id(enumerator, flow, eCommunications)
+        } else {
+            None
+        }
+    })
+}
+
+fn enumerate_endpoints(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+) -> AppResult<Vec<(String, String)>> {
+    // SAFETY: Standard endpoint collection enumeration.
+    let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+        .map_err(|e| AppError::AudioCapture(format!("EnumAudioEndpoints failed: {e}")))?;
+    let count = unsafe { collection.GetCount() }
+        .map_err(|e| AppError::AudioCapture(format!("IMMDeviceCollection::GetCount failed: {e}")))?;
+
+    let mut result = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let Ok(device) = (unsafe { collection.Item(idx) }) else {
+            continue;
+        };
+        let Ok(id) = get_device_id(&device) else {
+            continue;
+        };
+        let name = get_device_friendly_name(&device).unwrap_or_else(|| id.clone());
+        result.push((id, name));
+    }
+    Ok(result)
+}
+
+fn get_device_id(device: &IMMDevice) -> AppResult<String> {
+    // SAFETY: `PWSTR` returned by `IMMDevice::GetId` is freed via `CoTaskMemGuard`.
+    let raw: PWSTR = unsafe { device.GetId() }
+        .map_err(|e| AppError::AudioCapture(format!("IMMDevice::GetId failed: {e}")))?;
+    let _guard = CoTaskMemGuard(raw.0);
+    unsafe { raw.to_string() }
+        .map_err(|e| AppError::AudioCapture(format!("Invalid UTF-16 device ID: {e}")))
+}
+
+fn get_device_friendly_name(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    propvariant_to_string(&prop)
+}
+
+fn propvariant_to_string(prop: &PROPVARIANT) -> Option<String> {
+    // SAFETY: Inspecting union tag before accessing `pwszVal`.
+    unsafe {
+        let inner = &prop.Anonymous.Anonymous;
+        if inner.vt == VT_LPWSTR {
+            let pwstr = inner.Anonymous.pwszVal;
+            if !pwstr.0.is_null() {
+                return pwstr.to_string().ok().filter(|s| !s.trim().is_empty());
+            }
+        }
+    }
+    None
+}
+
+fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
+    let enumerator = create_device_enumerator()?;
+    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        .map_err(|e| AppError::AudioCapture(format!("EnumAudioEndpoints failed: {e}")))?;
+    let device_count = unsafe { collection.GetCount() }.unwrap_or(0);
+
+    let self_pid = std::process::id();
+    let window_titles = collect_window_titles_by_pid();
+
+    // Merge multiple audio sessions per PID (active wins over inactive).
+    let mut by_pid: HashMap<u32, (bool, Option<String>)> = HashMap::new();
+
+    for dev_idx in 0..device_count {
+        let Ok(device) = (unsafe { collection.Item(dev_idx) }) else {
+            continue;
+        };
+        let Ok(manager): Result<IAudioSessionManager2, _> =
+            (unsafe { device.Activate(CLSCTX_ALL, None) })
+        else {
+            continue;
+        };
+        let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
+            continue;
+        };
+        let session_count = unsafe { session_enum.GetCount() }.unwrap_or(0);
+
+        for s_idx in 0..session_count {
+            let Ok(control) = (unsafe { session_enum.GetSession(s_idx) }) else {
+                continue;
+            };
+            let Ok(control2): Result<IAudioSessionControl2, _> = control.cast() else {
+                continue;
+            };
+
+            // Skip system sounds session and self/idle PIDs.
+            if unsafe { control2.IsSystemSoundsSession() } == S_OK {
+                continue;
+            }
+            let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+
+            let state: AudioSessionState = match unsafe { control.GetState() } {
+                Ok(st) => st,
+                Err(_) => continue,
+            };
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let is_active = state == AudioSessionStateActive;
+
+            let session_display = unsafe { control.GetDisplayName() }.ok().and_then(|pw| {
+                let _guard = CoTaskMemGuard(pw.0);
+                unsafe { pw.to_string() }.ok().filter(|s| {
+                    let trimmed = s.trim();
+                    !trimmed.is_empty() && !trimmed.starts_with('@')
+                })
+            });
+
+            let entry = by_pid.entry(pid).or_insert((false, None));
+            entry.0 |= is_active;
+            if entry.1.is_none() {
+                entry.1 = session_display;
+            }
+        }
+    }
+
+    let mut sessions: Vec<AudioProcessSession> = by_pid
+        .into_iter()
+        .filter_map(|(pid, (is_active, session_display))| {
+            let process_name = query_process_image_name(pid)?;
+            let display_name = window_titles
+                .get(&pid)
+                .cloned()
+                .or(session_display)
+                .unwrap_or_else(|| strip_exe_suffix(&process_name));
+            Some(AudioProcessSession {
+                pid,
+                process_name,
+                display_name,
+                is_active,
+            })
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+
+    Ok(sessions)
+}
+
+fn query_process_image_name(pid: u32) -> Option<String> {
+    let handle = OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.raw(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let file_name = Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(full);
+    Some(file_name)
+}
+
+fn resolve_process_label(pid: u32) -> String {
+    let titles = collect_window_titles_by_pid();
+    let proc_name = query_process_image_name(pid);
+    match (titles.get(&pid), proc_name) {
+        (Some(title), Some(name)) => format!("{title} ({name})"),
+        (Some(title), None) => title.clone(),
+        (None, Some(name)) => format!("{} (PID {pid})", strip_exe_suffix(&name)),
+        (None, None) => format!("PID {pid}"),
+    }
+}
+
+fn strip_exe_suffix(name: &str) -> String {
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn collect_window_titles_by_pid() -> HashMap<u32, String> {
+    let mut map: HashMap<u32, String> = HashMap::new();
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+
+        let map = &mut *(lparam.0 as *mut HashMap<u32, String>);
+        if map.contains_key(&pid) {
+            return BOOL(1);
+        }
+
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied > 0 {
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
+            if !title.is_empty() {
+                map.insert(pid, title);
+            }
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `map` pointer stays valid for the synchronous duration of `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut map as *mut _ as isize));
+    }
+    map
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

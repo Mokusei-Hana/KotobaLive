@@ -1,6 +1,10 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::audio::{
+    detect_os_info, AudioCaptureCapabilities, AudioInputDevice, AudioOutputDevice,
+    AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
+};
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::glossary::{
@@ -191,55 +195,65 @@ pub async fn overlay_toggle_visibility(app: AppHandle, visible: bool) -> AppResu
     Ok(visible)
 }
 
-#[cfg(target_os = "windows")]
-fn detect_os_info() -> (String, String, Option<u32>) {
-    #[repr(C)]
-    struct OsVersionInfoW {
-        dw_os_version_info_size: u32,
-        dw_major_version: u32,
-        dw_minor_version: u32,
-        dw_build_number: u32,
-        dw_platform_id: u32,
-        sz_csd_version: [u16; 128],
-    }
-
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
-    }
-
-    let mut info = OsVersionInfoW {
-        dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
-        dw_major_version: 0,
-        dw_minor_version: 0,
-        dw_build_number: 0,
-        dw_platform_id: 0,
-        sz_csd_version: [0; 128],
-    };
-
-    // SAFETY: `info` is validly initialized with its exact byte size per RtlGetVersion contract.
-    let status = unsafe { RtlGetVersion(&mut info) };
-    if status == 0 {
-        let name = if info.dw_major_version == 10 && info.dw_build_number >= 22000 {
-            "Windows 11"
-        } else {
-            "Windows"
-        };
-        let version = format!(
-            "{}.{}.{}",
-            info.dw_major_version, info.dw_minor_version, info.dw_build_number
-        );
-        (name.to_string(), version, Some(info.dw_build_number))
-    } else {
-        ("Windows".to_string(), "unknown".to_string(), None)
-    }
+#[tauri::command]
+pub async fn audio_get_capabilities(
+    state: State<'_, AppState>,
+) -> AppResult<AudioCaptureCapabilities> {
+    Ok(state.audio.capabilities())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn detect_os_info() -> (String, String, Option<u32>) {
-    (
-        std::env::consts::OS.to_string(),
-        std::env::consts::ARCH.to_string(),
-        None,
-    )
+#[tauri::command]
+pub async fn audio_list_devices(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<AudioOutputDevice>> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.list_output_devices())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_list_input_devices(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<AudioInputDevice>> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.list_input_devices())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_list_processes(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<AudioProcessSession>> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.list_processes())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_start_capture(
+    state: State<'_, AppState>,
+    source: AudioSourceMode,
+    degraded_from_process: Option<bool>,
+) -> AppResult<AudioRuntimeStatus> {
+    let audio = state.audio.clone();
+    let degraded = degraded_from_process.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || audio.start_capture(source, degraded))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_stop_capture(state: State<'_, AppState>) -> AppResult<AudioRuntimeStatus> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.stop_capture())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRuntimeStatus> {
+    Ok(state.audio.status())
 }
