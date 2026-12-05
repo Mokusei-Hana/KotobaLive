@@ -37,13 +37,16 @@ pub async fn config_get(state: State<'_, AppState>) -> AppResult<AppConfig> {
 
 #[tauri::command]
 pub async fn config_update(
+    app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> AppResult<AppConfig> {
     let store = state.config.clone();
-    tauri::async_runtime::spawn_blocking(move || store.update(config))
+    let updated = tauri::async_runtime::spawn_blocking(move || store.update(config))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+    let _ = app.emit("config:updated", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]

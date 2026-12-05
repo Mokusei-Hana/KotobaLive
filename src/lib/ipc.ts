@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type ThemeMode = "system" | "light" | "dark";
+export type SubtitleDisplayMode =
+  | "original_only"
+  | "translated_only"
+  | "bilingual";
 export type AsrProviderKind = "local_whisper" | "deepgram" | "openai_compat";
 export type LocalComputeBackend = "auto" | "cuda" | "vulkan" | "cpu";
 export type GlossaryFormat = "json" | "csv";
@@ -11,6 +15,13 @@ export interface AppHealthInfo {
   os_name: string;
   os_version: string;
   os_build: number | null;
+}
+
+export interface AppearanceSettings {
+  accent_preset: string;
+  accent_custom_hex: string;
+  reduced_motion: boolean;
+  onboarding_completed: boolean;
 }
 
 export interface VadSettings {
@@ -36,6 +47,14 @@ export interface AsrSettings {
   openai_compat: CloudAsrEndpoint;
 }
 
+export interface LlmProviderEndpoint {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  default_model: string;
+}
+
 export interface LlmProfileConfig {
   id: string;
   name: string;
@@ -56,6 +75,7 @@ export interface TranslationSettings {
   realtime_model: LlmProfileConfig;
   explain_model: LlmProfileConfig;
   explain_follows_realtime: boolean;
+  providers: LlmProviderEndpoint[];
 }
 
 export interface OverlaySettings {
@@ -64,8 +84,34 @@ export interface OverlaySettings {
   opacity: number;
   max_lines: number;
   show_furigana: boolean;
-  show_translation: boolean;
+  display_mode: SubtitleDisplayMode;
   click_through_locked: boolean;
+  font_family: string | null;
+  original_color: string | null;
+  translation_color: string | null;
+  use_accent_highlight: boolean;
+}
+
+export interface ScenePreset {
+  id: string;
+  name: string;
+  icon: string;
+  is_builtin: boolean;
+  preferred_audio_mode: string | null;
+  glossary_profile_id: string | null;
+  display_mode: SubtitleDisplayMode;
+  show_furigana: boolean;
+  translation_enabled: boolean;
+  overlay_opacity: number;
+  overlay_max_lines: number;
+  overlay_font_size: number;
+  lock_click_through_on_start: boolean;
+  asr_provider_override: AsrProviderKind | null;
+  source_language_override: string | null;
+  target_language_override: string | null;
+  translation_provider_override: string | null;
+  translation_model_override: string | null;
+  system_prompt_override: string | null;
 }
 
 export interface ShortcutSettings {
@@ -81,11 +127,14 @@ export interface StorageSettings {
 
 export interface AppConfig {
   theme: ThemeMode;
+  appearance: AppearanceSettings;
   asr: AsrSettings;
   translation: TranslationSettings;
   overlay: OverlaySettings;
   shortcuts: ShortcutSettings;
   storage: StorageSettings;
+  scene_presets: ScenePreset[];
+  active_scene_preset_id: string;
 }
 
 export interface GlossaryProfile {
@@ -138,14 +187,17 @@ export interface GlossaryImportResult {
 export const ipc = {
   appPing: () => invoke<AppHealthInfo>("app_ping"),
   configGet: () => invoke<AppConfig>("config_get"),
-  configUpdate: (config: AppConfig) => invoke<AppConfig>("config_update", { config }),
+  configUpdate: (config: AppConfig) =>
+    invoke<AppConfig>("config_update", { config }),
 
-  glossaryListProfiles: () => invoke<GlossaryProfile[]>("glossary_list_profiles"),
+  glossaryListProfiles: () =>
+    invoke<GlossaryProfile[]>("glossary_list_profiles"),
   glossaryCreateProfile: (input: CreateGlossaryProfileInput) =>
     invoke<GlossaryProfile>("glossary_create_profile", { input }),
   glossaryUpdateProfile: (input: UpdateGlossaryProfileInput) =>
     invoke<GlossaryProfile>("glossary_update_profile", { input }),
-  glossaryDeleteProfile: (id: string) => invoke<void>("glossary_delete_profile", { id }),
+  glossaryDeleteProfile: (id: string) =>
+    invoke<void>("glossary_delete_profile", { id }),
   glossarySetActiveProfile: (profileId: string | null) =>
     invoke<void>("glossary_set_active_profile", { profileId }),
 
@@ -153,11 +205,16 @@ export const ipc = {
     invoke<GlossaryEntry[]>("glossary_list_entries", { profileId }),
   glossaryUpsertEntry: (input: UpsertGlossaryEntryInput) =>
     invoke<GlossaryEntry>("glossary_upsert_entry", { input }),
-  glossaryDeleteEntry: (id: string) => invoke<void>("glossary_delete_entry", { id }),
+  glossaryDeleteEntry: (id: string) =>
+    invoke<void>("glossary_delete_entry", { id }),
 
   glossaryExport: (profileId: string, format: GlossaryFormat) =>
     invoke<string>("glossary_export", { profileId, format }),
-  glossaryImport: (payload: string, format: GlossaryFormat, profileId?: string | null) =>
+  glossaryImport: (
+    payload: string,
+    format: GlossaryFormat,
+    profileId?: string | null,
+  ) =>
     invoke<GlossaryImportResult>("glossary_import", {
       payload,
       format,

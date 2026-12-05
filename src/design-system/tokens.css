@@ -1,0 +1,251 @@
+/* ==========================================================================
+   KotobaLive Design System · Single Source of Truth Tokens
+   Final Approved Direction: 方案 A+C (融合双态窗) × 星幕柔和 (Starlight Soft)
+   Default Oshi Accent: shiro (纯白 / 珠白)
+   ========================================================================== */
+
+@theme {
+  --color-window: var(--bg-window);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-elevated: var(--bg-elevated);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+
+  --color-ink-primary: var(--text-primary);
+  --color-ink-secondary: var(--text-secondary);
+  --color-ink-muted: var(--text-muted);
+
+  --color-accent-solid: var(--accent-solid);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-on-solid: var(--accent-on-solid);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-strong: var(--accent-soft-strong);
+  --color-accent-border: var(--accent-border);
+  --color-accent-ring: var(--accent-ring);
+
+  --color-status-live: var(--status-live);
+  --color-status-warn: var(--status-warn);
+  --color-status-danger: var(--status-danger);
+
+  --radius-window: var(--radius-window);
+  --radius-panel: var(--radius-panel);
+  --radius-control: var(--radius-control);
+}
+
+:root {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Hiragino Sans", "Yu Gothic UI",
+    "Meiryo", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-jp: "Hiragino Sans", "Yu Gothic UI", "BIZ UDPGothic", "Meiryo",
+    "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular,
+    Consolas, monospace;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 130ms;
+  --dur-base: 170ms;
+
+  /* Starlight Soft geometry */
+  --radius-window: 14px;
+  --radius-panel: 12px;
+  --radius-control: 9px;
+  --radius-pill: 999px;
+
+  /* Light defaults (overridden by [data-mode="dark"]) */
+  --bg-window: #f6f7fc;
+  --bg-surface: #ffffff;
+  --bg-subtle: #edf0f8;
+  --bg-elevated: #ffffff;
+
+  --border-subtle: rgba(24, 28, 44, 0.085);
+  --border-strong: rgba(24, 28, 44, 0.16);
+
+  --text-primary: #181c28;
+  --text-secondary: #586077;
+  --text-muted: #828aa3;
+
+  --status-live: #249668;
+  --status-warn: #c27a1e;
+  --status-danger: #c7424d;
+
+  --shadow-window: 0 18px 44px -14px rgba(24, 30, 56, 0.14), 0 3px 10px rgba(24, 30, 56, 0.04);
+  --shadow-dock: 0 10px 26px -8px rgba(24, 30, 56, 0.12);
+  --shadow-popover: 0 16px 38px -8px rgba(24, 30, 56, 0.16);
+
+  /* Default shiro light fallback (dynamically maintained by theme.ts) */
+  --accent-solid: #2c3039;
+  --accent-hover: #1f232b;
+  --accent-on-solid: #ffffff;
+  --accent-text: #252932;
+  --accent-soft: rgba(44, 48, 57, 0.075);
+  --accent-soft-strong: rgba(44, 48, 57, 0.13);
+  --accent-border: rgba(44, 48, 57, 0.24);
+  --accent-ring: rgba(44, 48, 57, 0.3);
+  --overlay-accent: #f2f3f7;
+  --overlay-soft: rgba(242, 243, 247, 0.18);
+
+  color-scheme: light;
+}
+
+:root[data-mode="dark"] {
+  --bg-window: #10121a;
+  --bg-surface: #161924;
+  --bg-subtle: #1f2332;
+  --bg-elevated: #1b1f2d;
+
+  --border-subtle: rgba(226, 232, 252, 0.09);
+  --border-strong: rgba(226, 232, 252, 0.18);
+
+  --text-primary: #eff2fa;
+  --text-secondary: #98a0ba;
+  --text-muted: #6d7590;
+
+  --status-live: #3ac48c;
+  --status-warn: #e3a148;
+  --status-danger: #e56b75;
+
+  --shadow-window: 0 22px 50px -12px rgba(0, 0, 0, 0.64);
+  --shadow-dock: 0 12px 28px -8px rgba(0, 0, 0, 0.52);
+  --shadow-popover: 0 18px 42px -8px rgba(0, 0, 0, 0.66);
+
+  --accent-solid: #f1f2f6;
+  --accent-hover: #ffffff;
+  --accent-on-solid: #14161b;
+  --accent-text: #f3f4f8;
+  --accent-soft: rgba(241, 242, 246, 0.13);
+  --accent-soft-strong: rgba(241, 242, 246, 0.21);
+  --accent-border: rgba(241, 242, 246, 0.3);
+  --accent-ring: rgba(241, 242, 246, 0.42);
+  --overlay-accent: #f2f3f7;
+  --overlay-soft: rgba(242, 243, 247, 0.18);
+
+  color-scheme: dark;
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  background-color: var(--bg-window);
+  -webkit-font-smoothing: antialiased;
+}
+
+html.overlay-window,
+html.overlay-window body {
+  background-color: transparent;
+}
+
+::selection {
+  background: var(--accent-soft-strong);
+  color: var(--text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+.kl-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.kl-font-jp {
+  font-family: var(--font-jp);
+}
+
+.kl-font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Ruby furigana baseline discipline */
+ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+rt {
+  font-size: 0.56em;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+/* Thin desktop scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Top-edge soft fade for live subtitle stream */
+.kl-scroll-fade-top {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 18px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18px, #000 100%);
+}
+
+/* Restrained Starlight LiveDot breath */
+@keyframes kl-stage-breath {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.46;
+    transform: scale(0.88);
+  }
+}
+
+.kl-live-breath {
+  animation: kl-stage-breath 2.4s ease-in-out infinite;
+}
+
+/* Gentle 140ms popover/dialog reveal */
+@keyframes kl-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.kl-pop-in {
+  animation: kl-pop-in 140ms var(--ease-out);
+}
+
+/* Respect both OS prefers-reduced-motion and in-app reduced_motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}

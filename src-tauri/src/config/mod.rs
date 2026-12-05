@@ -7,6 +7,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_accent_preset() -> String {
+    "shiro".to_string()
+}
+
+fn default_accent_custom_hex() -> String {
+    "#E0759A".to_string()
+}
+
+fn default_active_scene_preset_id() -> String {
+    "idol_live".to_string()
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -14,6 +30,39 @@ pub enum ThemeMode {
     System,
     Light,
     Dark,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleDisplayMode {
+    OriginalOnly,
+    TranslatedOnly,
+    #[default]
+    Bilingual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    #[serde(default = "default_accent_preset")]
+    pub accent_preset: String,
+    #[serde(default = "default_accent_custom_hex")]
+    pub accent_custom_hex: String,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            accent_preset: default_accent_preset(),
+            accent_custom_hex: default_accent_custom_hex(),
+            reduced_motion: false,
+            onboarding_completed: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -97,6 +146,16 @@ impl Default for AsrSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LlmProviderEndpoint {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub default_model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LlmProfileConfig {
@@ -173,6 +232,8 @@ pub struct TranslationSettings {
     pub realtime_model: LlmProfileConfig,
     pub explain_model: LlmProfileConfig,
     pub explain_follows_realtime: bool,
+    #[serde(default)]
+    pub providers: Vec<LlmProviderEndpoint>,
 }
 
 impl Default for TranslationSettings {
@@ -183,34 +244,226 @@ impl Default for TranslationSettings {
             realtime_model: LlmProfileConfig::default_realtime(),
             explain_model: LlmProfileConfig::default_explain(),
             explain_follows_realtime: false,
+            providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct OverlaySettingsRaw {
+    font_size: u32,
+    ruby_size: u32,
+    opacity: f32,
+    max_lines: u8,
+    show_furigana: bool,
+    display_mode: Option<SubtitleDisplayMode>,
+    show_translation: Option<bool>,
+    click_through_locked: bool,
+    font_family: Option<String>,
+    original_color: Option<String>,
+    translation_color: Option<String>,
+    #[serde(default = "default_true")]
+    use_accent_highlight: bool,
+}
+
+impl Default for OverlaySettingsRaw {
+    fn default() -> Self {
+        Self {
+            font_size: 24,
+            ruby_size: 12,
+            opacity: 0.84,
+            max_lines: 2,
+            show_furigana: true,
+            display_mode: None,
+            show_translation: None,
+            click_through_locked: false,
+            font_family: None,
+            original_color: None,
+            translation_color: None,
+            use_accent_highlight: true,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "OverlaySettingsRaw")]
 pub struct OverlaySettings {
     pub font_size: u32,
     pub ruby_size: u32,
     pub opacity: f32,
-    pub max_lines: usize,
+    pub max_lines: u8,
     pub show_furigana: bool,
-    pub show_translation: bool,
+    pub display_mode: SubtitleDisplayMode,
+    #[serde(default, skip_serializing)]
+    pub show_translation: Option<bool>,
     pub click_through_locked: bool,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub original_color: Option<String>,
+    #[serde(default)]
+    pub translation_color: Option<String>,
+    #[serde(default = "default_true")]
+    pub use_accent_highlight: bool,
+}
+
+impl From<OverlaySettingsRaw> for OverlaySettings {
+    fn from(raw: OverlaySettingsRaw) -> Self {
+        let display_mode = match raw.display_mode {
+            Some(mode) => mode,
+            None => match raw.show_translation {
+                Some(false) => SubtitleDisplayMode::OriginalOnly,
+                Some(true) | None => SubtitleDisplayMode::Bilingual,
+            },
+        };
+
+        Self {
+            font_size: raw.font_size,
+            ruby_size: raw.ruby_size,
+            opacity: raw.opacity,
+            max_lines: raw.max_lines,
+            show_furigana: raw.show_furigana,
+            display_mode,
+            show_translation: None,
+            click_through_locked: raw.click_through_locked,
+            font_family: raw.font_family,
+            original_color: raw.original_color,
+            translation_color: raw.translation_color,
+            use_accent_highlight: raw.use_accent_highlight,
+        }
+    }
 }
 
 impl Default for OverlaySettings {
     fn default() -> Self {
+        Self::from(OverlaySettingsRaw::default())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScenePreset {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub is_builtin: bool,
+    pub preferred_audio_mode: Option<String>,
+    pub glossary_profile_id: Option<String>,
+    pub display_mode: SubtitleDisplayMode,
+    pub show_furigana: bool,
+    pub translation_enabled: bool,
+    pub overlay_opacity: f32,
+    pub overlay_max_lines: u8,
+    pub overlay_font_size: u32,
+    pub lock_click_through_on_start: bool,
+    #[serde(default)]
+    pub asr_provider_override: Option<AsrProviderKind>,
+    #[serde(default)]
+    pub source_language_override: Option<String>,
+    #[serde(default)]
+    pub target_language_override: Option<String>,
+    #[serde(default)]
+    pub translation_provider_override: Option<String>,
+    #[serde(default)]
+    pub translation_model_override: Option<String>,
+    #[serde(default)]
+    pub system_prompt_override: Option<String>,
+}
+
+impl Default for ScenePreset {
+    fn default() -> Self {
         Self {
-            font_size: 24,
-            ruby_size: 12,
-            opacity: 0.88,
-            max_lines: 2,
+            id: "custom".to_string(),
+            name: "自定义场景".to_string(),
+            icon: "sparkles".to_string(),
+            is_builtin: false,
+            preferred_audio_mode: Some("process".to_string()),
+            glossary_profile_id: None,
+            display_mode: SubtitleDisplayMode::Bilingual,
             show_furigana: true,
-            show_translation: true,
-            click_through_locked: false,
+            translation_enabled: true,
+            overlay_opacity: 0.84,
+            overlay_max_lines: 2,
+            overlay_font_size: 24,
+            lock_click_through_on_start: false,
+            asr_provider_override: None,
+            source_language_override: None,
+            target_language_override: None,
+            translation_provider_override: None,
+            translation_model_override: None,
+            system_prompt_override: None,
         }
     }
+}
+
+pub fn default_scene_presets() -> Vec<ScenePreset> {
+    vec![
+        ScenePreset {
+            id: "idol_live".to_string(),
+            name: "偶像直播".to_string(),
+            icon: "sparkles".to_string(),
+            is_builtin: true,
+            preferred_audio_mode: Some("process".to_string()),
+            glossary_profile_id: None,
+            display_mode: SubtitleDisplayMode::Bilingual,
+            show_furigana: true,
+            translation_enabled: true,
+            overlay_opacity: 0.84,
+            overlay_max_lines: 2,
+            overlay_font_size: 24,
+            lock_click_through_on_start: false,
+            ..ScenePreset::default()
+        },
+        ScenePreset {
+            id: "language_study".to_string(),
+            name: "语言学习".to_string(),
+            icon: "book-open".to_string(),
+            is_builtin: true,
+            preferred_audio_mode: Some("system".to_string()),
+            glossary_profile_id: None,
+            display_mode: SubtitleDisplayMode::Bilingual,
+            show_furigana: true,
+            translation_enabled: true,
+            overlay_opacity: 0.9,
+            overlay_max_lines: 3,
+            overlay_font_size: 24,
+            lock_click_through_on_start: false,
+            ..ScenePreset::default()
+        },
+        ScenePreset {
+            id: "video".to_string(),
+            name: "视频 / 番剧".to_string(),
+            icon: "tv".to_string(),
+            is_builtin: true,
+            preferred_audio_mode: Some("process".to_string()),
+            glossary_profile_id: None,
+            display_mode: SubtitleDisplayMode::Bilingual,
+            show_furigana: false,
+            translation_enabled: true,
+            overlay_opacity: 0.78,
+            overlay_max_lines: 2,
+            overlay_font_size: 22,
+            lock_click_through_on_start: false,
+            ..ScenePreset::default()
+        },
+        ScenePreset {
+            id: "game".to_string(),
+            name: "游戏游玩".to_string(),
+            icon: "gamepad-2".to_string(),
+            is_builtin: true,
+            preferred_audio_mode: Some("process".to_string()),
+            glossary_profile_id: None,
+            display_mode: SubtitleDisplayMode::TranslatedOnly,
+            show_furigana: false,
+            translation_enabled: true,
+            overlay_opacity: 0.75,
+            overlay_max_lines: 1,
+            overlay_font_size: 22,
+            lock_click_through_on_start: true,
+            ..ScenePreset::default()
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,15 +500,37 @@ impl Default for StorageSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub appearance: AppearanceSettings,
     pub asr: AsrSettings,
     pub translation: TranslationSettings,
     pub overlay: OverlaySettings,
     pub shortcuts: ShortcutSettings,
     pub storage: StorageSettings,
+    #[serde(default = "default_scene_presets")]
+    pub scene_presets: Vec<ScenePreset>,
+    #[serde(default = "default_active_scene_preset_id")]
+    pub active_scene_preset_id: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            appearance: AppearanceSettings::default(),
+            asr: AsrSettings::default(),
+            translation: TranslationSettings::default(),
+            overlay: OverlaySettings::default(),
+            shortcuts: ShortcutSettings::default(),
+            storage: StorageSettings::default(),
+            scene_presets: default_scene_presets(),
+            active_scene_preset_id: default_active_scene_preset_id(),
+        }
+    }
 }
 
 pub struct ConfigStore {
@@ -348,6 +623,84 @@ mod tests {
         assert_ne!(
             loaded_cfg.translation.realtime_model.base_url,
             loaded_cfg.translation.explain_model.base_url
+        );
+    }
+
+    #[test]
+    fn legacy_config_migrates_show_translation_to_display_mode_ssot() {
+        let dir = tempdir().expect("create temp dir");
+        let cfg_path = dir.path().join("config.json");
+
+        let legacy_json = r#"{
+            "theme": "dark",
+            "overlay": {
+                "font_size": 26,
+                "ruby_size": 13,
+                "opacity": 0.85,
+                "max_lines": 2,
+                "show_furigana": true,
+                "show_translation": false,
+                "click_through_locked": false
+            }
+        }"#;
+        fs::write(&cfg_path, legacy_json).expect("write legacy config");
+
+        let store = ConfigStore::load_or_init(cfg_path.clone()).expect("load legacy config");
+        let cfg = store.get().expect("read migrated config");
+
+        assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert_eq!(cfg.appearance.accent_preset, "shiro");
+        assert_eq!(cfg.overlay.display_mode, SubtitleDisplayMode::OriginalOnly);
+        assert_eq!(cfg.overlay.show_translation, None);
+        assert_eq!(cfg.scene_presets.len(), 4);
+        assert_eq!(cfg.active_scene_preset_id, "idol_live");
+
+        store.update(cfg).expect("persist migrated config");
+        let written = fs::read_to_string(&cfg_path).expect("read written json");
+        assert!(written.contains("\"display_mode\": \"original_only\""));
+        assert!(!written.contains("show_translation"));
+    }
+
+    #[test]
+    fn scene_preset_overrides_and_providers_roundtrip() {
+        let dir = tempdir().expect("create temp dir");
+        let cfg_path = dir.path().join("config.json");
+
+        let store = ConfigStore::load_or_init(cfg_path.clone()).expect("init config");
+        let mut cfg = store.get().expect("read default config");
+
+        cfg.appearance.accent_preset = "sakura".to_string();
+        cfg.appearance.reduced_motion = true;
+        cfg.overlay.display_mode = SubtitleDisplayMode::TranslatedOnly;
+        cfg.translation.providers.push(LlmProviderEndpoint {
+            id: "deepseek".to_string(),
+            name: "DeepSeek 官方".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: "sk-ds-demo".to_string(),
+            default_model: "deepseek-chat".to_string(),
+        });
+        if let Some(idol) = cfg.scene_presets.iter_mut().find(|p| p.id == "idol_live") {
+            idol.glossary_profile_id = Some("glossary-idol-a".to_string());
+            idol.translation_provider_override = Some("deepseek".to_string());
+            idol.translation_model_override = Some("deepseek-chat".to_string());
+            idol.target_language_override = Some("zh-CN".to_string());
+            idol.system_prompt_override = Some("自然口语化翻译偶像舞台 MC".to_string());
+        }
+
+        store.update(cfg.clone()).expect("save config");
+        let reloaded = ConfigStore::load_or_init(cfg_path).expect("reload config");
+        let loaded = reloaded.get().expect("get reloaded");
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.translation.providers.len(), 1);
+        let idol = loaded
+            .scene_presets
+            .iter()
+            .find(|p| p.id == "idol_live")
+            .expect("idol_live preset exists");
+        assert_eq!(idol.glossary_profile_id.as_deref(), Some("glossary-idol-a"));
+        assert_eq!(
+            idol.translation_provider_override.as_deref(),
+            Some("deepseek")
         );
     }
 }

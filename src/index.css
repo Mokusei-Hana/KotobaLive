@@ -1,10 +1,2 @@
 @import "tailwindcss";
-
-:root {
-  font-family: "Inter", "Noto Sans JP", "Yu Gothic UI", "Microsoft YaHei UI", sans-serif;
-}
-
-html.overlay-window,
-html.overlay-window body {
-  background: transparent;
-}
+@import "./design-system/tokens.css";

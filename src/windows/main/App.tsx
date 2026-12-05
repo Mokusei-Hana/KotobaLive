@@ -1,140 +1,257 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
-  type AppConfig,
-  type GlossaryFormat,
-  type LlmProfileConfig,
-  ipc,
+  AudioLines,
+  Bookmark,
+  Check,
+  Eye,
+  EyeOff,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Moon,
+  Palette,
+  Radio,
+  RefreshCw,
+  Sliders,
+  Sparkles,
+  Sun,
+  Volume2,
+} from "lucide-react";
+import {
+  Badge,
+  Button,
+  Collapsible,
+  Dialog,
+  EmptyState,
+  IconButton,
+  Input,
+  Kbd,
+  LiveDot,
+  OSHI_PRESETS,
+  Popover,
+  RubyText,
+  type RubyToken,
+  ScrollArea,
+  SegmentedTabs,
+  Select,
+  Switch,
+  Toast,
+  broadcastThemePreview,
+  normalizeHex,
+  useThemeSync,
+} from "@/design-system";
+import type {
+  AppConfig,
+  SubtitleDisplayMode,
+  ThemeMode,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
 
-function LlmProfileEditor({
-  title,
-  value,
-  onChange,
-}: {
-  title: string;
-  value: LlmProfileConfig;
-  onChange: (next: LlmProfileConfig) => void;
-}) {
-  return (
-    <div className="rounded-lg border border-neutral-200 p-4 dark:border-neutral-800">
-      <h3 className="mb-3 text-sm font-semibold">{title}</h3>
-      <div className="grid grid-cols-2 gap-3 text-xs">
-        <label className="flex flex-col gap-1">
-          <span className="text-neutral-500">Base URL</span>
-          <input
-            className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-            value={value.base_url}
-            onChange={(e) => onChange({ ...value, base_url: e.target.value })}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-neutral-500">Model</span>
-          <input
-            className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-            value={value.model}
-            onChange={(e) => onChange({ ...value, model: e.target.value })}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="text-neutral-500">API Key</span>
-          <input
-            type="password"
-            className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-            value={value.api_key}
-            onChange={(e) => onChange({ ...value, api_key: e.target.value })}
-            placeholder="本地模型可留空"
-          />
-        </label>
-        <div className="grid grid-cols-3 gap-2">
-          <label className="flex flex-col gap-1">
-            <span className="text-neutral-500">Temp</span>
-            <input
-              type="number"
-              step="0.1"
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              value={value.temperature}
-              onChange={(e) =>
-                onChange({ ...value, temperature: Number(e.target.value) || 0 })
-              }
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-neutral-500">Context 句数</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              value={value.context_window_sentences}
-              onChange={(e) =>
-                onChange({
-                  ...value,
-                  context_window_sentences: Math.max(0, Number(e.target.value) || 0),
-                })
-              }
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-neutral-500">Timeout(ms)</span>
-            <input
-              type="number"
-              step="1000"
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              value={value.timeout_ms}
-              onChange={(e) =>
-                onChange({ ...value, timeout_ms: Math.max(1000, Number(e.target.value) || 15000) })
-              }
-            />
-          </label>
-        </div>
-        <label className="col-span-2 flex flex-col gap-1">
-          <span className="text-neutral-500">System Prompt</span>
-          <textarea
-            rows={3}
-            className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 font-mono text-[11px] dark:border-neutral-700"
-            value={value.system_prompt}
-            onChange={(e) => onChange({ ...value, system_prompt: e.target.value })}
-          />
-        </label>
-      </div>
-    </div>
-  );
-}
+const FALLBACK_CONFIG: AppConfig = {
+  theme: "system",
+  appearance: {
+    accent_preset: "shiro",
+    accent_custom_hex: "#E0759A",
+    reduced_motion: false,
+    onboarding_completed: false,
+  },
+  asr: {
+    provider: "local_whisper",
+    local_backend: "auto",
+    local_model: "kotoba-whisper-v2-q5_0",
+    language: "ja",
+    vad: {
+      threshold: 0.5,
+      min_speech_ms: 250,
+      min_silence_ms: 450,
+      max_speech_ms: 15000,
+    },
+    deepgram: {
+      base_url: "wss://api.deepgram.com/v1/listen",
+      api_key: "",
+      model: "nova-3",
+    },
+    openai_compat: {
+      base_url: "https://api.openai.com/v1",
+      api_key: "",
+      model: "whisper-1",
+    },
+  },
+  translation: {
+    enabled: true,
+    target_language: "zh-CN",
+    realtime_model: {
+      id: "realtime-default",
+      name: "实时字幕翻译",
+      base_url: "https://api.openai.com/v1",
+      api_key: "",
+      model: "gpt-4o-mini",
+      system_prompt: "",
+      temperature: 0.2,
+      top_p: 0.95,
+      max_tokens: 256,
+      timeout_ms: 15000,
+      context_window_sentences: 4,
+    },
+    explain_model: {
+      id: "explain-default",
+      name: "AI 语境解析",
+      base_url: "https://api.openai.com/v1",
+      api_key: "",
+      model: "gpt-4o-mini",
+      system_prompt: "",
+      temperature: 0.3,
+      top_p: 0.95,
+      max_tokens: 512,
+      timeout_ms: 20000,
+      context_window_sentences: 2,
+    },
+    explain_follows_realtime: false,
+    providers: [],
+  },
+  overlay: {
+    font_size: 24,
+    ruby_size: 12,
+    opacity: 0.84,
+    max_lines: 2,
+    show_furigana: true,
+    display_mode: "bilingual",
+    click_through_locked: false,
+    font_family: null,
+    original_color: null,
+    translation_color: null,
+    use_accent_highlight: true,
+  },
+  shortcuts: {
+    toggle_overlay: "Alt+Shift+O",
+    toggle_click_through_lock: "Alt+Shift+L",
+    toggle_capture: "Alt+Shift+R",
+  },
+  storage: {
+    audio_cache_max_mb: 512,
+    retain_session_audio: true,
+  },
+  scene_presets: [
+    {
+      id: "idol_live",
+      name: "偶像直播",
+      icon: "sparkles",
+      is_builtin: true,
+      preferred_audio_mode: "process",
+      glossary_profile_id: null,
+      display_mode: "bilingual",
+      show_furigana: true,
+      translation_enabled: true,
+      overlay_opacity: 0.84,
+      overlay_max_lines: 2,
+      overlay_font_size: 24,
+      lock_click_through_on_start: false,
+      asr_provider_override: null,
+      source_language_override: null,
+      target_language_override: null,
+      translation_provider_override: null,
+      translation_model_override: null,
+      system_prompt_override: null,
+    },
+  ],
+  active_scene_preset_id: "idol_live",
+};
+
+const SAMPLE_TOKENS: RubyToken[] = [
+  {
+    surface: "もし",
+    ruby: [{ text: "もし" }],
+    lookup_able: false,
+  },
+  {
+    surface: "歌詞",
+    lemma: "歌詞",
+    reading: "かし",
+    pos: "名詞",
+    ruby: [{ text: "歌詞", reading: "かし" }],
+    lookup_able: true,
+  },
+  { surface: "を", ruby: [{ text: "を" }], lookup_able: false },
+  {
+    surface: "思い出せなかったら",
+    lemma: "思い出す",
+    reading: "おもいだす",
+    pos: "五段動詞",
+    ruby: [
+      { text: "思", reading: "おも" },
+      { text: "い" },
+      { text: "出", reading: "だ" },
+      { text: "せなかったら" },
+    ],
+    lookup_able: true,
+  },
+  {
+    surface: "どうしようって、",
+    ruby: [{ text: "どうしようって、" }],
+    lookup_able: false,
+  },
+  {
+    surface: "裏",
+    lemma: "裏",
+    reading: "うら",
+    pos: "名詞",
+    ruby: [{ text: "裏", reading: "うら" }],
+    lookup_able: true,
+  },
+  { surface: "でずっと", ruby: [{ text: "でずっと" }], lookup_able: false },
+  {
+    surface: "深呼吸",
+    lemma: "深呼吸",
+    reading: "しんこきゅう",
+    pos: "名詞・サ変",
+    ruby: [{ text: "深呼吸", reading: "しんこきゅう" }],
+    lookup_able: true,
+  },
+  { surface: "してた。", ruby: [{ text: "してた。" }], lookup_able: false },
+];
+
+type PreviewTab = "accent" | "primitives" | "presets";
 
 export function MainApp() {
   const {
     health,
     config,
     overlayVisible,
-    profiles,
-    selectedProfileId,
-    entries,
     statusMessage,
     errorMessage,
     bootstrap,
-    refreshProfiles,
-    selectProfile,
     setOverlayVisible,
     saveConfig,
     setNotice,
   } = useAppStore();
 
-  const [draftConfig, setDraftConfig] = useState<AppConfig | null>(null);
-  const [newProfileName, setNewProfileName] = useState("");
-  const [newProfileDesc, setNewProfileDesc] = useState("");
-  const [term, setTerm] = useState("");
-  const [reading, setReading] = useState("");
-  const [translation, setTranslation] = useState("");
-  const [transferFormat, setTransferFormat] = useState<GlossaryFormat>("json");
-  const [transferBuffer, setTransferBuffer] = useState("");
+  const [draft, setDraft] = useState<AppConfig>(FALLBACK_CONFIG);
+  const [activeTab, setActiveTab] = useState<PreviewTab>("accent");
+  const [companionMode, setCompanionMode] = useState(false);
+  const [selectedToken, setSelectedToken] = useState<RubyToken | null>(
+    SAMPLE_TOKENS[3] ?? null,
+  );
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [demoInput, setDemoInput] = useState("星屑パレット");
+  const [demoSource, setDemoSource] = useState("process");
+  const [saving, setSaving] = useState(false);
+
+  const handleRemoteConfig = useCallback((next: AppConfig) => {
+    setDraft(next);
+  }, []);
+
+  const { resolvedMode, palette } = useThemeSync(
+    { theme: draft.theme, appearance: draft.appearance },
+    handleRemoteConfig,
+  );
 
   useEffect(() => {
     void bootstrap();
     const unlistenPromise = listen<boolean>("overlay:visibility", (event) => {
       useAppStore.setState({ overlayVisible: event.payload });
-    });
+    }).catch(() => () => {});
     return () => {
       void unlistenPromise.then((unlisten) => unlisten());
     };
@@ -142,352 +259,552 @@ export function MainApp() {
 
   useEffect(() => {
     if (config) {
-      setDraftConfig(config);
+      setDraft(config);
     }
   }, [config]);
 
-  const handleCreateProfile = async () => {
-    if (!newProfileName.trim()) return;
-    try {
-      const created = await ipc.glossaryCreateProfile({
-        name: newProfileName,
-        description: newProfileDesc,
-      });
-      setNewProfileName("");
-      setNewProfileDesc("");
-      await refreshProfiles(created.id);
-      setNotice(`已创建场景「${created.name}」`);
-    } catch (err) {
-      setNotice(null, String(err));
+  const updateAndSyncConfig = async (next: AppConfig, persistNow = true) => {
+    setDraft(next);
+    broadcastThemePreview({
+      theme: next.theme,
+      appearance: next.appearance,
+    });
+    if (persistNow && config) {
+      setSaving(true);
+      try {
+        await saveConfig(next);
+      } finally {
+        setSaving(false);
+      }
     }
   };
 
-  const handleAddEntry = async () => {
-    if (!selectedProfileId || !term.trim() || !translation.trim()) return;
-    try {
-      await ipc.glossaryUpsertEntry({
-        profile_id: selectedProfileId,
-        term,
-        reading: reading || null,
-        translation,
-        enabled: true,
-      });
-      setTerm("");
-      setReading("");
-      setTranslation("");
-      await selectProfile(selectedProfileId);
-      setNotice("已添加术语条目");
-    } catch (err) {
-      setNotice(null, String(err));
-    }
-  };
-
-  const handleExport = async () => {
-    if (!selectedProfileId) return;
-    try {
-      const text = await ipc.glossaryExport(selectedProfileId, transferFormat);
-      setTransferBuffer(text);
-      setNotice(`已导出 ${transferFormat.toUpperCase()}`);
-    } catch (err) {
-      setNotice(null, String(err));
-    }
-  };
-
-  const handleImport = async () => {
-    if (!transferBuffer.trim()) return;
-    try {
-      const result = await ipc.glossaryImport(
-        transferBuffer,
-        transferFormat,
-        transferFormat === "csv" ? selectedProfileId : null,
-      );
-      await refreshProfiles(result.profile.id);
-      setNotice(
-        `已导入 ${result.imported_entries} 条术语至「${result.profile.name}」`,
-      );
-    } catch (err) {
-      setNotice(null, String(err));
-    }
-  };
+  if (companionMode) {
+    return (
+      <div className="flex min-h-screen items-start justify-center bg-[var(--bg-window)] p-4">
+        <div className="flex w-full max-w-3xl flex-wrap items-center justify-between gap-3 rounded-[var(--radius-window)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-[var(--shadow-window)]">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <Button variant="primary" size="sm">
+              <LiveDot active />
+              <span>伴随态预览</span>
+            </Button>
+            <Badge tone="accent">
+              {draft.scene_presets.find(
+                (p) => p.id === draft.active_scene_preset_id,
+              )?.name ?? "偶像直播"}
+            </Badge>
+            <div className="min-w-0 flex-1 truncate border-l border-[var(--border-subtle)] pl-2.5 text-xs text-[var(--text-secondary)]">
+              方案 A+C 融合双态窗 · 一键收折与展开
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              active={overlayVisible}
+              leftIcon={
+                overlayVisible ? (
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
+                )
+              }
+              onClick={() => void setOverlayVisible(!overlayVisible)}
+            >
+              悬浮窗
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              active
+              leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              onClick={() => setCompanionMode(false)}
+            >
+              展开主窗
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <main className="mx-auto flex max-w-5xl flex-col gap-5 p-6">
-      <header className="flex items-center justify-between border-b border-neutral-200 pb-4 dark:border-neutral-800">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">
-            KotobaLive · T01 基建连通性验证台
-          </h1>
-          <p className="mt-1 text-xs text-neutral-500">
-            {health
-              ? `v${health.version} · ${health.os_name} (${health.os_version}) · 数据目录: ${health.app_data_dir}`
-              : "正在连接 Tauri 后端..."}
-          </p>
+    <div className="flex min-h-screen flex-col bg-[var(--bg-window)] text-[var(--text-primary)]">
+      {/* Top Capsule Navigation Bar (方案 A+C · 无侧栏) */}
+      <header className="sticky top-0 z-30 grid h-[50px] grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-window)] px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-solid)] text-[var(--accent-on-solid)]">
+            <AudioLines className="h-3.5 w-3.5" strokeWidth={1.7} />
+          </span>
+          <span className="text-[13.5px] font-semibold tracking-tight">
+            KotobaLive
+          </span>
+          <LiveDot active />
+          <Badge tone="neutral" className="hidden sm:inline-flex">
+            T02 Design System
+          </Badge>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            className="rounded-md border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
-            onClick={() => void bootstrap()}
+
+        <SegmentedTabs<PreviewTab>
+          aria-label="Design System 验证分组"
+          value={activeTab}
+          onChange={setActiveTab}
+          items={[
+            {
+              value: "accent",
+              label: "推色与同步",
+              icon: <Palette className="h-3.5 w-3.5" strokeWidth={1.5} />,
+            },
+            {
+              value: "primitives",
+              label: "组件原语",
+              icon: <Sliders className="h-3.5 w-3.5" strokeWidth={1.5} />,
+            },
+            {
+              value: "presets",
+              label: "场景契约",
+              icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              badge: draft.scene_presets.length,
+            },
+          ]}
+        />
+
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            leftIcon={<Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            onClick={() => setCompanionMode(true)}
           >
-            Ping / 刷新
-          </button>
-          <button
-            type="button"
-            className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-900 dark:hover:bg-neutral-300"
+            收折为伴随条
+          </Button>
+          <Button
+            size="sm"
+            variant={overlayVisible ? "secondary" : "primary"}
+            active={overlayVisible}
+            leftIcon={
+              overlayVisible ? (
+                <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )
+            }
             onClick={() => void setOverlayVisible(!overlayVisible)}
           >
             {overlayVisible ? "隐藏悬浮窗" : "显示悬浮窗"}
-          </button>
+          </Button>
         </div>
       </header>
 
-      {(statusMessage || errorMessage) && (
-        <div
-          className={`rounded-md px-3 py-2 text-xs ${
-            errorMessage
-              ? "bg-red-500/10 text-red-600 dark:text-red-400"
-              : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-          }`}
-        >
-          {errorMessage ?? statusMessage}
+      <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-4 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+          <span>
+            方案 A+C（融合双态窗） × 星幕柔和 ·{" "}
+            {health
+              ? `v${health.version} · ${health.os_name} (${health.os_version})`
+              : "浏览器预览模式"}
+          </span>
+          <div className="flex items-center gap-2">
+            <Badge tone="live">
+              按钮 {palette.solidContrast.toFixed(1)}:1 · 文字{" "}
+              {palette.textContrast.toFixed(1)}:1
+            </Badge>
+            <IconButton
+              aria-label="刷新后端状态"
+              size="sm"
+              subtle
+              onClick={() => void bootstrap()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+          </div>
         </div>
-      )}
 
-      {draftConfig && (
-        <section className="flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">双 LLM 独立模型配置（config.json）</h2>
-            <div className="flex items-center gap-3 text-xs">
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={draftConfig.translation.explain_follows_realtime}
-                  onChange={(e) =>
-                    setDraftConfig({
-                      ...draftConfig,
-                      translation: {
-                        ...draftConfig.translation,
-                        explain_follows_realtime: e.target.checked,
-                      },
+        {activeTab === "accent" && (
+          <section className="flex flex-col gap-4">
+            <div className="flex flex-col gap-4 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">主题模式与推色护栏</h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    当前生效：{resolvedMode === "dark" ? "深色" : "浅色"} ·{" "}
+                    {palette.guardrailNote}（实时同步至悬浮窗）
+                  </p>
+                </div>
+                <SegmentedTabs<ThemeMode>
+                  aria-label="主题模式"
+                  variant="control"
+                  value={draft.theme}
+                  onChange={(theme) =>
+                    void updateAndSyncConfig({ ...draft, theme })
+                  }
+                  items={[
+                    {
+                      value: "system",
+                      label: "跟随系统",
+                      icon: (
+                        <Monitor className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      ),
+                    },
+                    {
+                      value: "light",
+                      label: "浅色",
+                      icon: <Sun className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                    },
+                    {
+                      value: "dark",
+                      label: "深色",
+                      icon: <Moon className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                    },
+                  ]}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {OSHI_PRESETS.map((preset) => {
+                  const isActive = draft.appearance.accent_preset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        void updateAndSyncConfig({
+                          ...draft,
+                          appearance: {
+                            ...draft.appearance,
+                            accent_preset: preset.id,
+                          },
+                        })
+                      }
+                      className={`inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-[background-color,border-color,color] duration-[130ms] cursor-pointer ${
+                        isActive
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-window)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span
+                        className="h-3 w-3 rounded-full border border-black/20 dark:border-white/25"
+                        style={{ backgroundColor: preset.hex }}
+                      />
+                      <span>{preset.name}</span>
+                      {isActive && (
+                        <Check className="h-3 w-3" strokeWidth={1.8} />
+                      )}
+                    </button>
+                  );
+                })}
+
+                <label
+                  className={`inline-flex h-8 items-center gap-2 rounded-full border px-2.5 text-xs ${
+                    draft.appearance.accent_preset === "custom"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-window)]"
+                  }`}
+                >
+                  <input
+                    type="color"
+                    aria-label="自定义推色取色器"
+                    value={normalizeHex(draft.appearance.accent_custom_hex)}
+                    onChange={(e) =>
+                      void updateAndSyncConfig(
+                        {
+                          ...draft,
+                          appearance: {
+                            ...draft.appearance,
+                            accent_preset: "custom",
+                            accent_custom_hex: normalizeHex(e.target.value),
+                          },
+                        },
+                        false,
+                      )
+                    }
+                    className="h-4 w-4 cursor-pointer rounded-full border-0 bg-transparent p-0"
+                  />
+                  <span className="kl-font-mono text-[11.5px]">
+                    {normalizeHex(draft.appearance.accent_custom_hex)}
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
+                <Switch
+                  checked={draft.appearance.reduced_motion}
+                  onChange={(reduced_motion) =>
+                    void updateAndSyncConfig({
+                      ...draft,
+                      appearance: { ...draft.appearance, reduced_motion },
                     })
                   }
+                  label="减弱动画效果"
+                  description="与系统 prefers-reduced-motion 联动，静止 LiveDot 呼吸与过渡"
                 />
-                <span>AI 解析复用实时翻译连接</span>
-              </label>
-              <button
-                type="button"
-                className="rounded-md bg-neutral-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-900"
-                onClick={() => void saveConfig(draftConfig)}
-              >
-                保存配置
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <LlmProfileEditor
-              title="角色 1：实时字幕翻译模型 (realtime_model)"
-              value={draftConfig.translation.realtime_model}
-              onChange={(realtime_model) =>
-                setDraftConfig({
-                  ...draftConfig,
-                  translation: { ...draftConfig.translation, realtime_model },
-                })
-              }
-            />
-            <LlmProfileEditor
-              title="角色 2：AI 语境解析模型 (explain_model)"
-              value={draftConfig.translation.explain_model}
-              onChange={(explain_model) =>
-                setDraftConfig({
-                  ...draftConfig,
-                  translation: { ...draftConfig.translation, explain_model },
-                })
-              }
-            />
-          </div>
-        </section>
-      )}
-
-      <section className="grid grid-cols-1 gap-4 rounded-lg border border-neutral-200 p-4 md:grid-cols-3 dark:border-neutral-800">
-        <div className="flex flex-col gap-3">
-          <h2 className="text-sm font-semibold">术语表场景 (SQLite)</h2>
-          <div className="flex flex-col gap-2 text-xs">
-            <input
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              placeholder="新建场景名称（如 游戏A）"
-              value={newProfileName}
-              onChange={(e) => setNewProfileName(e.target.value)}
-            />
-            <input
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              placeholder="场景说明（可选）"
-              value={newProfileDesc}
-              onChange={(e) => setNewProfileDesc(e.target.value)}
-            />
-            <button
-              type="button"
-              className="rounded border border-neutral-300 px-2 py-1.5 hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
-              onClick={() => void handleCreateProfile()}
-            >
-              创建场景
-            </button>
-          </div>
-
-          <div className="flex flex-col gap-1.5 text-xs">
-            {profiles.map((p) => (
-              <div
-                key={p.id}
-                className={`flex items-center justify-between rounded border px-2.5 py-2 ${
-                  selectedProfileId === p.id
-                    ? "border-neutral-900 dark:border-neutral-200"
-                    : "border-neutral-200 dark:border-neutral-800"
-                }`}
-              >
-                <button
-                  type="button"
-                  className="text-left font-medium"
-                  onClick={() => void selectProfile(p.id)}
+                <Button
+                  variant="primary"
+                  loading={saving}
+                  onClick={() => void updateAndSyncConfig(draft, true)}
                 >
-                  {p.name} {p.is_active ? "· 活跃" : ""}
-                </button>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    className="text-[11px] text-neutral-500 underline"
-                    onClick={async () => {
-                      await ipc.glossarySetActiveProfile(p.is_active ? null : p.id);
-                      await refreshProfiles(p.id);
-                    }}
-                  >
-                    {p.is_active ? "停用" : "激活"}
-                  </button>
-                  <button
-                    type="button"
-                    className="text-[11px] text-red-500 underline"
-                    onClick={async () => {
-                      await ipc.glossaryDeleteProfile(p.id);
-                      await refreshProfiles(null);
-                    }}
-                  >
-                    删除
-                  </button>
-                </div>
+                  保存并同步悬浮窗
+                </Button>
               </div>
-            ))}
-          </div>
-        </div>
+            </div>
 
-        <div className="flex flex-col gap-3 md:col-span-2">
-          <h2 className="text-sm font-semibold">术语条目与导入导出</h2>
-          <div className="grid grid-cols-4 gap-2 text-xs">
-            <input
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              placeholder="日文原文"
-              value={term}
-              onChange={(e) => setTerm(e.target.value)}
-            />
-            <input
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              placeholder="假名读音（可选）"
-              value={reading}
-              onChange={(e) => setReading(e.target.value)}
-            />
-            <input
-              className="rounded border border-neutral-300 bg-transparent px-2 py-1.5 dark:border-neutral-700"
-              placeholder="中文译名"
-              value={translation}
-              onChange={(e) => setTranslation(e.target.value)}
-            />
-            <button
-              type="button"
-              disabled={!selectedProfileId}
-              className="rounded bg-neutral-900 px-2 py-1.5 text-white disabled:opacity-40 dark:bg-neutral-100 dark:text-neutral-900"
-              onClick={() => void handleAddEntry()}
-            >
-              添加条目
-            </button>
-          </div>
+            <div className="flex flex-col gap-3 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">
+                    RubyText 假名对齐与悬浮窗模式联动
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    点击任意可查词（如「思い出せなかったら」「深呼吸」）验证点词高亮与原型提示
+                  </p>
+                </div>
+                <SegmentedTabs<SubtitleDisplayMode>
+                  aria-label="字幕显示模式"
+                  variant="control"
+                  value={draft.overlay.display_mode}
+                  onChange={(display_mode) =>
+                    void updateAndSyncConfig({
+                      ...draft,
+                      overlay: { ...draft.overlay, display_mode },
+                    })
+                  }
+                  items={[
+                    { value: "bilingual", label: "双语" },
+                    { value: "original_only", label: "仅原文" },
+                    { value: "translated_only", label: "仅译文" },
+                  ]}
+                />
+              </div>
 
-          <div className="max-h-36 overflow-auto rounded border border-neutral-200 text-xs dark:border-neutral-800">
-            {entries.length === 0 ? (
-              <p className="p-3 text-neutral-500">当前场景暂无术语条目</p>
-            ) : (
-              entries.map((e) => (
-                <div
-                  key={e.id}
-                  className="flex items-center justify-between border-b border-neutral-100 px-3 py-1.5 last:border-b-0 dark:border-neutral-800"
-                >
-                  <span>
-                    <strong>{e.term}</strong>
-                    {e.reading ? ` (${e.reading})` : ""} → {e.translation}
+              <ScrollArea
+                fadeTop
+                className="max-h-36 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-window)] p-3.5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex flex-col gap-1">
+                    {draft.overlay.display_mode !== "translated_only" && (
+                      <div className="text-[16px] font-medium">
+                        <RubyText
+                          tokens={SAMPLE_TOKENS}
+                          showFurigana={draft.overlay.show_furigana}
+                          selectedSurface={selectedToken?.surface ?? null}
+                          onTokenClick={(token) => setSelectedToken(token)}
+                        />
+                      </div>
+                    )}
+                    {draft.overlay.display_mode !== "original_only" && (
+                      <p className="text-[13px] text-[var(--text-secondary)]">
+                        一直在后台深呼吸，想着万一忘词了该怎么办。
+                      </p>
+                    )}
+                  </div>
+                  <Switch
+                    checked={draft.overlay.show_furigana}
+                    onChange={(show_furigana) =>
+                      void updateAndSyncConfig({
+                        ...draft,
+                        overlay: { ...draft.overlay, show_furigana },
+                      })
+                    }
+                    label="假名"
+                  />
+                </div>
+              </ScrollArea>
+
+              {selectedToken && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
+                  <span className="text-[var(--text-secondary)]">
+                    已选词条：
+                    <strong className="ml-1 text-[var(--accent-text)]">
+                      {selectedToken.lemma ?? selectedToken.surface}
+                    </strong>
+                    {selectedToken.reading ? `（${selectedToken.reading}）` : ""}
+                    {selectedToken.pos ? ` · ${selectedToken.pos}` : ""}
                   </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="text-[11px] underline"
-                      onClick={async () => {
-                        await ipc.glossaryUpsertEntry({
-                          ...e,
-                          enabled: !e.enabled,
-                        });
-                        if (selectedProfileId) await selectProfile(selectedProfileId);
-                      }}
+                  <div className="flex items-center gap-1.5">
+                    <Kbd>{draft.shortcuts.toggle_click_through_lock}</Kbd>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      leftIcon={
+                        <Bookmark className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      }
+                      onClick={() =>
+                        setNotice(
+                          `已验证收藏反馈：${selectedToken.lemma ?? selectedToken.surface}`,
+                        )
+                      }
                     >
-                      {e.enabled ? "已启用" : "已禁用"}
-                    </button>
-                    <button
-                      type="button"
-                      className="text-[11px] text-red-500 underline"
-                      onClick={async () => {
-                        await ipc.glossaryDeleteEntry(e.id);
-                        if (selectedProfileId) await selectProfile(selectedProfileId);
-                      }}
-                    >
-                      删除
-                    </button>
+                      收藏生词
+                    </Button>
                   </div>
                 </div>
-              ))
-            )}
-          </div>
-
-          <div className="flex flex-col gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <select
-                className="rounded border border-neutral-300 bg-transparent px-2 py-1 dark:border-neutral-700"
-                value={transferFormat}
-                onChange={(e) => setTransferFormat(e.target.value as GlossaryFormat)}
-              >
-                <option value="json">JSON</option>
-                <option value="csv">CSV</option>
-              </select>
-              <button
-                type="button"
-                disabled={!selectedProfileId}
-                className="rounded border border-neutral-300 px-2.5 py-1 disabled:opacity-40 dark:border-neutral-700"
-                onClick={() => void handleExport()}
-              >
-                导出当前场景
-              </button>
-              <button
-                type="button"
-                className="rounded border border-neutral-300 px-2.5 py-1 dark:border-neutral-700"
-                onClick={() => void handleImport()}
-              >
-                从文本框导入
-              </button>
+              )}
             </div>
-            <textarea
-              rows={3}
-              className="rounded border border-neutral-300 bg-transparent p-2 font-mono text-[11px] dark:border-neutral-700"
-              placeholder="导出结果或待导入的 JSON / CSV 文本..."
-              value={transferBuffer}
-              onChange={(e) => setTransferBuffer(e.target.value)}
+          </section>
+        )}
+
+        {activeTab === "primitives" && (
+          <section className="flex flex-col gap-4">
+            <div className="grid grid-cols-1 gap-3 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:grid-cols-2">
+              <Input
+                label="术语表名称（Input 原语）"
+                value={demoInput}
+                onChange={(e) => setDemoInput(e.target.value)}
+                placeholder="输入偶像团或作品名"
+              />
+              <Select
+                label="音频捕获源（Select 原语）"
+                value={demoSource}
+                onChange={(e) => setDemoSource(e.target.value)}
+                options={[
+                  { value: "process", label: "单应用进程回环 · Chrome" },
+                  { value: "system", label: "整机系统音频回环" },
+                  { value: "microphone", label: "麦克风输入" },
+                ]}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <Button variant="primary">Primary 按钮</Button>
+              <Button variant="secondary">Secondary 按钮</Button>
+              <Button variant="ghost">Ghost 按钮</Button>
+              <Button variant="danger">Danger 按钮</Button>
+              <IconButton aria-label="音频示例" subtle>
+                <Volume2 className="h-4 w-4" strokeWidth={1.5} />
+              </IconButton>
+
+              <Popover
+                open={popoverOpen}
+                onClose={() => setPopoverOpen(false)}
+                trigger={
+                  <Button
+                    variant="secondary"
+                    active={popoverOpen}
+                    onClick={() => setPopoverOpen((v) => !v)}
+                  >
+                    打开 Popover
+                  </Button>
+                }
+              >
+                <div className="flex flex-col gap-1.5 text-xs">
+                  <strong className="text-[var(--text-primary)]">
+                    点词浮层原语（140ms 轻位移）
+                  </strong>
+                  <p className="text-[var(--text-secondary)]">
+                    支持 Esc 键与外部点击自动收起，后续 T10 直接复用。
+                  </p>
+                </div>
+              </Popover>
+
+              <Button variant="secondary" onClick={() => setDialogOpen(true)}>
+                打开 Dialog
+              </Button>
+              <Kbd>Alt+Shift+O</Kbd>
+            </div>
+
+            <Collapsible
+              title="进阶参数折叠区（Collapsible 原语）"
+              subtitle="默认收起，保持主界面清爽克制"
+              badge={<Badge tone="accent">可选覆盖</Badge>}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                <span>
+                  VAD 阈值：{draft.asr.vad.threshold} · 上下文句数：
+                  {draft.translation.realtime_model.context_window_sentences}
+                </span>
+                <Badge tone="warn">仅展示配置契约</Badge>
+              </div>
+            </Collapsible>
+
+            <EmptyState
+              icon={<Radio className="h-4 w-4" strokeWidth={1.5} />}
+              title="尚未开始实时字幕捕获（EmptyState 原语）"
+              description="T13 将把此处替换为完整的实时会话工作台、三源控制坞与预设/术语管理中心。"
             />
-          </div>
-        </div>
-      </section>
-    </main>
+          </section>
+        )}
+
+        {activeTab === "presets" && (
+          <section className="flex flex-col gap-3 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+            <h2 className="text-sm font-semibold">
+              内置场景预设（AppConfig.scene_presets）
+            </h2>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {draft.scene_presets.map((preset) => {
+                const active = draft.active_scene_preset_id === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      void updateAndSyncConfig({
+                        ...draft,
+                        active_scene_preset_id: preset.id,
+                        overlay: {
+                          ...draft.overlay,
+                          display_mode: preset.display_mode,
+                          show_furigana: preset.show_furigana,
+                          opacity: preset.overlay_opacity,
+                        },
+                      })
+                    }
+                    className={`flex flex-col items-start gap-1 rounded-[var(--radius-control)] border p-3 text-left transition-[border-color,background-color] duration-[130ms] cursor-pointer ${
+                      active
+                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-window)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span className="text-[13px] font-semibold">
+                        {preset.name}
+                      </span>
+                      <Badge tone={active ? "accent" : "neutral"}>
+                        {preset.display_mode}
+                      </Badge>
+                    </div>
+                    <span className="kl-tabular text-xs text-[var(--text-secondary)]">
+                      透明 {Math.round(preset.overlay_opacity * 100)}% ·{" "}
+                      {preset.overlay_max_lines} 行 · 假名
+                      {preset.show_furigana ? "开启" : "关闭"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </main>
+
+      <Dialog
+        open={dialogOpen}
+        onClose={() => setDialogOpen(false)}
+        title="Dialog 原语验证"
+        description="供 Win10 降级知情确认、删除二次确认等保护焦点场景使用。"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDialogOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setDialogOpen(false);
+                setNotice("已确认 Dialog 交互");
+              }}
+            >
+              确认
+            </Button>
+          </>
+        }
+      >
+        所有颜色、圆角、阴影与焦点环均由单一数据源 tokens.css 与 OKLCH 推色引擎驱动。
+      </Dialog>
+
+      <Toast
+        message={errorMessage ?? statusMessage}
+        tone={errorMessage ? "danger" : "success"}
+        onDismiss={() => setNotice(null, null)}
+      />
+    </div>
   );
 }

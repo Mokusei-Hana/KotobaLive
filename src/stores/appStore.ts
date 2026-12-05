@@ -43,6 +43,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   errorMessage: null,
 
   bootstrap: async () => {
+    if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
     try {
       const [health, config, profiles] = await Promise.all([
         ipc.appPing(),
