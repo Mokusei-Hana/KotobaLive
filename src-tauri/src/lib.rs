@@ -19,7 +19,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::asr::{
-    ActiveBackendInfo, AsrEventSink, AsrOutputEvent, AsrService, ModelDownloadProgressEvent,
+    ActiveBackendInfo, AsrConnectionStatusEvent, AsrEventSink, AsrManager, AsrOutputEvent,
+    ModelDownloadProgressEvent,
 };
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
@@ -36,7 +37,7 @@ pub struct AppState {
     pub db: Database,
     pub glossary: GlossaryStore,
     pub audio: Arc<dyn AudioCapture>,
-    pub asr: Arc<AsrService>,
+    pub asr: Arc<AsrManager>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
 
@@ -69,6 +70,10 @@ impl AsrEventSink for TauriAsrEventSink {
 
     fn on_output(&self, output: AsrOutputEvent) {
         let _ = self.app.emit("asr:output", &output);
+    }
+
+    fn on_connection_status(&self, status: AsrConnectionStatusEvent) {
+        let _ = self.app.emit("asr:connection-status", &status);
     }
 }
 
@@ -106,7 +111,7 @@ pub fn run() {
             let asr_sink = Arc::new(TauriAsrEventSink {
                 app: app.handle().clone(),
             });
-            let asr = Arc::new(AsrService::new(
+            let asr = Arc::new(AsrManager::new(
                 paths.models_dir.clone(),
                 config.clone(),
                 asr_sink,
@@ -135,7 +140,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { .. } = event {
                     if let Some(state) = window.try_state::<AppState>() {
                         let asr = state.asr.clone();
-                        let _ = tauri::async_runtime::block_on(asr.stop_local());
+                        let _ = tauri::async_runtime::block_on(asr.stop());
                         let _ = state.audio.stop_capture();
                     }
                     window.app_handle().exit(0);
@@ -173,6 +178,10 @@ pub fn run() {
             commands::asr_select_backend,
             commands::asr_start_local,
             commands::asr_stop_local,
+            commands::asr_start,
+            commands::asr_stop,
+            commands::asr_switch_provider,
+            commands::asr_test_cloud_connection,
             commands::nlp_analyze_japanese,
         ])
         .run(tauri::generate_context!())

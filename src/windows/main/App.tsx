@@ -72,11 +72,14 @@ const FALLBACK_CONFIG: AppConfig = {
       base_url: "wss://api.deepgram.com/v1/listen",
       api_key: "",
       model: "nova-3",
+      endpointing_ms: 300,
+      enable_keyterms: true,
     },
     openai_compat: {
       base_url: "https://api.openai.com/v1",
       api_key: "",
       model: "whisper-1",
+      timeout_ms: 20000,
     },
   },
   translation: {

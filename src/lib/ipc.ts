@@ -32,11 +32,22 @@ export interface VadSettings {
   max_speech_ms: number;
 }
 
-export interface CloudAsrEndpoint {
+export interface DeepgramAsrConfig {
   base_url: string;
   api_key: string;
   model: string;
+  endpointing_ms: number;
+  enable_keyterms: boolean;
 }
+
+export interface OpenAiAsrConfig {
+  base_url: string;
+  api_key: string;
+  model: string;
+  timeout_ms: number;
+}
+
+export type CloudAsrEndpoint = OpenAiAsrConfig;
 
 export interface AsrSettings {
   provider: AsrProviderKind;
@@ -44,8 +55,8 @@ export interface AsrSettings {
   local_model: string;
   language: string;
   vad: VadSettings;
-  deepgram: CloudAsrEndpoint;
-  openai_compat: CloudAsrEndpoint;
+  deepgram: DeepgramAsrConfig;
+  openai_compat: OpenAiAsrConfig;
 }
 
 export interface LlmProviderEndpoint {
@@ -253,6 +264,27 @@ export interface AsrOutputEvent {
   has_audio_clip: boolean;
 }
 
+export type AsrConnectionState =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "error"
+  | "stopped";
+
+export interface AsrConnectionStatusEvent {
+  provider: string;
+  state: AsrConnectionState;
+  message?: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  provider: string;
+  latency_ms: number;
+  status_code?: number;
+  message: string;
+}
+
 export interface ActiveBackendInfo {
   requested: string;
   active: string;
@@ -397,6 +429,19 @@ export const ipc = {
   asrStartLocal: (modelId?: string | null) =>
     invoke<ActiveBackendInfo>("asr_start_local", { modelId: modelId ?? null }),
   asrStopLocal: () => invoke<void>("asr_stop_local"),
+  asrStart: (
+    provider?: AsrProviderKind | "openai_compatible" | null,
+    modelId?: string | null,
+  ) =>
+    invoke<AsrProviderKind>("asr_start", {
+      provider: provider ?? null,
+      modelId: modelId ?? null,
+    }),
+  asrStop: () => invoke<void>("asr_stop"),
+  asrSwitchProvider: (provider: AsrProviderKind | "openai_compatible") =>
+    invoke<AsrProviderKind>("asr_switch_provider", { provider }),
+  asrTestCloudConnection: (provider: "deepgram" | "openai_compatible" | "openai_compat") =>
+    invoke<ConnectionTestResult>("asr_test_cloud_connection", { provider }),
   onAsrModelDownloadProgress: (
     handler: (event: ModelDownloadProgressEvent) => void,
   ): Promise<UnlistenFn> =>
@@ -407,6 +452,12 @@ export const ipc = {
     handler: (info: ActiveBackendInfo) => void,
   ): Promise<UnlistenFn> =>
     listen<ActiveBackendInfo>("asr:backend-status", (e) => handler(e.payload)),
+  onAsrConnectionStatus: (
+    handler: (status: AsrConnectionStatusEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<AsrConnectionStatusEvent>("asr:connection-status", (e) =>
+      handler(e.payload),
+    ),
   onAsrOutput: (
     handler: (output: AsrOutputEvent) => void,
   ): Promise<UnlistenFn> =>

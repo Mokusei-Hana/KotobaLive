@@ -1,7 +1,10 @@
 pub mod backend;
+pub mod cloud_common;
+pub mod deepgram;
 pub mod hallucination;
 pub mod local_whisper;
 pub mod models;
+pub mod openai_compat;
 pub mod service;
 pub mod vad;
 
@@ -16,12 +19,27 @@ pub use backend::{
     load_whisper_context_with_fallback, parse_backend_preference, resolve_backend,
     ActiveBackendInfo, BackendDecision, BackendProbe,
 };
+pub use cloud_common::{
+    encode_wav_pcm16_mono_16k, f32_pcm_to_linear16_le, parse_asr_provider_kind,
+    redact_secret_text, sanitize_url_for_log, AsrConnectionState, AsrConnectionStatusEvent,
+    ConnectionTestResult, StreamingAudioRingBuffer, DEFAULT_RING_BUFFER_SAMPLES,
+    DEFAULT_RING_BUFFER_SECONDS,
+};
+pub use deepgram::{
+    build_deepgram_ws_url, deepgram_supports_keyterm, normalize_keyterms,
+    parse_keyterms_from_prompt, test_deepgram_connection, DeepgramConfig, DeepgramProvider,
+    MAX_DEEPGRAM_KEYTERMS,
+};
 pub use local_whisper::{LocalWhisperConfig, LocalWhisperProvider};
 pub use models::{
     preset_model_catalog, LocalModelInfo, ModelDownloadProgressEvent, ModelDownloadStatus,
     ModelManager, PresetModelSpec,
 };
-pub use service::AsrService;
+pub use openai_compat::{
+    build_openai_transcription_url, test_openai_compat_connection, OpenAiCompatConfig,
+    OpenAiCompatProvider,
+};
+pub use service::{AsrManager, AsrService};
 pub use vad::{VadRuntimeConfig, VadSegmentEvent, VadSegmenter, VAD_FRAME_SAMPLES};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,11 +97,13 @@ pub trait AsrProvider: Send + Sync {
     async fn update_glossary_prompt(&mut self, prompt: String) -> AppResult<()>;
 }
 
-/// Sink for forwarding ASR backend status, model download progress, and outputs to Tauri IPC.
+/// Sink for forwarding ASR backend status, cloud connection status, model download progress,
+/// and recognized outputs to Tauri IPC.
 pub trait AsrEventSink: Send + Sync + 'static {
     fn on_backend_status(&self, info: ActiveBackendInfo);
     fn on_model_download_progress(&self, progress: ModelDownloadProgressEvent);
     fn on_output(&self, output: AsrOutputEvent);
+    fn on_connection_status(&self, _status: AsrConnectionStatusEvent) {}
 }
 
 #[derive(Default)]
@@ -93,4 +113,5 @@ impl AsrEventSink for NoopAsrEventSink {
     fn on_backend_status(&self, _info: ActiveBackendInfo) {}
     fn on_model_download_progress(&self, _progress: ModelDownloadProgressEvent) {}
     fn on_output(&self, _output: AsrOutputEvent) {}
+    fn on_connection_status(&self, _status: AsrConnectionStatusEvent) {}
 }

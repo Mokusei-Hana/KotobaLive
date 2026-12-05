@@ -1,12 +1,12 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::asr::{ActiveBackendInfo, LocalModelInfo};
+use crate::asr::{parse_asr_provider_kind, ActiveBackendInfo, ConnectionTestResult, LocalModelInfo};
 use crate::audio::{
     detect_os_info, AudioCaptureCapabilities, AudioInputDevice, AudioOutputDevice,
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AsrProviderKind};
 use crate::error::{AppError, AppResult};
 use crate::glossary::{
     CreateGlossaryProfileInput, GlossaryEntry, GlossaryFormat, GlossaryImportResult,
@@ -346,6 +346,53 @@ pub async fn asr_start_local(
 #[tauri::command]
 pub async fn asr_stop_local(state: State<'_, AppState>) -> AppResult<()> {
     state.asr.stop_local().await
+}
+
+#[tauri::command]
+pub async fn asr_start(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    model_id: Option<String>,
+) -> AppResult<AsrProviderKind> {
+    let provider_override = match provider.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(parse_asr_provider_kind(&raw)?),
+        None => None,
+    };
+    let pcm_rx = state.audio.subscribe_pcm();
+    state
+        .asr
+        .start(pcm_rx, &state.glossary, provider_override, model_id, None)
+        .await
+}
+
+#[tauri::command]
+pub async fn asr_stop(state: State<'_, AppState>) -> AppResult<()> {
+    state.asr.stop().await
+}
+
+#[tauri::command]
+pub async fn asr_switch_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+) -> AppResult<AsrProviderKind> {
+    let (active_kind, updated_cfg) = state
+        .asr
+        .switch_provider(&provider, state.audio.as_ref(), &state.glossary)
+        .await?;
+    let _ = app.emit("config:updated", &updated_cfg);
+    Ok(active_kind)
+}
+
+#[tauri::command]
+pub async fn asr_test_cloud_connection(
+    state: State<'_, AppState>,
+    provider: String,
+) -> AppResult<ConnectionTestResult> {
+    state
+        .asr
+        .test_cloud_connection(&provider, &state.glossary)
+        .await
 }
 
 #[tauri::command]

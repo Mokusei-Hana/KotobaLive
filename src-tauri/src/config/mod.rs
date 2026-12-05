@@ -71,7 +71,26 @@ pub enum AsrProviderKind {
     #[default]
     LocalWhisper,
     Deepgram,
+    #[serde(alias = "openai_compatible")]
     OpenaiCompat,
+}
+
+impl AsrProviderKind {
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::LocalWhisper => "local_whisper",
+            Self::Deepgram => "deepgram",
+            Self::OpenaiCompat => "openai_compat",
+        }
+    }
+
+    pub fn as_provider_id(self) -> &'static str {
+        match self {
+            Self::LocalWhisper => "local_whisper",
+            Self::Deepgram => "deepgram",
+            Self::OpenaiCompat => "openai_compatible",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -104,13 +123,83 @@ impl Default for VadSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
-pub struct CloudAsrEndpoint {
-    pub base_url: String,
-    pub api_key: String,
-    pub model: String,
+fn default_deepgram_base_url() -> String {
+    "wss://api.deepgram.com/v1/listen".to_string()
 }
+
+fn default_deepgram_model() -> String {
+    "nova-3".to_string()
+}
+
+fn default_deepgram_endpointing_ms() -> u32 {
+    300
+}
+
+fn default_openai_asr_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_openai_asr_model() -> String {
+    "whisper-1".to_string()
+}
+
+fn default_openai_asr_timeout_ms() -> u64 {
+    20_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeepgramAsrConfig {
+    #[serde(default = "default_deepgram_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_deepgram_model")]
+    pub model: String,
+    #[serde(default = "default_deepgram_endpointing_ms")]
+    pub endpointing_ms: u32,
+    #[serde(default = "default_true")]
+    pub enable_keyterms: bool,
+}
+
+impl Default for DeepgramAsrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_deepgram_base_url(),
+            api_key: String::new(),
+            model: default_deepgram_model(),
+            endpointing_ms: default_deepgram_endpointing_ms(),
+            enable_keyterms: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OpenAiAsrConfig {
+    #[serde(default = "default_openai_asr_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_openai_asr_model")]
+    pub model: String,
+    #[serde(default = "default_openai_asr_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for OpenAiAsrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_openai_asr_base_url(),
+            api_key: String::new(),
+            model: default_openai_asr_model(),
+            timeout_ms: default_openai_asr_timeout_ms(),
+        }
+    }
+}
+
+/// Backward-compatible alias retained for earlier T01 imports.
+pub type CloudAsrEndpoint = OpenAiAsrConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -120,8 +209,9 @@ pub struct AsrSettings {
     pub local_model: String,
     pub language: String,
     pub vad: VadSettings,
-    pub deepgram: CloudAsrEndpoint,
-    pub openai_compat: CloudAsrEndpoint,
+    pub deepgram: DeepgramAsrConfig,
+    #[serde(alias = "openai_asr")]
+    pub openai_compat: OpenAiAsrConfig,
 }
 
 impl Default for AsrSettings {
@@ -132,16 +222,8 @@ impl Default for AsrSettings {
             local_model: "kotoba-whisper-v2-q5_0".to_string(),
             language: "ja".to_string(),
             vad: VadSettings::default(),
-            deepgram: CloudAsrEndpoint {
-                base_url: "wss://api.deepgram.com/v1/listen".to_string(),
-                api_key: String::new(),
-                model: "nova-3".to_string(),
-            },
-            openai_compat: CloudAsrEndpoint {
-                base_url: "https://api.openai.com/v1".to_string(),
-                api_key: String::new(),
-                model: "whisper-1".to_string(),
-            },
+            deepgram: DeepgramAsrConfig::default(),
+            openai_compat: OpenAiAsrConfig::default(),
         }
     }
 }
@@ -702,5 +784,36 @@ mod tests {
             idol.translation_provider_override.as_deref(),
             Some("deepseek")
         );
+    }
+
+    #[test]
+    fn cloud_asr_config_supports_legacy_fields_and_t05_aliases() {
+        let legacy_json = r#"{
+            "asr": {
+                "provider": "openai_compatible",
+                "deepgram": {
+                    "base_url": "wss://api.deepgram.com/v1/listen",
+                    "api_key": "dg_test",
+                    "model": "nova-3"
+                },
+                "openai_asr": {
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "api_key": "gsk_test",
+                    "model": "whisper-large-v3-turbo",
+                    "timeout_ms": 12000
+                }
+            }
+        }"#;
+
+        let parsed: AppConfig = serde_json::from_str(legacy_json).expect("deserialize aliases");
+        assert_eq!(parsed.asr.provider, AsrProviderKind::OpenaiCompat);
+        assert_eq!(parsed.asr.deepgram.endpointing_ms, 300);
+        assert!(parsed.asr.deepgram.enable_keyterms);
+        assert_eq!(
+            parsed.asr.openai_compat.base_url,
+            "https://api.groq.com/openai/v1"
+        );
+        assert_eq!(parsed.asr.openai_compat.model, "whisper-large-v3-turbo");
+        assert_eq!(parsed.asr.openai_compat.timeout_ms, 12_000);
     }
 }
