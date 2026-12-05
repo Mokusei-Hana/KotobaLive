@@ -11,6 +11,7 @@ use crate::glossary::{
     CreateGlossaryProfileInput, GlossaryEntry, GlossaryFormat, GlossaryImportResult,
     GlossaryProfile, UpdateGlossaryProfileInput, UpsertGlossaryEntryInput,
 };
+use crate::nlp::{analyze_japanese, SubtitleToken};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -256,4 +257,11 @@ pub async fn audio_stop_capture(state: State<'_, AppState>) -> AppResult<AudioRu
 #[tauri::command]
 pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRuntimeStatus> {
     Ok(state.audio.status())
+}
+
+#[tauri::command]
+pub async fn nlp_analyze_japanese(text: String) -> AppResult<Vec<SubtitleToken>> {
+    tauri::async_runtime::spawn_blocking(move || analyze_japanese(&text))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
 }

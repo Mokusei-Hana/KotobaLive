@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod glossary;
+pub mod nlp;
 pub mod paths;
 
 use std::path::Path;
@@ -22,6 +23,7 @@ use crate::audio::{
 use crate::config::ConfigStore;
 use crate::db::Database;
 use crate::glossary::GlossaryStore;
+use crate::nlp::global_analyzer;
 use crate::paths::AppPaths;
 
 pub struct AppState {
@@ -78,6 +80,7 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
+            let _ = global_analyzer()?;
 
             info!(
                 data_dir = %paths.data_dir.display(),
@@ -127,6 +130,7 @@ pub fn run() {
             commands::audio_start_capture,
             commands::audio_stop_capture,
             commands::audio_get_status,
+            commands::nlp_analyze_japanese,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

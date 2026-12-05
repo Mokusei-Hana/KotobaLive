@@ -228,6 +228,20 @@ export interface AudioRuntimeStatus {
   rms_level: number;
 }
 
+export interface RubySegment {
+  text: string;
+  reading: string | null;
+}
+
+export interface SubtitleToken {
+  surface: string;
+  lemma: string;
+  reading: string;
+  pos: string;
+  ruby: RubySegment[];
+  lookup_able: boolean;
+}
+
 export interface SerializedAppError {
   code: string;
   message: string;
@@ -317,4 +331,7 @@ export const ipc = {
     handler: (status: AudioRuntimeStatus) => void,
   ): Promise<UnlistenFn> =>
     listen<AudioRuntimeStatus>("audio:status", (e) => handler(e.payload)),
+
+  nlpAnalyzeJapanese: (text: string) =>
+    invoke<SubtitleToken[]>("nlp_analyze_japanese", { text }),
 };

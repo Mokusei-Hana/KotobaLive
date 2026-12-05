@@ -26,6 +26,7 @@ uuid = { version = "1", features = ["v4"] }
 csv = "1"
 tokio = { version = "1", features = ["sync"] }
 rubato = "0.16"
+lindera = { version = "0.43", features = ["ipadic"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-core = "0.61"
