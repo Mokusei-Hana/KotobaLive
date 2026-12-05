@@ -1,3 +1,4 @@
+pub mod asr;
 pub mod audio;
 pub mod commands;
 pub mod config;
@@ -17,6 +18,9 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
+use crate::asr::{
+    ActiveBackendInfo, AsrEventSink, AsrOutputEvent, AsrService, ModelDownloadProgressEvent,
+};
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
 };
@@ -32,6 +36,7 @@ pub struct AppState {
     pub db: Database,
     pub glossary: GlossaryStore,
     pub audio: Arc<dyn AudioCapture>,
+    pub asr: Arc<AsrService>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
 
@@ -46,6 +51,24 @@ impl AudioEventSink for TauriAudioEventSink {
 
     fn on_status(&self, status: AudioRuntimeStatus) {
         let _ = self.app.emit("audio:status", &status);
+    }
+}
+
+struct TauriAsrEventSink {
+    app: AppHandle,
+}
+
+impl AsrEventSink for TauriAsrEventSink {
+    fn on_backend_status(&self, info: ActiveBackendInfo) {
+        let _ = self.app.emit("asr:backend-status", &info);
+    }
+
+    fn on_model_download_progress(&self, progress: ModelDownloadProgressEvent) {
+        let _ = self.app.emit("asr:model-download-progress", &progress);
+    }
+
+    fn on_output(&self, output: AsrOutputEvent) {
+        let _ = self.app.emit("asr:output", &output);
     }
 }
 
@@ -80,6 +103,14 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
+            let asr_sink = Arc::new(TauriAsrEventSink {
+                app: app.handle().clone(),
+            });
+            let asr = Arc::new(AsrService::new(
+                paths.models_dir.clone(),
+                config.clone(),
+                asr_sink,
+            )?);
             let _ = global_analyzer()?;
 
             info!(
@@ -93,6 +124,7 @@ pub fn run() {
                 db,
                 glossary,
                 audio,
+                asr,
                 _log_guard: Mutex::new(Some(log_guard)),
             });
 
@@ -102,6 +134,8 @@ pub fn run() {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { .. } = event {
                     if let Some(state) = window.try_state::<AppState>() {
+                        let asr = state.asr.clone();
+                        let _ = tauri::async_runtime::block_on(asr.stop_local());
                         let _ = state.audio.stop_capture();
                     }
                     window.app_handle().exit(0);
@@ -130,6 +164,15 @@ pub fn run() {
             commands::audio_start_capture,
             commands::audio_stop_capture,
             commands::audio_get_status,
+            commands::asr_list_local_models,
+            commands::asr_download_model,
+            commands::asr_cancel_download,
+            commands::asr_delete_model,
+            commands::asr_import_local_model,
+            commands::asr_get_backend_info,
+            commands::asr_select_backend,
+            commands::asr_start_local,
+            commands::asr_stop_local,
             commands::nlp_analyze_japanese,
         ])
         .run(tauri::generate_context!())

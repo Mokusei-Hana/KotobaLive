@@ -32,6 +32,8 @@ pub enum AppError {
     AudioDeviceUnavailable(String),
     #[error("Audio capture error: {0}")]
     AudioCapture(String),
+    #[error("ASR error: {0}")]
+    Asr(String),
     #[error("NLP error: {0}")]
     Nlp(String),
     #[error("Internal error: {0}")]
@@ -81,6 +83,7 @@ impl Serialize for AppError {
             ),
             AppError::AudioDeviceUnavailable(_) => ("AUDIO_DEVICE_UNAVAILABLE", None, None),
             AppError::AudioCapture(_) => ("AUDIO_CAPTURE_ERROR", None, None),
+            AppError::Asr(_) => ("ASR_ERROR", None, None),
             AppError::Nlp(_) => ("NLP_ERROR", None, None),
             AppError::Internal(_) => ("INTERNAL_ERROR", None, None),
         };

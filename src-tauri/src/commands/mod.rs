@@ -1,6 +1,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::asr::{ActiveBackendInfo, LocalModelInfo};
 use crate::audio::{
     detect_os_info, AudioCaptureCapabilities, AudioInputDevice, AudioOutputDevice,
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
@@ -93,7 +94,9 @@ pub async fn glossary_delete_profile(state: State<'_, AppState>, id: String) -> 
     let store = state.glossary.clone();
     tauri::async_runtime::spawn_blocking(move || store.delete_profile(&id))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.asr.refresh_glossary_prompt(&state.glossary).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -104,7 +107,9 @@ pub async fn glossary_set_active_profile(
     let store = state.glossary.clone();
     tauri::async_runtime::spawn_blocking(move || store.set_active_profile(profile_id))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.asr.refresh_glossary_prompt(&state.glossary).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -124,9 +129,11 @@ pub async fn glossary_upsert_entry(
     input: UpsertGlossaryEntryInput,
 ) -> AppResult<GlossaryEntry> {
     let store = state.glossary.clone();
-    tauri::async_runtime::spawn_blocking(move || store.upsert_entry(input))
+    let entry = tauri::async_runtime::spawn_blocking(move || store.upsert_entry(input))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.asr.refresh_glossary_prompt(&state.glossary).await;
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -134,7 +141,9 @@ pub async fn glossary_delete_entry(state: State<'_, AppState>, id: String) -> Ap
     let store = state.glossary.clone();
     tauri::async_runtime::spawn_blocking(move || store.delete_entry(&id))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.asr.refresh_glossary_prompt(&state.glossary).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -160,7 +169,7 @@ pub async fn glossary_import(
     profile_id: Option<String>,
 ) -> AppResult<GlossaryImportResult> {
     let store = state.glossary.clone();
-    tauri::async_runtime::spawn_blocking(move || match format {
+    let result = tauri::async_runtime::spawn_blocking(move || match format {
         GlossaryFormat::Json => store.import_profile_json(&payload),
         GlossaryFormat::Csv => {
             let target_id = match profile_id.filter(|id| !id.trim().is_empty()) {
@@ -177,7 +186,9 @@ pub async fn glossary_import(
         }
     })
     .await
-    .map_err(|err| AppError::Internal(err.to_string()))?
+    .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.asr.refresh_glossary_prompt(&state.glossary).await;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -257,6 +268,84 @@ pub async fn audio_stop_capture(state: State<'_, AppState>) -> AppResult<AudioRu
 #[tauri::command]
 pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRuntimeStatus> {
     Ok(state.audio.status())
+}
+
+#[tauri::command]
+pub async fn asr_list_local_models(state: State<'_, AppState>) -> AppResult<Vec<LocalModelInfo>> {
+    let asr = state.asr.clone();
+    tauri::async_runtime::spawn_blocking(move || asr.list_local_models())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn asr_download_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> AppResult<LocalModelInfo> {
+    state.asr.download_model(&model_id).await
+}
+
+#[tauri::command]
+pub async fn asr_cancel_download(state: State<'_, AppState>, model_id: String) -> AppResult<bool> {
+    state.asr.cancel_download(&model_id)
+}
+
+#[tauri::command]
+pub async fn asr_delete_model(state: State<'_, AppState>, model_id: String) -> AppResult<()> {
+    let asr = state.asr.clone();
+    tauri::async_runtime::spawn_blocking(move || asr.delete_model(&model_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn asr_import_local_model(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> AppResult<LocalModelInfo> {
+    let asr = state.asr.clone();
+    tauri::async_runtime::spawn_blocking(move || asr.import_local_model(&path, &name))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn asr_get_backend_info(state: State<'_, AppState>) -> AppResult<ActiveBackendInfo> {
+    Ok(state.asr.get_backend_info())
+}
+
+#[tauri::command]
+pub async fn asr_select_backend(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preference: String,
+) -> AppResult<ActiveBackendInfo> {
+    let asr = state.asr.clone();
+    let (info, updated_cfg) =
+        tauri::async_runtime::spawn_blocking(move || asr.select_backend(&preference))
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))??;
+    let _ = app.emit("config:updated", &updated_cfg);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn asr_start_local(
+    state: State<'_, AppState>,
+    model_id: Option<String>,
+) -> AppResult<ActiveBackendInfo> {
+    let pcm_rx = state.audio.subscribe_pcm();
+    state
+        .asr
+        .start_local(pcm_rx, &state.glossary, model_id, None)
+        .await
+}
+
+#[tauri::command]
+pub async fn asr_stop_local(state: State<'_, AppState>) -> AppResult<()> {
+    state.asr.stop_local().await
 }
 
 #[tauri::command]

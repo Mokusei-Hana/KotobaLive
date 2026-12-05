@@ -1,2 +1,10 @@
 [resolver]
 incompatible-rust-versions = "fallback"
+
+[env]
+# Work around cmake-rs omitting /O2 on Windows MSVC when whisper-rs-sys adds /utf-8,
+# restoring full optimized CPU throughput for whisper.cpp in both dev and release builds.
+CMAKE_C_FLAGS_RELEASE = { value = "/MD /O2 /Ob2 /DNDEBUG", force = false }
+CMAKE_CXX_FLAGS_RELEASE = { value = "/MD /O2 /Ob2 /DNDEBUG", force = false }
+CMAKE_C_FLAGS_RELWITHDEBINFO = { value = "/MD /O2 /Ob1 /DNDEBUG", force = false }
+CMAKE_CXX_FLAGS_RELWITHDEBINFO = { value = "/MD /O2 /Ob1 /DNDEBUG", force = false }

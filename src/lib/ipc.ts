@@ -242,6 +242,56 @@ export interface SubtitleToken {
   lookup_able: boolean;
 }
 
+export type AsrStage = "partial" | "final";
+
+export interface AsrOutputEvent {
+  utterance_id: string;
+  stage: AsrStage;
+  text_ja: string;
+  timestamp_ms: number;
+  duration_ms: number;
+  has_audio_clip: boolean;
+}
+
+export interface ActiveBackendInfo {
+  requested: string;
+  active: string;
+  device_name: string;
+  fallback_reason: string | null;
+}
+
+export interface LocalModelInfo {
+  id: string;
+  name: string;
+  file_name: string;
+  description: string;
+  tier: string;
+  quantization: string;
+  expected_size_bytes: number;
+  downloaded: boolean;
+  size_bytes: number | null;
+  path: string | null;
+  download_url: string | null;
+  mirror_url: string | null;
+  is_custom: boolean;
+}
+
+export type ModelDownloadStatus =
+  | "starting"
+  | "downloading"
+  | "verifying"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface ModelDownloadProgressEvent {
+  model_id: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  status: ModelDownloadStatus;
+  error?: string;
+}
+
 export interface SerializedAppError {
   code: string;
   message: string;
@@ -331,6 +381,36 @@ export const ipc = {
     handler: (status: AudioRuntimeStatus) => void,
   ): Promise<UnlistenFn> =>
     listen<AudioRuntimeStatus>("audio:status", (e) => handler(e.payload)),
+
+  asrListLocalModels: () => invoke<LocalModelInfo[]>("asr_list_local_models"),
+  asrDownloadModel: (modelId: string) =>
+    invoke<LocalModelInfo>("asr_download_model", { modelId }),
+  asrCancelDownload: (modelId: string) =>
+    invoke<boolean>("asr_cancel_download", { modelId }),
+  asrDeleteModel: (modelId: string) =>
+    invoke<void>("asr_delete_model", { modelId }),
+  asrImportLocalModel: (path: string, name: string) =>
+    invoke<LocalModelInfo>("asr_import_local_model", { path, name }),
+  asrGetBackendInfo: () => invoke<ActiveBackendInfo>("asr_get_backend_info"),
+  asrSelectBackend: (preference: LocalComputeBackend) =>
+    invoke<ActiveBackendInfo>("asr_select_backend", { preference }),
+  asrStartLocal: (modelId?: string | null) =>
+    invoke<ActiveBackendInfo>("asr_start_local", { modelId: modelId ?? null }),
+  asrStopLocal: () => invoke<void>("asr_stop_local"),
+  onAsrModelDownloadProgress: (
+    handler: (event: ModelDownloadProgressEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ModelDownloadProgressEvent>("asr:model-download-progress", (e) =>
+      handler(e.payload),
+    ),
+  onAsrBackendStatus: (
+    handler: (info: ActiveBackendInfo) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ActiveBackendInfo>("asr:backend-status", (e) => handler(e.payload)),
+  onAsrOutput: (
+    handler: (output: AsrOutputEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<AsrOutputEvent>("asr:output", (e) => handler(e.payload)),
 
   nlpAnalyzeJapanese: (text: string) =>
     invoke<SubtitleToken[]>("nlp_analyze_japanese", { text }),

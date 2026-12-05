@@ -1,0 +1,96 @@
+pub mod backend;
+pub mod hallucination;
+pub mod local_whisper;
+pub mod models;
+pub mod service;
+pub mod vad;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::audio::PcmSubscription;
+use crate::error::AppResult;
+
+pub use backend::{
+    load_whisper_context_with_fallback, parse_backend_preference, resolve_backend,
+    ActiveBackendInfo, BackendDecision, BackendProbe,
+};
+pub use local_whisper::{LocalWhisperConfig, LocalWhisperProvider};
+pub use models::{
+    preset_model_catalog, LocalModelInfo, ModelDownloadProgressEvent, ModelDownloadStatus,
+    ModelManager, PresetModelSpec,
+};
+pub use service::AsrService;
+pub use vad::{VadRuntimeConfig, VadSegmentEvent, VadSegmenter, VAD_FRAME_SAMPLES};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrStage {
+    Partial,
+    Final,
+}
+
+#[derive(Debug, Clone)]
+pub struct AsrOutput {
+    pub utterance_id: String,
+    pub stage: AsrStage,
+    pub text_ja: String,
+    pub timestamp_ms: i64,
+    pub duration_ms: u32,
+    /// Present only on `AsrStage::Final` for downstream `T11` lightweight audio clip storage.
+    pub audio_pcm_16k: Option<Vec<f32>>,
+}
+
+/// Lightweight IPC-safe view of `AsrOutput` (omits raw PCM sample buffers).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AsrOutputEvent {
+    pub utterance_id: String,
+    pub stage: AsrStage,
+    pub text_ja: String,
+    pub timestamp_ms: i64,
+    pub duration_ms: u32,
+    pub has_audio_clip: bool,
+}
+
+impl From<&AsrOutput> for AsrOutputEvent {
+    fn from(value: &AsrOutput) -> Self {
+        Self {
+            utterance_id: value.utterance_id.clone(),
+            stage: value.stage,
+            text_ja: value.text_ja.clone(),
+            timestamp_ms: value.timestamp_ms,
+            duration_ms: value.duration_ms,
+            has_audio_clip: value.audio_pcm_16k.is_some(),
+        }
+    }
+}
+
+/// Unified ASR provider boundary shared by local Whisper (`T04`) and cloud providers (`T05`).
+#[async_trait]
+pub trait AsrProvider: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn start(
+        &mut self,
+        rx: PcmSubscription,
+        tx: mpsc::Sender<AsrOutput>,
+    ) -> AppResult<()>;
+    async fn stop(&mut self) -> AppResult<()>;
+    async fn update_glossary_prompt(&mut self, prompt: String) -> AppResult<()>;
+}
+
+/// Sink for forwarding ASR backend status, model download progress, and outputs to Tauri IPC.
+pub trait AsrEventSink: Send + Sync + 'static {
+    fn on_backend_status(&self, info: ActiveBackendInfo);
+    fn on_model_download_progress(&self, progress: ModelDownloadProgressEvent);
+    fn on_output(&self, output: AsrOutputEvent);
+}
+
+#[derive(Default)]
+pub struct NoopAsrEventSink;
+
+impl AsrEventSink for NoopAsrEventSink {
+    fn on_backend_status(&self, _info: ActiveBackendInfo) {}
+    fn on_model_download_progress(&self, _progress: ModelDownloadProgressEvent) {}
+    fn on_output(&self, _output: AsrOutputEvent) {}
+}
