@@ -442,6 +442,7 @@ pub fn run() {
             commands::asr_test_cloud_connection,
             commands::nlp_analyze_japanese,
             commands::translate_test_profile,
+            commands::translate_test_endpoint,
             commands::translate_list_presets,
             commands::translate_sentence_manual,
             commands::dict_lookup,
@@ -478,6 +479,9 @@ pub fn run() {
             commands::anki_get_model_fields,
             commands::anki_push_vocab,
             commands::vocab_export_tsv,
+            commands::system_open_data_dir,
+            commands::dialog_pick_open_file,
+            commands::dialog_pick_save_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

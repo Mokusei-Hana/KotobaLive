@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::SubtitleDisplayMode;
 use crate::error::{AppError, AppResult};
 use crate::storage::repository::{SessionSummary, UtteranceRecord};
 
@@ -33,6 +34,20 @@ pub fn format_srt(
     utterances: &[UtteranceRecord],
     session_started_at: i64,
     include_translation: bool,
+) -> String {
+    let mode = if include_translation {
+        SubtitleDisplayMode::Bilingual
+    } else {
+        SubtitleDisplayMode::OriginalOnly
+    };
+    format_srt_with_mode(utterances, session_started_at, mode)
+}
+
+/// Formats utterances as a standard SubRip (`.srt`) subtitle file with explicit content mode.
+pub fn format_srt_with_mode(
+    utterances: &[UtteranceRecord],
+    session_started_at: i64,
+    mode: SubtitleDisplayMode,
 ) -> String {
     if utterances.is_empty() {
         return String::new();
@@ -64,13 +79,33 @@ pub fn format_srt(
             format_srt_timestamp(start_ms),
             format_srt_timestamp(end_ms)
         );
-        out.push_str(utt.text_ja.trim());
-        out.push('\n');
 
-        if include_translation {
-            if let Some(tr) = utt.translation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                out.push_str(tr);
+        let tr_opt = utt
+            .translation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match mode {
+            SubtitleDisplayMode::OriginalOnly => {
+                out.push_str(utt.text_ja.trim());
                 out.push('\n');
+            }
+            SubtitleDisplayMode::TranslatedOnly => {
+                if let Some(tr) = tr_opt {
+                    out.push_str(tr);
+                } else {
+                    out.push_str(utt.text_ja.trim());
+                }
+                out.push('\n');
+            }
+            SubtitleDisplayMode::Bilingual => {
+                out.push_str(utt.text_ja.trim());
+                out.push('\n');
+                if let Some(tr) = tr_opt {
+                    out.push_str(tr);
+                    out.push('\n');
+                }
             }
         }
 
@@ -85,6 +120,20 @@ pub fn format_markdown(
     session: &SessionSummary,
     utterances: &[UtteranceRecord],
     include_translation: bool,
+) -> String {
+    let mode = if include_translation {
+        SubtitleDisplayMode::Bilingual
+    } else {
+        SubtitleDisplayMode::OriginalOnly
+    };
+    format_markdown_with_mode(session, utterances, mode)
+}
+
+/// Formats a session and its utterances as a structured UTF-8 Markdown transcript with explicit content mode.
+pub fn format_markdown_with_mode(
+    session: &SessionSummary,
+    utterances: &[UtteranceRecord],
+    mode: SubtitleDisplayMode,
 ) -> String {
     let base_ts = resolve_base_timestamp(utterances, session.started_at);
     let mut out = String::with_capacity(utterances.len() * 128 + 256);
@@ -115,14 +164,33 @@ pub fn format_markdown(
     for utt in utterances {
         let rel_ms = utt.timestamp_ms.saturating_sub(base_ts).max(0) as u64;
         let _ = writeln!(out, "### [{}]", format_md_timestamp(rel_ms));
-        out.push_str(utt.text_ja.trim());
-        out.push('\n');
+        let tr_opt = utt
+            .translation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        if include_translation {
-            if let Some(tr) = utt.translation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match mode {
+            SubtitleDisplayMode::OriginalOnly => {
+                out.push_str(utt.text_ja.trim());
                 out.push('\n');
-                for line in tr.lines() {
-                    let _ = writeln!(out, "> {line}");
+            }
+            SubtitleDisplayMode::TranslatedOnly => {
+                if let Some(tr) = tr_opt {
+                    out.push_str(tr);
+                } else {
+                    out.push_str(utt.text_ja.trim());
+                }
+                out.push('\n');
+            }
+            SubtitleDisplayMode::Bilingual => {
+                out.push_str(utt.text_ja.trim());
+                out.push('\n');
+                if let Some(tr) = tr_opt {
+                    out.push('\n');
+                    for line in tr.lines() {
+                        let _ = writeln!(out, "> {line}");
+                    }
                 }
             }
         }
@@ -139,6 +207,21 @@ pub fn export_session_to_file(
     include_translation: bool,
     output_path: &Path,
 ) -> AppResult<ExportSessionResult> {
+    let mode = if include_translation {
+        SubtitleDisplayMode::Bilingual
+    } else {
+        SubtitleDisplayMode::OriginalOnly
+    };
+    export_session_to_file_with_mode(session, utterances, format, mode, output_path)
+}
+
+pub fn export_session_to_file_with_mode(
+    session: &SessionSummary,
+    utterances: &[UtteranceRecord],
+    format: ExportFormat,
+    mode: SubtitleDisplayMode,
+    output_path: &Path,
+) -> AppResult<ExportSessionResult> {
     let path_str = output_path.to_string_lossy().trim().to_string();
     if path_str.is_empty() {
         return Err(AppError::InvalidInput(
@@ -147,8 +230,8 @@ pub fn export_session_to_file(
     }
 
     let content = match format {
-        ExportFormat::Srt => format_srt(utterances, session.started_at, include_translation),
-        ExportFormat::Markdown => format_markdown(session, utterances, include_translation),
+        ExportFormat::Srt => format_srt_with_mode(utterances, session.started_at, mode),
+        ExportFormat::Markdown => format_markdown_with_mode(session, utterances, mode),
     };
 
     if let Some(parent) = output_path.parent() {

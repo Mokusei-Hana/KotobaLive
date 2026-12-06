@@ -343,17 +343,26 @@ impl StorageService {
         include_translation: bool,
         output_path: &Path,
     ) -> AppResult<ExportSessionResult> {
+        let mode = if include_translation {
+            crate::config::SubtitleDisplayMode::Bilingual
+        } else {
+            crate::config::SubtitleDisplayMode::OriginalOnly
+        };
+        self.export_session_with_mode(session_id, format, mode, output_path)
+    }
+
+    pub fn export_session_with_mode(
+        &self,
+        session_id: &str,
+        format: ExportFormat,
+        mode: crate::config::SubtitleDisplayMode,
+        output_path: &Path,
+    ) -> AppResult<ExportSessionResult> {
         self.flush();
         let session = repository::get_session(&self.db, session_id)?
             .ok_or_else(|| AppError::NotFound(format!("session not found: {session_id}")))?;
         let utterances = repository::get_all_session_utterances(&self.db, session_id)?;
-        exporter::export_session_to_file(
-            &session,
-            &utterances,
-            format,
-            include_translation,
-            output_path,
-        )
+        exporter::export_session_to_file_with_mode(&session, &utterances, format, mode, output_path)
     }
 
     pub fn get_audio_cache_stats(&self) -> AppResult<AudioCacheStats> {

@@ -8,7 +8,7 @@ use crate::audio::{
     detect_os_info, AudioCaptureCapabilities, AudioInputDevice, AudioOutputDevice,
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
 };
-use crate::config::{AppConfig, AsrProviderKind};
+use crate::config::{AppConfig, AsrProviderKind, LlmProviderEndpoint, SubtitleDisplayMode};
 use crate::dictionary::{AiExplainRequest, DictLookupResult, DictionaryInfo};
 use crate::error::{AppError, AppResult};
 use crate::glossary::{
@@ -492,6 +492,14 @@ pub async fn translate_sentence_manual(
 }
 
 #[tauri::command]
+pub async fn translate_test_endpoint(
+    state: State<'_, AppState>,
+    endpoint: LlmProviderEndpoint,
+) -> AppResult<ConnectionTestResult> {
+    Ok(state.translation.test_endpoint(&endpoint).await)
+}
+
+#[tauri::command]
 pub async fn dict_lookup(
     state: State<'_, AppState>,
     surface: String,
@@ -676,11 +684,17 @@ pub async fn history_export_session(
     format: ExportFormat,
     include_translation: bool,
     output_path: String,
+    content_mode: Option<SubtitleDisplayMode>,
 ) -> AppResult<ExportSessionResult> {
     let storage = state.storage.clone();
     let path = PathBuf::from(output_path);
+    let mode = content_mode.unwrap_or(if include_translation {
+        SubtitleDisplayMode::Bilingual
+    } else {
+        SubtitleDisplayMode::OriginalOnly
+    });
     tauri::async_runtime::spawn_blocking(move || {
-        storage.export_session(&session_id, format, include_translation, &path)
+        storage.export_session_with_mode(&session_id, format, mode, &path)
     })
     .await
     .map_err(|err| AppError::Internal(err.to_string()))?
@@ -853,4 +867,257 @@ pub async fn vocab_export_tsv(
     tauri::async_runtime::spawn_blocking(move || vocab.export_tsv(&path, filter))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn system_open_data_dir(state: State<'_, AppState>) -> AppResult<()> {
+    let dir = state.paths.data_dir.clone();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| AppError::Internal(format!("无法打开数据目录: {err}")))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| AppError::Internal(format!("无法打开数据目录: {err}")))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| AppError::Internal(format!("无法打开数据目录: {err}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn encode_utf16_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn build_win_file_filter(extensions: &[String]) -> Vec<u16> {
+    let cleaned: Vec<String> = extensions
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let mut filter = Vec::new();
+    if !cleaned.is_empty() {
+        let patterns: Vec<String> = cleaned.iter().map(|ext| format!("*.{ext}")).collect();
+        let label = format!("支持的文件 ({})", patterns.join(", "));
+        let pattern = patterns.join(";");
+        filter.extend(label.encode_utf16());
+        filter.push(0);
+        filter.extend(pattern.encode_utf16());
+        filter.push(0);
+    }
+    filter.extend("所有文件 (*.*)".encode_utf16());
+    filter.push(0);
+    filter.extend("*.*".encode_utf16());
+    filter.push(0);
+    filter.push(0);
+    filter
+}
+
+#[cfg(target_os = "windows")]
+fn decode_utf16_z(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinOpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: isize,
+    h_instance: isize,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut WinOpenFileNameW) -> i32;
+    fn GetSaveFileNameW(lpofn: *mut WinOpenFileNameW) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+const WIN_OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+#[cfg(target_os = "windows")]
+const WIN_OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+#[cfg(target_os = "windows")]
+const WIN_OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+#[cfg(target_os = "windows")]
+const WIN_OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+#[cfg(target_os = "windows")]
+const WIN_OFN_EXPLORER: u32 = 0x0008_0000;
+
+#[tauri::command]
+pub async fn dialog_pick_open_file(
+    title: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> AppResult<Option<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        let title_text = title.unwrap_or_else(|| "选择文件".to_string());
+        let exts = extensions.unwrap_or_default();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut file_buf = vec![0u16; 4096];
+            let title_w = encode_utf16_null(&title_text);
+            let filter_w = build_win_file_filter(&exts);
+
+            let mut ofn = WinOpenFileNameW {
+                l_struct_size: std::mem::size_of::<WinOpenFileNameW>() as u32,
+                hwnd_owner: 0,
+                h_instance: 0,
+                lpstr_filter: filter_w.as_ptr(),
+                lpstr_custom_filter: std::ptr::null_mut(),
+                n_max_cust_filter: 0,
+                n_filter_index: 1,
+                lpstr_file: file_buf.as_mut_ptr(),
+                n_max_file: file_buf.len() as u32,
+                lpstr_file_title: std::ptr::null_mut(),
+                n_max_file_title: 0,
+                lpstr_initial_dir: std::ptr::null(),
+                lpstr_title: title_w.as_ptr(),
+                flags: WIN_OFN_EXPLORER
+                    | WIN_OFN_FILEMUSTEXIST
+                    | WIN_OFN_PATHMUSTEXIST
+                    | WIN_OFN_NOCHANGEDIR,
+                n_file_offset: 0,
+                n_file_extension: 0,
+                lpstr_def_ext: std::ptr::null(),
+                l_cust_data: 0,
+                lpfn_hook: 0,
+                lp_template_name: std::ptr::null(),
+                pv_reserved: std::ptr::null_mut(),
+                dw_reserved: 0,
+                flags_ex: 0,
+            };
+
+            let accepted = unsafe { GetOpenFileNameW(&mut ofn) != 0 };
+            if accepted {
+                let path = decode_utf16_z(&file_buf);
+                Ok(if path.is_empty() { None } else { Some(path) })
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, extensions);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn dialog_pick_save_file(
+    default_name: Option<String>,
+    extension: Option<String>,
+) -> AppResult<Option<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        let name = default_name.unwrap_or_default();
+        let ext = extension
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('.')
+            .to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut file_buf = vec![0u16; 4096];
+            for (idx, code_unit) in name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+                file_buf[idx] = code_unit;
+            }
+            let exts = if ext.is_empty() {
+                Vec::new()
+            } else {
+                vec![ext.clone()]
+            };
+            let filter_w = build_win_file_filter(&exts);
+            let def_ext_w = if ext.is_empty() {
+                None
+            } else {
+                Some(encode_utf16_null(&ext))
+            };
+            let title_w = encode_utf16_null("选择保存位置");
+
+            let mut ofn = WinOpenFileNameW {
+                l_struct_size: std::mem::size_of::<WinOpenFileNameW>() as u32,
+                hwnd_owner: 0,
+                h_instance: 0,
+                lpstr_filter: filter_w.as_ptr(),
+                lpstr_custom_filter: std::ptr::null_mut(),
+                n_max_cust_filter: 0,
+                n_filter_index: 1,
+                lpstr_file: file_buf.as_mut_ptr(),
+                n_max_file: file_buf.len() as u32,
+                lpstr_file_title: std::ptr::null_mut(),
+                n_max_file_title: 0,
+                lpstr_initial_dir: std::ptr::null(),
+                lpstr_title: title_w.as_ptr(),
+                flags: WIN_OFN_EXPLORER
+                    | WIN_OFN_OVERWRITEPROMPT
+                    | WIN_OFN_PATHMUSTEXIST
+                    | WIN_OFN_NOCHANGEDIR,
+                n_file_offset: 0,
+                n_file_extension: 0,
+                lpstr_def_ext: def_ext_w
+                    .as_ref()
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
+                l_cust_data: 0,
+                lpfn_hook: 0,
+                lp_template_name: std::ptr::null(),
+                pv_reserved: std::ptr::null_mut(),
+                dw_reserved: 0,
+                flags_ex: 0,
+            };
+
+            let accepted = unsafe { GetSaveFileNameW(&mut ofn) != 0 };
+            if accepted {
+                let path = decode_utf16_z(&file_buf);
+                Ok(if path.is_empty() { None } else { Some(path) })
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (default_name, extension);
+        Ok(None)
+    }
 }

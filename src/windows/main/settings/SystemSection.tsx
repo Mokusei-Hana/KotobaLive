@@ -1,0 +1,538 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Copy,
+  FolderOpen,
+  HardDrive,
+  Keyboard,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { Badge, Button, Dialog, Kbd, Switch } from "@/design-system";
+import {
+  type AppConfig,
+  type AudioCacheStats,
+  type ShortcutSettings,
+  ipc,
+  parseAppError,
+} from "@/lib/ipc";
+import { isTauriRuntime } from "../layout";
+import { DEFAULT_SHORTCUTS, formatMb } from "./types";
+
+export interface SystemSectionProps {
+  config: AppConfig;
+  appDataDir?: string;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onReopenOnboarding: () => void;
+  onNotice: (status: string | null, error?: string | null) => void;
+  onOpenDataDir?: () => Promise<void>;
+}
+
+type ShortcutKey = keyof ShortcutSettings;
+
+const SHORTCUT_ITEMS: readonly {
+  key: ShortcutKey;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: "toggle_overlay",
+    label: "显示 / 隐藏悬浮字幕窗",
+    description: "全局随时收起或唤出桌面置顶字幕条",
+  },
+  {
+    key: "toggle_click_through_lock",
+    label: "锁定 / 解锁全穿透模式",
+    description: "专注观演或无边框全屏游戏时一键锁定，完全防止鼠标误触",
+  },
+  {
+    key: "toggle_capture",
+    label: "开始 / 停止实时语音捕获",
+    description: "无需切回主控台即可快速启停实时识别与翻译",
+  },
+];
+
+const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
+
+function normalizeRecordedKey(event: KeyboardEvent): string | null {
+  if (event.key === "Escape") return null;
+  if (MODIFIER_KEYS.has(event.key)) return null;
+
+  const parts: string[] = [];
+  if (event.ctrlKey) parts.push("Ctrl");
+  if (event.altKey) parts.push("Alt");
+  if (event.shiftKey) parts.push("Shift");
+  if (event.metaKey) parts.push("Super");
+
+  const isFunctionKey = /^F([1-9]|1[0-2])$/i.test(event.key);
+  if (parts.length === 0 && !isFunctionKey) {
+    return null;
+  }
+
+  let mainKey = "";
+  if (event.code.startsWith("Key") && event.code.length === 4) {
+    mainKey = event.code.slice(3).toUpperCase();
+  } else if (event.code.startsWith("Digit") && event.code.length === 6) {
+    mainKey = event.code.slice(5);
+  } else if (isFunctionKey) {
+    mainKey = event.key.toUpperCase();
+  } else if (event.key === " ") {
+    mainKey = "Space";
+  } else if (event.key.length === 1) {
+    mainKey = event.key.toUpperCase();
+  } else {
+    mainKey = event.key;
+  }
+
+  if (!mainKey) return null;
+  parts.push(mainKey);
+  return parts.join("+");
+}
+
+export function SystemSection({
+  config,
+  appDataDir,
+  onSaveConfig,
+  onReopenOnboarding,
+  onNotice,
+  onOpenDataDir,
+}: SystemSectionProps) {
+  const [recordingKey, setRecordingKey] = useState<ShortcutKey | null>(null);
+  const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
+  const [resolvedDataDir, setResolvedDataDir] = useState<string>(
+    appDataDir ?? "",
+  );
+  const [maxMbDraft, setMaxMbDraft] = useState<number>(
+    config.storage.audio_cache_max_mb,
+  );
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+
+  useEffect(() => {
+    setMaxMbDraft(config.storage.audio_cache_max_mb);
+  }, [config.storage.audio_cache_max_mb]);
+
+  useEffect(() => {
+    if (appDataDir) {
+      setResolvedDataDir(appDataDir);
+    }
+  }, [appDataDir]);
+
+  const refreshSystemStats = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setCacheStats({
+        used_bytes: 28 * 1024 * 1024,
+        max_bytes: config.storage.audio_cache_max_mb * 1024 * 1024,
+        clip_count: 142,
+        retain_session_audio: config.storage.retain_session_audio,
+      });
+      if (!appDataDir) {
+        setResolvedDataDir("%APPDATA%\\KotobaLive");
+      }
+      return;
+    }
+
+    try {
+      const stats = await ipc.audioCacheGetStats();
+      setCacheStats(stats);
+    } catch {
+      // Non-blocking stats fetch
+    }
+
+    if (!appDataDir) {
+      try {
+        const info = await ipc.appPing();
+        setResolvedDataDir(info.app_data_dir);
+      } catch {
+        // Ignore if unavailable
+      }
+    }
+  }, [
+    appDataDir,
+    config.storage.audio_cache_max_mb,
+    config.storage.retain_session_audio,
+  ]);
+
+  useEffect(() => {
+    void refreshSystemStats();
+  }, [refreshSystemStats]);
+
+  // Global key-combo capture while recording a shortcut
+  useEffect(() => {
+    if (!recordingKey) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.key === "Escape") {
+        setRecordingKey(null);
+        return;
+      }
+
+      const combo = normalizeRecordedKey(event);
+      if (!combo) return;
+
+      const duplicate = (
+        Object.entries(config.shortcuts) as [ShortcutKey, string][]
+      ).find(
+        ([key, val]) =>
+          key !== recordingKey && val.toLowerCase() === combo.toLowerCase(),
+      );
+      if (duplicate) {
+        onNotice(null, `快捷键 ${combo} 已被其他操作占用，请换一组组合键`);
+        return;
+      }
+
+      const nextShortcuts: ShortcutSettings = {
+        ...config.shortcuts,
+        [recordingKey]: combo,
+      };
+      setRecordingKey(null);
+      void onSaveConfig({ ...config, shortcuts: nextShortcuts })
+        .then(() => onNotice(`已更新全局快捷键为 ${combo}`))
+        .catch((err) =>
+          onNotice(null, `保存快捷键失败：${parseAppError(err).message}`),
+        );
+    };
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [config, onNotice, onSaveConfig, recordingKey]);
+
+  const handleResetShortcuts = async () => {
+    setRecordingKey(null);
+    try {
+      await onSaveConfig({
+        ...config,
+        shortcuts: { ...DEFAULT_SHORTCUTS },
+      });
+      onNotice("已恢复默认全局快捷键");
+    } catch (err) {
+      onNotice(null, `重置快捷键失败：${parseAppError(err).message}`);
+    }
+  };
+
+  const handleToggleRetainAudio = (retain_session_audio: boolean) => {
+    void onSaveConfig({
+      ...config,
+      storage: { ...config.storage, retain_session_audio },
+    })
+      .then(() => void refreshSystemStats())
+      .catch((err) =>
+        onNotice(null, `保存音频保留策略失败：${parseAppError(err).message}`),
+      );
+  };
+
+  const handleCommitMaxMb = () => {
+    const clamped = Math.max(64, Math.min(4096, Math.round(maxMbDraft)));
+    setMaxMbDraft(clamped);
+    if (clamped === config.storage.audio_cache_max_mb) return;
+    void onSaveConfig({
+      ...config,
+      storage: { ...config.storage, audio_cache_max_mb: clamped },
+    })
+      .then(() => {
+        onNotice(`临时会话音频缓存上限已更新为 ${clamped} MB`);
+        void refreshSystemStats();
+      })
+      .catch((err) =>
+        onNotice(null, `保存缓存上限失败：${parseAppError(err).message}`),
+      );
+  };
+
+  const handleConfirmClearCache = async () => {
+    setClearingCache(true);
+    try {
+      let cleared = 0;
+      if (isTauriRuntime()) {
+        cleared = await ipc.audioCacheClearAll();
+      }
+      setClearDialogOpen(false);
+      await refreshSystemStats();
+      onNotice(
+        cleared > 0
+          ? `已清理 ${cleared} 条临时会话音频切片（已收藏生词永久原声完好保留）`
+          : "临时会话音频缓存已清空",
+      );
+    } catch (err) {
+      onNotice(null, `清理临时缓存失败：${parseAppError(err).message}`);
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleOpenDataDir = async () => {
+    if (!onOpenDataDir) {
+      onNotice("当前壳层尚未挂载「打开数据目录」命令，可先复制路径手动前往");
+      return;
+    }
+    try {
+      await onOpenDataDir();
+    } catch (err) {
+      onNotice(null, `打开数据目录失败：${parseAppError(err).message}`);
+    }
+  };
+
+  const handleCopyDataDir = async () => {
+    if (!resolvedDataDir) return;
+    try {
+      await navigator.clipboard.writeText(resolvedDataDir);
+      onNotice("已复制数据目录路径");
+    } catch {
+      onNotice(null, "复制路径失败，请手动选中复制");
+    }
+  };
+
+  const usedBytes = cacheStats?.used_bytes ?? 0;
+  const maxBytes =
+    cacheStats?.max_bytes ?? config.storage.audio_cache_max_mb * 1024 * 1024;
+  const usageRatio =
+    maxBytes > 0 ? Math.min(100, Math.round((usedBytes / maxBytes) * 100)) : 0;
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Global Shortcuts */}
+      <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              全局快捷键
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              点击「录制」后直接按下组合键（需包含 Ctrl / Alt / Shift 或 F1–F12），按 Esc 取消。
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            leftIcon={<RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            onClick={() => void handleResetShortcuts()}
+          >
+            恢复默认
+          </Button>
+        </div>
+
+        <div className="divide-y divide-[var(--border-subtle)]">
+          {SHORTCUT_ITEMS.map((item) => {
+            const isRecording = recordingKey === item.key;
+            const currentCombo = config.shortcuts[item.key];
+            return (
+              <div
+                key={item.key}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                    {item.label}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    {item.description}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {isRecording ? (
+                    <Badge tone="accent">请按下组合键… (Esc 取消)</Badge>
+                  ) : (
+                    <Kbd>{currentCombo}</Kbd>
+                  )}
+                  <Button
+                    size="sm"
+                    variant={isRecording ? "primary" : "secondary"}
+                    leftIcon={
+                      <Keyboard className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    }
+                    onClick={() =>
+                      setRecordingKey(isRecording ? null : item.key)
+                    }
+                  >
+                    {isRecording ? "取消录制" : "录制"}
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs text-[var(--text-muted)]">
+            <span>窗口内收折 / 展开伴随迷你控制条</span>
+            <Kbd>Ctrl+Shift+M</Kbd>
+          </div>
+        </div>
+      </section>
+
+      {/* Audio Slice Cache & Storage */}
+      <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              原句音频切片缓存与存储配额
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              会话原句音频按 LRU 配额自动循环清理；收藏到生词本的例句原声独立永久存放，不受缓存清理影响。
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="danger"
+            leftIcon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            onClick={() => setClearDialogOpen(true)}
+          >
+            清空临时会话缓存
+          </Button>
+        </div>
+
+        <div className="flex flex-col gap-4 px-4 py-4">
+          {/* Usage Bar */}
+          <div className="flex flex-col gap-1.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
+            <div className="kl-tabular flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                <HardDrive className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.5} />
+                <span>
+                  已用 {formatMb(usedBytes)} / {formatMb(maxBytes)}
+                </span>
+              </span>
+              <span className="text-[var(--text-secondary)]">
+                临时切片 {(cacheStats?.clip_count ?? 0).toLocaleString()} 条 · 占用{" "}
+                {usageRatio}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+              <div
+                className="h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-200"
+                style={{ width: `${Math.max(usageRatio > 0 ? 3 : 0, usageRatio)}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Switch
+              checked={config.storage.retain_session_audio}
+              onChange={handleToggleRetainAudio}
+              label="保留会话原句音频切片"
+              description="开启后可在「回顾 → 会话历史」中一键回放每一句原声"
+            />
+
+            <label className="flex flex-col gap-1.5 text-xs">
+              <span className="kl-tabular flex items-center justify-between text-[var(--text-secondary)]">
+                <span>临时音频缓存上限（LRU 配额）</span>
+                <span className="kl-font-mono text-[var(--text-primary)]">
+                  {maxMbDraft} MB
+                </span>
+              </span>
+              <input
+                type="range"
+                min={64}
+                max={2048}
+                step={64}
+                value={maxMbDraft}
+                onChange={(e) => setMaxMbDraft(Number(e.target.value))}
+                onMouseUp={handleCommitMaxMb}
+                onTouchEnd={handleCommitMaxMb}
+                onKeyUp={handleCommitMaxMb}
+                className="accent-[var(--accent-solid)]"
+              />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      {/* Data Directory & First-Run Onboarding */}
+      <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="divide-y divide-[var(--border-subtle)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                本地应用数据目录
+              </p>
+              <p className="kl-font-mono mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                {resolvedDataDir || "尚未读取到数据目录路径"}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!resolvedDataDir}
+                leftIcon={<Copy className="h-3.5 w-3.5" strokeWidth={1.5} />}
+                onClick={() => void handleCopyDataDir()}
+              >
+                复制路径
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                leftIcon={
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
+                }
+                onClick={() => void handleOpenDataDir()}
+              >
+                打开数据目录
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                首次开箱 3 步轻引导
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                重新走一遍语音识别、翻译服务与常用场景推色的快速向导，随时可跳过。
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              leftIcon={<Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              onClick={onReopenOnboarding}
+            >
+              重新打开首次开箱引导
+            </Button>
+          </div>
+        </div>
+      </section>
+
+      {/* Clear Temp Audio Cache Confirmation Dialog */}
+      <Dialog
+        open={clearDialogOpen}
+        onClose={() => setClearDialogOpen(false)}
+        title="清空临时会话音频缓存"
+        description="仅清理临时会话切片目录，不会影响学习数据。"
+        footer={
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setClearDialogOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              loading={clearingCache}
+              onClick={() => void handleConfirmClearCache()}
+            >
+              确认清空缓存
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-2 leading-relaxed">
+          <p>
+            即将清理{" "}
+            <span className="kl-tabular font-semibold text-[var(--text-primary)]">
+              {(cacheStats?.clip_count ?? 0).toLocaleString()} 条（约{" "}
+              {formatMb(usedBytes)}）
+            </span>
+            临时会话音频切片，清理后历史会话中的字幕文本仍完整保留，仅原声回放不再可用。
+          </p>
+          <p className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]">
+            已收藏到「生词本」的永久例句原声存放在独立目录中，绝不会被删除。
+          </p>
+        </div>
+      </Dialog>
+    </div>
+  );
+}

@@ -7,7 +7,7 @@ use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use crate::asr::cloud_common::ConnectionTestResult;
-use crate::config::{AppConfig, ConfigStore, LlmProfileConfig};
+use crate::config::{AppConfig, ConfigStore, LlmProfileConfig, LlmProviderEndpoint};
 use crate::error::{AppError, AppResult};
 use crate::glossary::GlossaryStore;
 use crate::translate::{
@@ -316,6 +316,29 @@ impl TranslationService {
             TranslationRole::Explain => resolve_effective_explain_config(&cfg),
         };
         Ok(self.llm_client.test_connection(&profile, role.as_str()).await)
+    }
+
+    /// Tests connectivity for a standalone provider endpoint entry from `TranslationSettings.providers`.
+    pub async fn test_endpoint(&self, endpoint: &LlmProviderEndpoint) -> ConnectionTestResult {
+        let label = if endpoint.name.trim().is_empty() {
+            endpoint.id.as_str()
+        } else {
+            endpoint.name.as_str()
+        };
+        let profile = LlmProfileConfig {
+            id: endpoint.id.clone(),
+            name: endpoint.name.clone(),
+            base_url: endpoint.base_url.clone(),
+            api_key: endpoint.api_key.clone(),
+            model: endpoint.default_model.clone(),
+            system_prompt: String::new(),
+            temperature: 0.2,
+            top_p: None,
+            max_tokens: Some(16),
+            timeout_ms: 15_000,
+            context_window_sentences: 0,
+        };
+        self.llm_client.test_connection(&profile, label).await
     }
 
     /// Called whenever `AppConfig` is updated; cancels in-flight translations if disabled

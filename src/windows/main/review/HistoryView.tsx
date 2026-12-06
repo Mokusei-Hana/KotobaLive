@@ -1,0 +1,1084 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  ArrowLeft,
+  Check,
+  Clock,
+  Download,
+  History,
+  Pencil,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  type AnchorRectLike,
+  WordLookupPopover,
+  type WordLookupSavePayload,
+  type WordLookupSentenceContext,
+} from "@/components";
+import {
+  Badge,
+  Button,
+  Dialog,
+  EmptyState,
+  IconButton,
+  Input,
+  ScrollArea,
+  SegmentedTabs,
+} from "@/design-system";
+import {
+  type AppConfig,
+  type SessionSummary,
+  type SubtitleToken,
+  type UtteranceRecord,
+  type UtteranceSearchHit,
+  ipc,
+  parseAppError,
+} from "@/lib/ipc";
+import { HistoryExportDialog } from "./HistoryExportDialog";
+import {
+  type ActiveHistoryTokenSelection,
+  HistoryTimelineList,
+} from "./HistoryTimelineList";
+import {
+  type AudioClipPlayer,
+  formatAsrProviderLabel,
+  formatSessionDateTime,
+  formatSessionDuration,
+  formatSourceModeLabel,
+  formatUtteranceTimestamp,
+  isTauriRuntime,
+  splitHighlightSegments,
+} from "./reviewUtils";
+
+const SESSIONS_PAGE_SIZE = 50;
+const UTTERANCES_PAGE_SIZE = 200;
+
+type SearchScope = "all" | "current";
+
+interface ActiveLookupState {
+  utterance: UtteranceRecord;
+  token: SubtitleToken;
+  tokenIndex: number;
+  anchorRect: AnchorRectLike;
+}
+
+export interface HistoryViewProps {
+  config: AppConfig;
+  appDataDir?: string;
+  audioPlayer: AudioClipPlayer;
+  onVocabMutated: () => Promise<void>;
+  onNavigateSettings?: () => void;
+  onNotice: (status: string | null, error?: string | null) => void;
+  onPickSavePath?: (opts: {
+    defaultName: string;
+    extension: string;
+  }) => Promise<string | null>;
+}
+
+function toAnchorRectLike(rect: DOMRect): AnchorRectLike {
+  return {
+    top: Math.round(rect.top * 10) / 10,
+    bottom: Math.round(rect.bottom * 10) / 10,
+    left: Math.round(rect.left * 10) / 10,
+    right: Math.round(rect.right * 10) / 10,
+    width: Math.round(rect.width * 10) / 10,
+    height: Math.round(rect.height * 10) / 10,
+  };
+}
+
+function SearchHitHighlight({
+  text,
+  query,
+}: {
+  text: string;
+  query: string;
+}) {
+  const segments = useMemo(
+    () => splitHighlightSegments(text, query),
+    [query, text],
+  );
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.highlighted ? (
+          <mark
+            key={idx}
+            className="rounded-[3px] bg-[var(--accent-soft-strong)] px-0.5 font-medium text-[var(--accent-text)]"
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+export function HistoryView({
+  config,
+  appDataDir,
+  audioPlayer,
+  onVocabMutated,
+  onNavigateSettings,
+  onNotice,
+  onPickSavePath,
+}: HistoryViewProps) {
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [hasMoreSessions, setHasMoreSessions] = useState(false);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    null,
+  );
+  // On narrow windows (< md), toggle cleanly between session list and timeline detail.
+  const [narrowPane, setNarrowPane] = useState<"list" | "detail">("list");
+
+  const [utterances, setUtterances] = useState<UtteranceRecord[]>([]);
+  const [loadingUtterances, setLoadingUtterances] = useState(false);
+  const [loadingMoreUtterances, setLoadingMoreUtterances] = useState(false);
+  const [hasMoreUtterances, setHasMoreUtterances] = useState(false);
+  const [showFurigana, setShowFurigana] = useState(config.overlay.show_furigana);
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<SearchScope>("all");
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchHits, setSearchHits] = useState<UtteranceSearchHit[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Highlight & jump state
+  const [highlightedUtteranceId, setHighlightedUtteranceId] = useState<
+    string | null
+  >(null);
+  const [jumpRequest, setJumpRequest] = useState<{
+    utteranceId: string;
+    seq: number;
+  } | null>(null);
+  const jumpSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
+
+  // Inline rename & delete state
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(
+    null,
+  );
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  // Export dialog
+  const [exportOpen, setExportOpen] = useState(false);
+
+  // Word lookup & vocab saved state
+  const [activeLookup, setActiveLookup] = useState<ActiveLookupState | null>(
+    null,
+  );
+  const [savedLemmaMap, setSavedLemmaMap] = useState<Record<string, boolean>>(
+    {},
+  );
+
+  useEffect(() => {
+    setShowFurigana(config.overlay.show_furigana);
+  }, [config.overlay.show_furigana]);
+
+  const selectedSession = useMemo(
+    () => sessions.find((s) => s.id === selectedSessionId) ?? null,
+    [selectedSessionId, sessions],
+  );
+
+  const loadSessions = useCallback(
+    async (append = false) => {
+      if (!isTauriRuntime()) return;
+      setLoadingSessions(true);
+      try {
+        const offset = append ? sessions.length : 0;
+        const batch = await ipc.historyListSessions(SESSIONS_PAGE_SIZE, offset);
+        setHasMoreSessions(batch.length >= SESSIONS_PAGE_SIZE);
+        setSessions((prev) => {
+          const next = append ? [...prev, ...batch] : batch;
+          if (!append) {
+            setSelectedSessionId((curr) => {
+              if (curr && next.some((s) => s.id === curr)) return curr;
+              return next[0]?.id ?? null;
+            });
+          }
+          return next;
+        });
+      } catch (err) {
+        onNotice(null, `加载会话历史失败：${parseAppError(err).message}`);
+      } finally {
+        setLoadingSessions(false);
+      }
+    },
+    [onNotice, sessions.length],
+  );
+
+  useEffect(() => {
+    void loadSessions(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const loadSessionUtterances = useCallback(
+    async (
+      sessionId: string,
+      opts?: { targetUtteranceId?: string; highlightAfterLoad?: boolean },
+    ) => {
+      if (!isTauriRuntime()) return;
+      const seq = ++loadSeqRef.current;
+      setLoadingUtterances(true);
+      setActiveLookup(null);
+
+      try {
+        let collected: UtteranceRecord[] = [];
+        let offset = 0;
+        let more = true;
+
+        // Load first page; if jumping to a specific utterance in a long session, paginate until found.
+        while (more) {
+          const page = await ipc.historyGetSessionUtterances(
+            sessionId,
+            UTTERANCES_PAGE_SIZE,
+            offset,
+          );
+          if (loadSeqRef.current !== seq) return;
+          collected = collected.concat(page);
+          offset += page.length;
+          more = page.length >= UTTERANCES_PAGE_SIZE;
+
+          if (!opts?.targetUtteranceId) break;
+          if (collected.some((u) => u.id === opts.targetUtteranceId)) break;
+          // Safety ceiling (up to 4000 utterances when searching deep into a session)
+          if (offset >= 4000) break;
+        }
+
+        if (loadSeqRef.current !== seq) return;
+        setUtterances(collected);
+        setHasMoreUtterances(more);
+
+        if (opts?.targetUtteranceId) {
+          const targetId = opts.targetUtteranceId;
+          setHighlightedUtteranceId(targetId);
+          setJumpRequest({ utteranceId: targetId, seq: ++jumpSeqRef.current });
+        } else if (!opts?.highlightAfterLoad) {
+          setHighlightedUtteranceId(null);
+        }
+      } catch (err) {
+        if (loadSeqRef.current !== seq) return;
+        onNotice(null, `加载会话字幕失败：${parseAppError(err).message}`);
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setLoadingUtterances(false);
+        }
+      }
+    },
+    [onNotice],
+  );
+
+  // Load utterances whenever selected session changes (unless jumpToHit triggers its own load).
+  const skipNextAutoLoadRef = useRef(false);
+  useEffect(() => {
+    if (!selectedSessionId) {
+      setUtterances([]);
+      setHasMoreUtterances(false);
+      return;
+    }
+    if (skipNextAutoLoadRef.current) {
+      skipNextAutoLoadRef.current = false;
+      return;
+    }
+    void loadSessionUtterances(selectedSessionId);
+  }, [loadSessionUtterances, selectedSessionId]);
+
+  const handleLoadMoreUtterances = useCallback(async () => {
+    if (!selectedSessionId || loadingMoreUtterances || !hasMoreUtterances) {
+      return;
+    }
+    if (!isTauriRuntime()) return;
+    const seq = loadSeqRef.current;
+    setLoadingMoreUtterances(true);
+    try {
+      const nextPage = await ipc.historyGetSessionUtterances(
+        selectedSessionId,
+        UTTERANCES_PAGE_SIZE,
+        utterances.length,
+      );
+      if (loadSeqRef.current !== seq) return;
+      setUtterances((prev) => {
+        const seen = new Set(prev.map((u) => u.id));
+        const deduped = nextPage.filter((u) => !seen.has(u.id));
+        return [...prev, ...deduped];
+      });
+      setHasMoreUtterances(nextPage.length >= UTTERANCES_PAGE_SIZE);
+    } catch (err) {
+      onNotice(null, `加载更多字幕失败：${parseAppError(err).message}`);
+    } finally {
+      setLoadingMoreUtterances(false);
+    }
+  }, [
+    hasMoreUtterances,
+    loadingMoreUtterances,
+    onNotice,
+    selectedSessionId,
+    utterances.length,
+  ]);
+
+  // Debounced full-text search
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchHits([]);
+      setSearchOpen(false);
+      setSearchLoading(false);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setSearchOpen(true);
+      setSearchHits([]);
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    setSearchOpen(true);
+    setSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      const scopeSessionId =
+        searchScope === "current" ? selectedSessionId : null;
+      void ipc
+        .historySearch(trimmed, scopeSessionId, 80)
+        .then((hits) => {
+          if (searchSeqRef.current !== seq) return;
+          setSearchHits(hits);
+        })
+        .catch((err) => {
+          if (searchSeqRef.current !== seq) return;
+          onNotice(null, `全文检索失败：${parseAppError(err).message}`);
+        })
+        .finally(() => {
+          if (searchSeqRef.current === seq) {
+            setSearchLoading(false);
+          }
+        });
+    }, 240);
+
+    return () => window.clearTimeout(timer);
+  }, [onNotice, searchQuery, searchScope, selectedSessionId]);
+
+  const handleJumpToHit = useCallback(
+    async (hit: UtteranceSearchHit) => {
+      const targetSessionId = hit.utterance.session_id;
+      const targetUtteranceId = hit.utterance.id;
+      setNarrowPane("detail");
+
+      // Ensure session is present in left list if it was beyond page 1.
+      if (!sessions.some((s) => s.id === targetSessionId)) {
+        setSessions((prev) => [
+          {
+            id: targetSessionId,
+            title: hit.session_title,
+            source_label: "",
+            source_mode: "",
+            asr_provider: "",
+            glossary_profile_id: null,
+            started_at: hit.session_started_at,
+            ended_at: null,
+            utterance_count: 0,
+          },
+          ...prev,
+        ]);
+      }
+
+      if (
+        targetSessionId === selectedSessionId &&
+        utterances.some((u) => u.id === targetUtteranceId)
+      ) {
+        setHighlightedUtteranceId(targetUtteranceId);
+        setJumpRequest({
+          utteranceId: targetUtteranceId,
+          seq: ++jumpSeqRef.current,
+        });
+        setSearchOpen(false);
+        return;
+      }
+
+      if (targetSessionId !== selectedSessionId) {
+        skipNextAutoLoadRef.current = true;
+        setSelectedSessionId(targetSessionId);
+      }
+      setSearchOpen(false);
+      await loadSessionUtterances(targetSessionId, {
+        targetUtteranceId,
+        highlightAfterLoad: true,
+      });
+    },
+    [loadSessionUtterances, selectedSessionId, sessions, utterances],
+  );
+
+  // Inline rename handlers
+  const startRename = (sess: SessionSummary) => {
+    setRenamingSessionId(sess.id);
+    setRenameDraft(sess.title);
+  };
+
+  const cancelRename = () => {
+    setRenamingSessionId(null);
+    setRenameDraft("");
+  };
+
+  const commitRename = async () => {
+    if (!renamingSessionId) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      onNotice(null, "会话标题不能为空。");
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === renamingSessionId ? { ...s, title: trimmed } : s,
+        ),
+      );
+      cancelRename();
+      return;
+    }
+
+    setRenameSaving(true);
+    try {
+      const updated = await ipc.historyRenameSession(
+        renamingSessionId,
+        trimmed,
+      );
+      setSessions((prev) =>
+        prev.map((s) => (s.id === updated.id ? updated : s)),
+      );
+      onNotice("会话已重命名", null);
+      cancelRename();
+    } catch (err) {
+      onNotice(null, `重命名失败：${parseAppError(err).message}`);
+    } finally {
+      setRenameSaving(false);
+    }
+  };
+
+  // Delete session handler
+  const confirmDeleteSession = async () => {
+    if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
+    if (!isTauriRuntime()) {
+      setSessions((prev) => prev.filter((s) => s.id !== targetId));
+      setDeleteTarget(null);
+      return;
+    }
+
+    setDeleting(true);
+    try {
+      await audioPlayer.stop();
+      await ipc.historyDeleteSession(targetId);
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== targetId);
+        if (selectedSessionId === targetId) {
+          setSelectedSessionId(next[0]?.id ?? null);
+          setNarrowPane("list");
+        }
+        return next;
+      });
+      setSearchHits((prev) =>
+        prev.filter((h) => h.utterance.session_id !== targetId),
+      );
+      setDeleteTarget(null);
+      onNotice("已删除会话及其临时音频缓存", null);
+    } catch (err) {
+      onNotice(null, `删除会话失败：${parseAppError(err).message}`);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  // Token click & vocab check
+  const handleTokenClick = useCallback(
+    ({
+      utterance,
+      token,
+      tokenIndex,
+      anchorRect,
+    }: {
+      utterance: UtteranceRecord;
+      token: SubtitleToken;
+      tokenIndex: number;
+      anchorRect: DOMRect;
+    }) => {
+      setActiveLookup({
+        utterance,
+        token,
+        tokenIndex,
+        anchorRect: toAnchorRectLike(anchorRect),
+      });
+
+      const lemma = token.lemma.trim() || token.surface.trim();
+      if (lemma && isTauriRuntime()) {
+        void ipc
+          .vocabExists(lemma)
+          .then((existing) => {
+            setSavedLemmaMap((prev) => ({
+              ...prev,
+              [lemma]: existing !== null,
+            }));
+          })
+          .catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const handleSaveVocab = useCallback(
+    async (payload: WordLookupSavePayload): Promise<boolean> => {
+      if (!isTauriRuntime()) {
+        onNotice(null, "浏览器预览模式无法写入本地生词本。");
+        return false;
+      }
+      const lemma =
+        payload.token.lemma.trim() || payload.token.surface.trim();
+      if (!lemma) return false;
+      try {
+        await ipc.vocabAdd({
+          lemma,
+          surface: payload.token.surface.trim() || lemma,
+          reading: payload.token.reading.trim(),
+          pos: payload.token.pos.trim(),
+          meaning_summary: payload.primaryMeaning.trim(),
+          ai_note: payload.aiExplanation?.trim() || null,
+          example_sentence_ja: payload.sentenceContext.textJa,
+          example_translation: payload.sentenceContext.translation ?? null,
+          source_utterance_id: payload.sentenceContext.utteranceId,
+          duplicate_strategy: "update_existing",
+        });
+        setSavedLemmaMap((prev) => ({ ...prev, [lemma]: true }));
+        await onVocabMutated();
+        onNotice(`已收藏「${lemma}」至生词本`, null);
+        return true;
+      } catch (err) {
+        onNotice(null, `收藏生词失败：${parseAppError(err).message}`);
+        return false;
+      }
+    },
+    [onNotice, onVocabMutated],
+  );
+
+  const selectedToken: ActiveHistoryTokenSelection | null = activeLookup
+    ? {
+        utteranceId: activeLookup.utterance.id,
+        tokenIndex: activeLookup.tokenIndex,
+      }
+    : null;
+
+  const lookupSentenceContext: WordLookupSentenceContext | null = useMemo(() => {
+    if (!activeLookup) return null;
+    return {
+      utteranceId: activeLookup.utterance.id,
+      textJa: activeLookup.utterance.text_ja,
+      translation: activeLookup.utterance.translation,
+      sessionId: activeLookup.utterance.session_id,
+      timestampMs: activeLookup.utterance.timestamp_ms,
+      hasAudioClip: activeLookup.utterance.has_audio_clip,
+      tokenIndex: activeLookup.tokenIndex,
+    };
+  }, [activeLookup]);
+
+  const activeLookupIsSaved = useMemo(() => {
+    if (!activeLookup) return undefined;
+    const lemma =
+      activeLookup.token.lemma.trim() || activeLookup.token.surface.trim();
+    return savedLemmaMap[lemma];
+  }, [activeLookup, savedLemmaMap]);
+
+  const shouldIgnoreOutsideClick = useCallback((target: EventTarget | null) => {
+    if (!(target instanceof Element)) return false;
+    return Boolean(target.closest("[data-review-subtitle-tokens]"));
+  }, []);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+      {/* Compact Search Bar */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="min-w-[200px] flex-1">
+          <Input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onFocus={() => {
+              if (searchQuery.trim()) setSearchOpen(true);
+            }}
+            placeholder="检索日语原文或中文译文…"
+            aria-label="检索历史字幕"
+            leading={<Search className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            trailing={
+              searchQuery ? (
+                <button
+                  type="button"
+                  aria-label="清空搜索"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setSearchHits([]);
+                    setSearchOpen(false);
+                  }}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </button>
+              ) : undefined
+            }
+          />
+        </div>
+
+        <SegmentedTabs<SearchScope>
+          aria-label="搜索范围"
+          variant="control"
+          value={searchScope}
+          onChange={setSearchScope}
+          items={[
+            { value: "all", label: "全部会话" },
+            { value: "current", label: "当前会话" },
+          ]}
+        />
+
+        <IconButton
+          subtle
+          size="md"
+          aria-label="刷新会话历史"
+          title="刷新会话列表"
+          onClick={() => void loadSessions(false)}
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${loadingSessions ? "animate-spin" : ""}`}
+            strokeWidth={1.5}
+          />
+        </IconButton>
+      </div>
+
+      {/* Inline Search Results Drawer */}
+      {searchOpen && searchQuery.trim() && (
+        <div className="kl-pop-in flex max-h-[240px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2 text-xs">
+            <span className="kl-tabular font-medium text-[var(--text-secondary)]">
+              {searchLoading
+                ? "正在检索…"
+                : `找到 ${searchHits.length} 条匹配字幕`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(false)}
+              className="text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              收起结果
+            </button>
+          </div>
+          {searchHits.length === 0 && !searchLoading ? (
+            <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+              未找到包含「{searchQuery.trim()}」的字幕记录
+            </div>
+          ) : (
+            <ScrollArea className="divide-y divide-[var(--border-subtle)]">
+              {searchHits.map((hit) => (
+                <button
+                  key={`${hit.utterance.session_id}-${hit.utterance.id}`}
+                  type="button"
+                  onClick={() => void handleJumpToHit(hit)}
+                  className="flex w-full flex-col gap-1 px-3.5 py-2.5 text-left transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                    <span className="truncate font-medium text-[var(--text-secondary)]">
+                      {hit.session_title}
+                    </span>
+                    <span className="kl-tabular kl-font-mono shrink-0">
+                      {formatUtteranceTimestamp(
+                        hit.utterance.timestamp_ms,
+                        hit.session_started_at,
+                      )}
+                    </span>
+                  </div>
+                  <p className="kl-font-jp truncate text-[13px] text-[var(--text-primary)]">
+                    <SearchHitHighlight
+                      text={hit.utterance.text_ja}
+                      query={searchQuery}
+                    />
+                  </p>
+                  {hit.utterance.translation && (
+                    <p className="truncate text-xs text-[var(--text-secondary)]">
+                      <SearchHitHighlight
+                        text={hit.utterance.translation}
+                        query={searchQuery}
+                      />
+                    </p>
+                  )}
+                </button>
+              ))}
+            </ScrollArea>
+          )}
+        </div>
+      )}
+
+      {/* Main Responsive 2-Column Split: Session List + Utterance Timeline */}
+      {sessions.length === 0 && !loadingSessions ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <EmptyState
+            className="w-full max-w-md"
+            icon={<History className="h-4 w-4" strokeWidth={1.5} />}
+            title={
+              isTauriRuntime()
+                ? "暂无会话历史记录"
+                : "会话历史（桌面端可用）"
+            }
+            description={
+              isTauriRuntime()
+                ? "在「实时」页面开启音频捕获后，系统会自动按场次保存双语字幕与原句音频切片，随时可回来检索与回听。"
+                : "当前为浏览器预览模式；启动桌面端后可查看本地 SQLite 会话记录与原声切片。"
+            }
+          />
+        </div>
+      ) : (
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden md:grid-cols-[276px_minmax(0,1fr)]">
+          {/* Left Rail: Session List */}
+          <aside
+            className={`flex min-h-0 flex-col overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${
+              narrowPane === "detail" ? "hidden md:flex" : "flex"
+            }`}
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                会话列表
+              </span>
+              <span className="kl-tabular text-[11px] text-[var(--text-muted)]">
+                {sessions.length} 场
+              </span>
+            </div>
+
+            <ScrollArea className="min-h-0 flex-1 divide-y divide-[var(--border-subtle)]">
+              {sessions.map((sess) => {
+                const isSelected = sess.id === selectedSessionId;
+                const isRenaming = renamingSessionId === sess.id;
+
+                return (
+                  <div
+                    key={sess.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (isRenaming) return;
+                      setSelectedSessionId(sess.id);
+                      setNarrowPane("detail");
+                    }}
+                    onKeyDown={(e) => {
+                      if (isRenaming) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedSessionId(sess.id);
+                        setNarrowPane("detail");
+                      }
+                    }}
+                    className={`group relative flex flex-col gap-1.5 px-3.5 py-2.5 text-left transition-colors duration-[130ms] cursor-pointer ${
+                      isSelected
+                        ? "bg-[var(--accent-soft)]"
+                        : "hover:bg-[var(--bg-subtle)]"
+                    }`}
+                  >
+                    {isRenaming ? (
+                      <div
+                        className="flex items-center gap-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          disabled={renameSaving}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void commitRename();
+                            if (e.key === "Escape") cancelRename();
+                          }}
+                          className="h-7 min-w-0 flex-1 rounded-[var(--radius-control)] border border-[var(--accent-border)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:outline-none"
+                        />
+                        <IconButton
+                          size="sm"
+                          aria-label="保存会话名称"
+                          disabled={renameSaving}
+                          onClick={() => void commitRename()}
+                          className="!h-6 !w-6"
+                        >
+                          <Check className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </IconButton>
+                        <IconButton
+                          size="sm"
+                          aria-label="取消重命名"
+                          onClick={cancelRename}
+                          className="!h-6 !w-6"
+                        >
+                          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        </IconButton>
+                      </div>
+                    ) : (
+                      <div className="flex items-start justify-between gap-1.5">
+                        <p
+                          className={`truncate text-[13px] font-medium leading-snug ${
+                            isSelected
+                              ? "text-[var(--accent-text)]"
+                              : "text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {sess.title}
+                        </p>
+                        <div
+                          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-[130ms] group-hover:opacity-100 focus-within:opacity-100"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <IconButton
+                            size="sm"
+                            aria-label={`重命名会话 ${sess.title}`}
+                            title="重命名"
+                            onClick={() => startRename(sess)}
+                            className="!h-6 !w-6"
+                          >
+                            <Pencil className="h-3 w-3" strokeWidth={1.5} />
+                          </IconButton>
+                          <IconButton
+                            size="sm"
+                            aria-label={`删除会话 ${sess.title}`}
+                            title="删除会话"
+                            onClick={() => setDeleteTarget(sess)}
+                            className="!h-6 !w-6 hover:!text-[var(--status-danger)]"
+                          >
+                            <Trash2 className="h-3 w-3" strokeWidth={1.5} />
+                          </IconButton>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--text-muted)]">
+                      <span className="kl-tabular inline-flex items-center gap-1">
+                        <Clock className="h-3 w-3" strokeWidth={1.5} />
+                        {formatSessionDateTime(sess.started_at)}
+                      </span>
+                      <span className="kl-tabular">
+                        {formatSessionDuration(sess.started_at, sess.ended_at)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge
+                        tone="neutral"
+                        className="!px-2 !py-0 !text-[10.5px]"
+                      >
+                        {formatSourceModeLabel(sess.source_mode)}
+                      </Badge>
+                      <span className="kl-tabular text-[11px] text-[var(--text-muted)]">
+                        {sess.utterance_count} 句
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {hasMoreSessions && (
+                <div className="p-2.5 text-center">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={loadingSessions}
+                    onClick={() => void loadSessions(true)}
+                  >
+                    加载更早会话
+                  </Button>
+                </div>
+              )}
+            </ScrollArea>
+          </aside>
+
+          {/* Right Pane: Bilingual Ruby Utterance Timeline */}
+          <section
+            className={`flex min-h-0 flex-col overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${
+              narrowPane === "list" ? "hidden md:flex" : "flex"
+            }`}
+          >
+            {selectedSession ? (
+              <>
+                <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <IconButton
+                      size="sm"
+                      aria-label="返回会话列表"
+                      onClick={() => setNarrowPane("list")}
+                      className="md:hidden"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </IconButton>
+                    <div className="min-w-0">
+                      <h2 className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {selectedSession.title}
+                      </h2>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
+                        <span className="kl-tabular">
+                          {formatSessionDateTime(selectedSession.started_at)}
+                        </span>
+                        <span className="kl-tabular">
+                          {formatSessionDuration(
+                            selectedSession.started_at,
+                            selectedSession.ended_at,
+                          )}
+                        </span>
+                        {selectedSession.source_label && (
+                          <span className="max-w-[180px] truncate">
+                            · {selectedSession.source_label}
+                          </span>
+                        )}
+                        {selectedSession.asr_provider && (
+                          <span>
+                            ·{" "}
+                            {formatAsrProviderLabel(
+                              selectedSession.asr_provider,
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      active={showFurigana}
+                      onClick={() => setShowFurigana((v) => !v)}
+                    >
+                      假名
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      leftIcon={
+                        <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      }
+                      onClick={() => setExportOpen(true)}
+                    >
+                      导出
+                    </Button>
+                  </div>
+                </header>
+
+                {loadingUtterances ? (
+                  <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                    正在加载字幕时间轴…
+                  </div>
+                ) : utterances.length === 0 ? (
+                  <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+                    <EmptyState
+                      title="该场会话暂无字幕记录"
+                      description="未能检索到已保存的定稿字幕。"
+                    />
+                  </div>
+                ) : (
+                  <HistoryTimelineList
+                    sessionId={selectedSession.id}
+                    sessionStartedAt={selectedSession.started_at}
+                    utterances={utterances}
+                    totalCount={selectedSession.utterance_count}
+                    hasMore={hasMoreUtterances}
+                    loadingMore={loadingMoreUtterances}
+                    showFurigana={showFurigana}
+                    highlightQuery={searchQuery}
+                    highlightedUtteranceId={highlightedUtteranceId}
+                    jumpRequest={jumpRequest}
+                    selectedToken={selectedToken}
+                    audioPlayer={audioPlayer}
+                    onLoadMore={() => void handleLoadMoreUtterances()}
+                    onTokenClick={handleTokenClick}
+                  />
+                )}
+              </>
+            ) : (
+              <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+                <EmptyState
+                  title="选择左侧会话查看时间轴"
+                  description="点击任意历史场次，即可浏览带假名的双语记录、回放原声并点词收藏。"
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Delete Confirmation Dialog */}
+      <Dialog
+        open={deleteTarget !== null}
+        onClose={() => !deleting && setDeleteTarget(null)}
+        title="确认删除会话"
+        description="删除后无法恢复该场会话记录及其临时音频缓存；已收藏至生词本的永久例句音频不受影响。"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={deleting}
+              onClick={() => void confirmDeleteSession()}
+            >
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        {deleteTarget && (
+          <p className="text-[13px] text-[var(--text-primary)]">
+            即将删除会话「
+            <span className="font-semibold">{deleteTarget.title}</span>」（共{" "}
+            <span className="kl-tabular">{deleteTarget.utterance_count}</span>{" "}
+            句）。
+          </p>
+        )}
+      </Dialog>
+
+      {/* Export Dialog */}
+      <HistoryExportDialog
+        open={exportOpen}
+        session={selectedSession}
+        appDataDir={appDataDir}
+        onClose={() => setExportOpen(false)}
+        onPickSavePath={onPickSavePath}
+        onNotice={onNotice}
+      />
+
+      {/* Unified Workbench Word Lookup Popover */}
+      <WordLookupPopover
+        open={activeLookup !== null}
+        anchorRect={activeLookup?.anchorRect ?? null}
+        token={activeLookup?.token ?? null}
+        sentenceContext={lookupSentenceContext}
+        mode="workbench"
+        onClose={() => setActiveLookup(null)}
+        onSaveVocab={handleSaveVocab}
+        isSavedVocab={activeLookupIsSaved}
+        shouldIgnoreOutsideClick={shouldIgnoreOutsideClick}
+        onOpenDictionarySettings={
+          onNavigateSettings
+            ? () => {
+                setActiveLookup(null);
+                onNavigateSettings();
+              }
+            : undefined
+        }
+      />
+    </div>
+  );
+}

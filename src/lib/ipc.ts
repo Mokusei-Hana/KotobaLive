@@ -826,6 +826,8 @@ export const ipc = {
 
   translateTestProfile: (role: TranslationRole) =>
     invoke<ConnectionTestResult>("translate_test_profile", { role }),
+  translateTestEndpoint: (endpoint: LlmProviderEndpoint) =>
+    invoke<ConnectionTestResult>("translate_test_endpoint", { endpoint }),
   translateListPresets: () => invoke<LlmPreset[]>("translate_list_presets"),
   translateSentenceManual: (utteranceId: string, textJa: string) =>
     invoke<string>("translate_sentence_manual", { utteranceId, textJa }),
@@ -889,12 +891,14 @@ export const ipc = {
     format: ExportFormat,
     includeTranslation: boolean,
     outputPath: string,
+    contentMode?: SubtitleDisplayMode | null,
   ) =>
     invoke<ExportSessionResult>("history_export_session", {
       sessionId,
       format,
       includeTranslation,
       outputPath,
+      contentMode: contentMode ?? null,
     }),
   audioCacheGetStats: () =>
     invoke<AudioCacheStats>("audio_cache_get_stats"),
@@ -934,5 +938,17 @@ export const ipc = {
     invoke<ExportTsvResult>("vocab_export_tsv", {
       outputPath,
       filter: filter ?? null,
+    }),
+
+  systemOpenDataDir: () => invoke<void>("system_open_data_dir"),
+  dialogPickOpenFile: (title?: string | null, extensions?: string[]) =>
+    invoke<string | null>("dialog_pick_open_file", {
+      title: title ?? null,
+      extensions: extensions ?? null,
+    }),
+  dialogPickSaveFile: (defaultName?: string | null, extension?: string | null) =>
+    invoke<string | null>("dialog_pick_save_file", {
+      defaultName: defaultName ?? null,
+      extension: extension ?? null,
     }),
 };
