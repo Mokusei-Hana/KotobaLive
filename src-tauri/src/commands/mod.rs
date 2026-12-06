@@ -32,6 +32,7 @@ use crate::AppState;
 pub struct AppHealthInfo {
     pub version: String,
     pub app_data_dir: String,
+    pub is_portable: bool,
     pub os_name: String,
     pub os_version: String,
     pub os_build: Option<u32>,
@@ -43,6 +44,7 @@ pub async fn app_ping(state: State<'_, AppState>) -> AppResult<AppHealthInfo> {
     Ok(AppHealthInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         app_data_dir: state.paths.data_dir.to_string_lossy().to_string(),
+        is_portable: state.paths.is_portable,
         os_name,
         os_version,
         os_build,

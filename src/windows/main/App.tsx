@@ -357,6 +357,7 @@ export function MainApp({
               config={effectiveConfig}
               resolvedThemeMode={resolvedMode}
               appDataDir={health?.app_data_dir}
+              isPortable={health?.is_portable}
               initialSection={settingsSection}
               onSaveConfig={persistConfig}
               onReopenOnboarding={() => setOnboardingOpen(true)}

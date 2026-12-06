@@ -280,15 +280,34 @@ fn init_logging(logs_dir: &Path) -> WorkerGuard {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    let portable_data_dir = paths::detect_portable_data_dir();
+    if let Some(ref data_dir) = portable_data_dir {
+        let webview2_dir = data_dir.join("webview2");
+        if let Err(err) = std::fs::create_dir_all(&webview2_dir) {
+            eprintln!(
+                "Warning: failed to create portable WebView2 directory {}: {err}",
+                webview2_dir.display()
+            );
+        }
+        for window in &mut context.config_mut().app.windows {
+            window.data_directory = Some(webview2_dir.clone());
+        }
+    }
+
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(overlay::handle_global_shortcut_event)
                 .build(),
         )
-        .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
-            let paths = AppPaths::from_data_dir(data_dir)?;
+        .setup(move |app| {
+            let paths = if let Some(data_dir) = portable_data_dir {
+                AppPaths::from_data_dir_with_mode(data_dir, true)?
+            } else {
+                let data_dir = app.path().app_data_dir()?;
+                AppPaths::from_data_dir_with_mode(data_dir, false)?
+            };
             let log_guard = init_logging(&paths.logs_dir);
 
             let config = Arc::new(ConfigStore::load_or_init(paths.config_file.clone())?);
@@ -345,6 +364,7 @@ pub fn run() {
 
             info!(
                 data_dir = %paths.data_dir.display(),
+                is_portable = paths.is_portable,
                 "KotobaLive backend initialized"
             );
 
@@ -490,6 +510,6 @@ pub fn run() {
             commands::dialog_pick_open_file,
             commands::dialog_pick_save_file,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running KotobaLive");
 }

@@ -58,6 +58,7 @@ export function SettingsCenterView({
   config,
   resolvedThemeMode,
   appDataDir,
+  isPortable,
   initialSection = "appearance",
   onSaveConfig,
   onReopenOnboarding,
@@ -129,6 +130,7 @@ export function SettingsCenterView({
             <SystemSection
               config={config}
               appDataDir={appDataDir}
+              isPortable={isPortable}
               onSaveConfig={onSaveConfig}
               onReopenOnboarding={onReopenOnboarding}
               onNotice={onNotice}

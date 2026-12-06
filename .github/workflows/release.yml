@@ -1,0 +1,199 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_label:
+        description: "Dry-run artifact version label (workflow_dispatch does not publish a GitHub Release)"
+        required: false
+        default: "v0.1.0-preview"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build Windows Installer & Portable ZIP
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        shell: pwsh
+        run: |
+          $isTag = "${{ startsWith(github.ref, 'refs/tags/') }}" -eq "true"
+          $tag = if ($isTag) { "${{ github.ref_name }}" } else { "${{ inputs.tag_label || 'v0.1.0-preview' }}" }
+          "IS_TAG_RELEASE=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release tag: $tag (publish=$isTag)"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Configure Windows native toolchain (LIBCLANG_PATH & CMake)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+          )
+          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          if (-not $found) {
+            Write-Host "Installing LLVM via Chocolatey for libclang.dll..."
+            choco install llvm -y --no-progress
+            $found = "C:\Program Files\LLVM\bin"
+          }
+          if (-not (Test-Path (Join-Path $found "libclang.dll"))) {
+            throw "libclang.dll not found under $found"
+          }
+          Write-Host "Using LIBCLANG_PATH=$found"
+          "LIBCLANG_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend & Rust before bundling
+        run: |
+          pnpm run typecheck
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows Installers (NSIS / MSI) and create GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Empty tagName on workflow_dispatch builds installers without creating a release
+          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseName: "KotobaLive ${{ github.ref_name }}"
+          releaseDraft: false
+          prerelease: false
+          releaseBody: |
+            ## KotobaLive ${{ github.ref_name }}
+
+            Open-source AI real-time Japanese subtitle & immersive language learning desktop app for Windows.
+
+            ### Highlights
+            - **Three-Source WASAPI Audio Capture**: Single-app Process Loopback (Win10 Build 20348+ / Win11), System Loopback, and Microphone input with automatic Win10 build detection & guided fallback.
+            - **Hybrid Local & Cloud ASR**: Local `whisper.cpp` (portable AVX2 CPU baseline, zero GPU DLL dependencies) + Silero VAD V5 with in-app model downloads (`Kotoba-Whisper v2`, `Whisper Small/Base`), plus cloud streaming via Deepgram Nova-3 & OpenAI-Compatible endpoints.
+            - **Dual-Role OpenAI-Compatible Translation & AI Context Explain**: Independent real-time translation & word-explanation models, sliding context window, Scene Presets with per-scene overrides, and Custom Idol/Streamer Glossaries.
+            - **Zero-Injection Smart Overlay & 8 Oshi Accents**: Transparent topmost subtitle bar with 30 Hz smart hover pass-through, accurate kanji `<ruby>` furigana (`lindera`), Light/Dark sync, and 8 curated OKLCH accent presets (`shiro`, `sakura`, `mint`, `fuji`, `ruri`, `kohaku`, `himawari`, `sumi`).
+            - **Offline Dictionaries & FSRS Learning Loop**: Built-in 24,753-entry SQLite dictionary + Yomitan `.zip` import, session history with original audio clip replay & SRT/Markdown export, Vocabulary Notebook, FSRS flashcards, and AnkiConnect / TSV export.
+
+            ### Installer vs. Portable Edition
+            - **Installer (`*_x64-setup.exe` / `*.msi`)**: Standard current-user Windows installer (no admin privileges required). Stores data in `%APPDATA%\com.kotobalive.app\`.
+            - **Portable (`KotobaLive_${{ github.ref_name }}_x64-portable.zip`)**: Extract-and-run archive bundled with a `portable` marker file. Stores all config, SQLite databases, downloaded Whisper models, audio clips, and WebView2 data inside `<folder>\data\`.
+            - **WebView2 Runtime**: Pre-installed on Windows 11 and modern Windows 10. If missing on a stripped Windows image for the Portable edition, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+
+            ### System Compatibility & Benchmark Summary
+            - **OS / CPU**: Windows 10 22H2 / Windows 11 (x64, AVX2 + FMA + F16C). Single-app Process Loopback requires Build 20348+ (older Win10 builds automatically prompt to switch to System Loopback).
+            - **Fullscreen Games**: Compatible with browser fullscreen video and Borderless Fullscreen games (zero DLL injection / zero DirectX/OpenGL hooking). Switch Exclusive Fullscreen games to Borderless Fullscreen.
+            - **Benchmarks (Release)**: Cold start **123 ms**, Rust core idle Working Set **57.1 MB**, `lindera` NLP **0.020 ms** P50, offline dictionary lookup **0.013 ms** P50, `whisper-base-q5_1` portable AVX2 CPU **409.5 ms** decode P50 (`RTF 0.054`, 0 MiB VRAM), 160 Hz DWM overlay **160.0 FPS** (0 dropped frames).
+
+            Verify downloads against `SHA256SUMS.txt` attached below.
+
+      - name: Package Portable ZIP and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $releaseDir = "src-tauri\target\release"
+          $distOut = "release-artifacts"
+          $portableStage = Join-Path $distOut "KotobaLive_${tag}_x64-portable"
+
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $distOut
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+
+          $exePath = Join-Path $releaseDir "kotobalive.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Built executable not found at $exePath"
+          }
+          Copy-Item -Path $exePath -Destination (Join-Path $portableStage "KotobaLive.exe")
+
+          # Copy any required runtime DLLs generated alongside the executable (if any)
+          Get-ChildItem -Path $releaseDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination $portableStage
+          }
+
+          # Copy license & README files for self-contained portable distribution
+          foreach ($doc in @("LICENSE", "README.md", "README_ZH.md")) {
+            if (Test-Path $doc) {
+              Copy-Item -Path $doc -Destination $portableStage
+            }
+          }
+
+          # Create empty portable marker file so KotobaLive stores all data & WebView2 inside ./data/
+          New-Item -ItemType File -Force -Path (Join-Path $portableStage "portable") | Out-Null
+
+          $portableZip = Join-Path $distOut "KotobaLive_${tag}_x64-portable.zip"
+          Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+
+          # Gather installers + portable zip for unified SHA256SUMS.txt
+          $checksumTargets = @()
+          $nsisDir = Join-Path $releaseDir "bundle\nsis"
+          $msiDir = Join-Path $releaseDir "bundle\msi"
+          if (Test-Path $nsisDir) {
+            $checksumTargets += Get-ChildItem -Path $nsisDir -Filter "*.exe" -File
+          }
+          if (Test-Path $msiDir) {
+            $checksumTargets += Get-ChildItem -Path $msiDir -Filter "*.msi" -File
+          }
+          $checksumTargets += Get-Item $portableZip
+
+          [string[]]$shaLines = @(
+            foreach ($file in ($checksumTargets | Sort-Object Name)) {
+              $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($file.Name)"
+            }
+          )
+          $shaFile = Join-Path (Resolve-Path $distOut).Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($shaFile, $shaLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          Write-Host "Generated portable archive and checksums:"
+          Get-Content $shaFile
+
+      - name: Upload Portable ZIP and SHA256SUMS.txt to GitHub Release
+        if: env.IS_TAG_RELEASE == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          gh release upload "$tag" `
+            "release-artifacts/KotobaLive_${tag}_x64-portable.zip" `
+            "release-artifacts/SHA256SUMS.txt" `
+            --clobber
+
+      - name: Upload workflow_dispatch dry-run artifacts
+        if: env.IS_TAG_RELEASE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotobalive-${{ env.RELEASE_TAG }}-windows-x64
+          path: |
+            release-artifacts/*.zip
+            release-artifacts/SHA256SUMS.txt
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi

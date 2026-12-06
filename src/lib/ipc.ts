@@ -13,6 +13,7 @@ export type GlossaryFormat = "json" | "csv";
 export interface AppHealthInfo {
   version: string;
   app_data_dir: string;
+  is_portable: boolean;
   os_name: string;
   os_version: string;
   os_build: number | null;

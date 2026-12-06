@@ -22,6 +22,7 @@ import { DEFAULT_SHORTCUTS, formatMb } from "./types";
 export interface SystemSectionProps {
   config: AppConfig;
   appDataDir?: string;
+  isPortable?: boolean;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onReopenOnboarding: () => void;
   onNotice: (status: string | null, error?: string | null) => void;
@@ -92,6 +93,7 @@ function normalizeRecordedKey(event: KeyboardEvent): string | null {
 export function SystemSection({
   config,
   appDataDir,
+  isPortable,
   onSaveConfig,
   onReopenOnboarding,
   onNotice,
@@ -101,6 +103,9 @@ export function SystemSection({
   const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
   const [resolvedDataDir, setResolvedDataDir] = useState<string>(
     appDataDir ?? "",
+  );
+  const [resolvedPortable, setResolvedPortable] = useState<boolean>(
+    isPortable ?? false,
   );
   const [maxMbDraft, setMaxMbDraft] = useState<number>(
     config.storage.audio_cache_max_mb,
@@ -118,6 +123,12 @@ export function SystemSection({
     }
   }, [appDataDir]);
 
+  useEffect(() => {
+    if (isPortable !== undefined) {
+      setResolvedPortable(isPortable);
+    }
+  }, [isPortable]);
+
   const refreshSystemStats = useCallback(async () => {
     if (!isTauriRuntime()) {
       setCacheStats({
@@ -127,7 +138,7 @@ export function SystemSection({
         retain_session_audio: config.storage.retain_session_audio,
       });
       if (!appDataDir) {
-        setResolvedDataDir("%APPDATA%\\KotobaLive");
+        setResolvedDataDir("%APPDATA%\\com.kotobalive.app");
       }
       return;
     }
@@ -139,10 +150,11 @@ export function SystemSection({
       // Non-blocking stats fetch
     }
 
-    if (!appDataDir) {
+    if (!appDataDir || isPortable === undefined) {
       try {
         const info = await ipc.appPing();
         setResolvedDataDir(info.app_data_dir);
+        setResolvedPortable(info.is_portable);
       } catch {
         // Ignore if unavailable
       }
@@ -151,6 +163,7 @@ export function SystemSection({
     appDataDir,
     config.storage.audio_cache_max_mb,
     config.storage.retain_session_audio,
+    isPortable,
   ]);
 
   useEffect(() => {
@@ -479,11 +492,24 @@ export function SystemSection({
         <div className="divide-y divide-[var(--border-subtle)]">
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
             <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-medium text-[var(--text-primary)]">
-                本地应用数据目录
-              </p>
-              <p className="kl-font-mono mt-0.5 truncate text-xs text-[var(--text-muted)]">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                  运行模式与本地应用数据目录
+                </p>
+                <Badge tone={resolvedPortable ? "accent" : "neutral"}>
+                  {resolvedPortable ? "便携版 · Portable" : "安装版 · Installed"}
+                </Badge>
+              </div>
+              <p
+                className="kl-font-mono mt-1 truncate text-xs text-[var(--text-secondary)]"
+                title={resolvedDataDir || undefined}
+              >
                 {resolvedDataDir || "尚未读取到数据目录路径"}
+              </p>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                {resolvedPortable
+                  ? "已检测到程序同级便携标记，配置、数据库、本地模型、音频切片与 WebView2 缓存均隔离保存在此目录中，可直接整体拷贝迁移。"
+                  : "当前使用系统默认用户数据目录存放配置、词典、本地模型与历史记录。"}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">

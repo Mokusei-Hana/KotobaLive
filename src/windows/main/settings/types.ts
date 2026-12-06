@@ -21,6 +21,7 @@ export interface SettingsCenterViewProps {
   config: AppConfig;
   resolvedThemeMode: ResolvedThemeMode;
   appDataDir?: string;
+  isPortable?: boolean;
   initialSection?: SettingsSectionId;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onReopenOnboarding: () => void;
