@@ -133,26 +133,34 @@ fn generate_tone_samples(freq_hz: f32, duration_ms: u32, amplitude: f32) -> Vec<
         .collect()
 }
 
-/// Generates a real spoken Japanese 16kHz mono WAV via Windows System.Speech TTS
+/// Generates real spoken 16kHz mono speech via Windows System.Speech TTS
 /// so `OpenAiCompatProvider` runs through real Silero VAD V5 human-speech detection.
+/// Falls back to an English phrase when the host (e.g. English Windows CI runner)
+/// does not have a `ja-JP` SAPI voice installed, because English SAPI voices
+/// silently skip non-Latin Japanese text.
 fn synthesize_japanese_speech_16k(text: &str) -> Vec<f32> {
     let dir = tempdir().expect("create temp wav dir");
     let wav_path = dir.path().join("speech.wav");
     let wav_str = wav_path.to_string_lossy().replace('\'', "''");
-    let safe_text = text.replace('\'', "''");
+    let safe_ja = text.replace('\'', "''");
+    let fallback_en =
+        "Hello everyone, welcome to the live stage tonight. Thank you so much for coming.";
     let script = format!(
         concat!(
             "Add-Type -AssemblyName System.Speech; ",
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-            "$ja = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -eq 'ja-JP' }} | Select-Object -First 1; ",
-            "if ($ja) {{ $s.SelectVoice($ja.VoiceInfo.Name) }}; ",
+            "$ja = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'ja-JP' }} | Select-Object -First 1; ",
+            "$spoken = '{fallback_en}'; ",
+            "if ($ja) {{ $s.SelectVoice($ja.VoiceInfo.Name); $spoken = '{safe_ja}'; }} ",
+            "else {{ $en = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'en-*' }} | Select-Object -First 1; if ($en) {{ $s.SelectVoice($en.VoiceInfo.Name) }} }}; ",
             "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); ",
             "$s.SetOutputToWaveFile('{wav_str}', $fmt); ",
-            "$s.Speak('{safe_text}'); ",
+            "$s.Speak($spoken); ",
             "$s.Dispose();"
         ),
         wav_str = wav_str,
-        safe_text = safe_text
+        safe_ja = safe_ja,
+        fallback_en = fallback_en
     );
     let status = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
@@ -164,10 +172,16 @@ fn synthesize_japanese_speech_16k(text: &str) -> Vec<f32> {
     let spec = reader.spec();
     assert_eq!(spec.sample_rate, 16_000);
     assert_eq!(spec.channels, 1);
-    reader
+    let samples: Vec<f32> = reader
         .samples::<i16>()
         .map(|s| s.unwrap() as f32 / 32768.0)
-        .collect()
+        .collect();
+    assert!(
+        samples.len() >= 16_000,
+        "synthesized speech WAV too short: {} samples",
+        samples.len()
+    );
+    samples
 }
 
 #[derive(Debug, Clone)]
