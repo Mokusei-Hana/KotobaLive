@@ -276,6 +276,19 @@ export interface TranslationDeltaEvent {
   error: string | null;
 }
 
+export type TranslationRole = "realtime" | "explain";
+
+export interface LlmPreset {
+  id: string;
+  name: string;
+  description: string;
+  base_url: string;
+  default_model: string;
+  requires_api_key: boolean;
+  is_local: boolean;
+  recommended_temperature: number;
+}
+
 export interface LogicalRect {
   x: number;
   y: number;
@@ -551,4 +564,10 @@ export const ipc = {
 
   nlpAnalyzeJapanese: (text: string) =>
     invoke<SubtitleToken[]>("nlp_analyze_japanese", { text }),
+
+  translateTestProfile: (role: TranslationRole) =>
+    invoke<ConnectionTestResult>("translate_test_profile", { role }),
+  translateListPresets: () => invoke<LlmPreset[]>("translate_list_presets"),
+  translateSentenceManual: (utteranceId: string, textJa: string) =>
+    invoke<string>("translate_sentence_manual", { utteranceId, textJa }),
 };

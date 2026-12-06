@@ -8,6 +8,7 @@ pub mod glossary;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
+pub mod translate;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,7 +23,7 @@ use uuid::Uuid;
 
 use crate::asr::{
     ActiveBackendInfo, AsrConnectionState, AsrConnectionStatusEvent, AsrEventSink, AsrManager,
-    AsrOutputEvent, ModelDownloadProgressEvent,
+    AsrOutputEvent, AsrStage, ModelDownloadProgressEvent,
 };
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
@@ -33,6 +34,7 @@ use crate::glossary::GlossaryStore;
 use crate::nlp::{build_subtitle_event, global_analyzer};
 use crate::overlay::OverlayManager;
 use crate::paths::AppPaths;
+use crate::translate::{TranslationDeltaEvent, TranslationEventSink, TranslationService};
 
 pub struct AppState {
     pub paths: AppPaths,
@@ -41,6 +43,7 @@ pub struct AppState {
     pub glossary: GlossaryStore,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<AsrManager>,
+    pub translation: Arc<TranslationService>,
     pub overlay: Arc<OverlayManager>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
@@ -59,16 +62,28 @@ impl AudioEventSink for TauriAudioEventSink {
     }
 }
 
+struct TauriTranslationEventSink {
+    app: AppHandle,
+}
+
+impl TranslationEventSink for TauriTranslationEventSink {
+    fn on_delta(&self, event: TranslationDeltaEvent) {
+        let _ = self.app.emit("subtitle:translation", &event);
+    }
+}
+
 struct TauriAsrEventSink {
     app: AppHandle,
     session_id: RwLock<String>,
+    translation: Arc<TranslationService>,
 }
 
 impl TauriAsrEventSink {
-    fn new(app: AppHandle) -> Self {
+    fn new(app: AppHandle, translation: Arc<TranslationService>) -> Self {
         Self {
             app,
             session_id: RwLock::new(Uuid::new_v4().to_string()),
+            translation,
         }
     }
 
@@ -94,6 +109,10 @@ impl AsrEventSink for TauriAsrEventSink {
         if !output.text_ja.trim().is_empty() {
             let subtitle = build_subtitle_event(self.current_session_id(), &output);
             let _ = self.app.emit("subtitle:update", &subtitle);
+            if output.stage == AsrStage::Final {
+                self.translation
+                    .enqueue_final_utterance(output.utterance_id, output.text_ja);
+            }
         }
     }
 
@@ -102,6 +121,9 @@ impl AsrEventSink for TauriAsrEventSink {
             if let Ok(mut guard) = self.session_id.write() {
                 *guard = Uuid::new_v4().to_string();
             }
+        } else if status.state == AsrConnectionState::Stopped {
+            self.translation.cancel_all();
+            self.translation.clear_context();
         }
         let _ = self.app.emit("asr:connection-status", &status);
     }
@@ -143,7 +165,18 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
-            let asr_sink = Arc::new(TauriAsrEventSink::new(app.handle().clone()));
+            let translation_sink = Arc::new(TauriTranslationEventSink {
+                app: app.handle().clone(),
+            });
+            let translation = Arc::new(TranslationService::new(
+                config.clone(),
+                glossary.clone(),
+                translation_sink,
+            )?);
+            let asr_sink = Arc::new(TauriAsrEventSink::new(
+                app.handle().clone(),
+                translation.clone(),
+            ));
             let asr = Arc::new(AsrManager::new(
                 paths.models_dir.clone(),
                 config.clone(),
@@ -164,6 +197,7 @@ pub fn run() {
                 glossary,
                 audio,
                 asr,
+                translation,
                 overlay: overlay.clone(),
                 _log_guard: Mutex::new(Some(log_guard)),
             });
@@ -177,6 +211,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { .. } = event {
                     if let Some(state) = window.try_state::<AppState>() {
                         state.overlay.shutdown();
+                        state.translation.cancel_all();
                         let asr = state.asr.clone();
                         let _ = tauri::async_runtime::block_on(asr.stop());
                         let _ = state.audio.stop_capture();
@@ -245,6 +280,9 @@ pub fn run() {
             commands::asr_switch_provider,
             commands::asr_test_cloud_connection,
             commands::nlp_analyze_japanese,
+            commands::translate_test_profile,
+            commands::translate_list_presets,
+            commands::translate_sentence_manual,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

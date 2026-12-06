@@ -132,6 +132,24 @@ fn normalize_str_opt(value: &str) -> Option<String> {
     }
 }
 
+fn format_entries_for_translation(entries: &[GlossaryEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|e| match e.note.as_deref() {
+            Some(note) if !note.is_empty() => {
+                format!("- {} -> {} ({})", e.term, e.translation, note)
+            }
+            _ => format!("- {} -> {}", e.term, e.translation),
+        })
+        .collect();
+
+    lines.join("\n")
+}
+
 #[derive(Clone)]
 pub struct GlossaryStore {
     db: Database,
@@ -523,21 +541,33 @@ impl GlossaryStore {
 
     pub fn format_for_translation_prompt(&self) -> AppResult<String> {
         let entries = self.get_active_entries()?;
-        if entries.is_empty() {
-            return Ok(String::new());
+        Ok(format_entries_for_translation(&entries))
+    }
+
+    /// Formats enabled entries of a specific glossary profile for translation prompts.
+    /// Returns `Ok(None)` if the referenced `profile_id` does not exist so callers can fall back.
+    pub fn format_profile_for_translation_prompt(
+        &self,
+        profile_id: &str,
+    ) -> AppResult<Option<String>> {
+        let exists = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM glossary_profiles WHERE id = ?1",
+                params![profile_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(AppError::from)
+        })?;
+        if exists.is_none() {
+            return Ok(None);
         }
-
-        let lines: Vec<String> = entries
+        let entries: Vec<GlossaryEntry> = self
+            .list_entries(profile_id)?
             .into_iter()
-            .map(|e| match e.note.as_deref() {
-                Some(note) if !note.is_empty() => {
-                    format!("- {} -> {} ({})", e.term, e.translation, note)
-                }
-                _ => format!("- {} -> {}", e.term, e.translation),
-            })
+            .filter(|e| e.enabled)
             .collect();
-
-        Ok(lines.join("\n"))
+        Ok(Some(format_entries_for_translation(&entries)))
     }
 
     pub fn export_profile_json(&self, profile_id: &str) -> AppResult<String> {

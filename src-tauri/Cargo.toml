@@ -37,7 +37,7 @@ uuid = { version = "1", features = ["v4"] }
 csv = "1"
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "fs", "io-util", "net", "macros"] }
 async-trait = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 url = "2"

@@ -14,6 +14,7 @@ use crate::glossary::{
 };
 use crate::nlp::{analyze_japanese, SubtitleToken};
 use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState};
+use crate::translate::{list_llm_presets, parse_translation_role, LlmPreset};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +54,7 @@ pub async fn config_update(
         .await
         .map_err(|err| AppError::Internal(err.to_string()))??;
     state.overlay.on_config_updated(&app, &updated);
+    state.translation.on_config_updated(&updated);
     let _ = app.emit("config:updated", &updated);
     Ok(updated)
 }
@@ -390,6 +392,8 @@ pub async fn asr_start_local(
 
 #[tauri::command]
 pub async fn asr_stop_local(state: State<'_, AppState>) -> AppResult<()> {
+    state.translation.cancel_all();
+    state.translation.clear_context();
     state.asr.stop_local().await
 }
 
@@ -412,6 +416,8 @@ pub async fn asr_start(
 
 #[tauri::command]
 pub async fn asr_stop(state: State<'_, AppState>) -> AppResult<()> {
+    state.translation.cancel_all();
+    state.translation.clear_context();
     state.asr.stop().await
 }
 
@@ -445,4 +451,30 @@ pub async fn nlp_analyze_japanese(text: String) -> AppResult<Vec<SubtitleToken>>
     tauri::async_runtime::spawn_blocking(move || analyze_japanese(&text))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn translate_test_profile(
+    state: State<'_, AppState>,
+    role: String,
+) -> AppResult<ConnectionTestResult> {
+    let parsed_role = parse_translation_role(&role)?;
+    state.translation.test_profile(parsed_role).await
+}
+
+#[tauri::command]
+pub async fn translate_list_presets() -> AppResult<Vec<LlmPreset>> {
+    Ok(list_llm_presets())
+}
+
+#[tauri::command]
+pub async fn translate_sentence_manual(
+    state: State<'_, AppState>,
+    utterance_id: String,
+    text_ja: String,
+) -> AppResult<String> {
+    state
+        .translation
+        .translate_sentence_manual(utterance_id, text_ja)
+        .await
 }
