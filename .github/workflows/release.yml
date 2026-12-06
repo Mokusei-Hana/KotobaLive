@@ -95,38 +95,131 @@ jobs:
 
           $cudaBin = Join-Path $cudaPath "bin"
           $cudaLib = Join-Path $cudaPath "lib\x64"
-          if (-not (Test-Path (Join-Path $cudaBin "nvcc.exe"))) {
+          $nvccExe = Join-Path $cudaBin "nvcc.exe"
+          if (-not (Test-Path $nvccExe)) {
             throw "nvcc.exe not found under $cudaBin"
           }
           if (-not (Test-Path (Join-Path $cudaLib "cuda.lib"))) {
             throw "cuda.lib not found under $cudaLib"
           }
 
-          # Ensure CUDA MSBuild integration targets are present in Visual Studio BuildCustomizations
+          # Locate Visual Studio and initialize MSVC x64 environment (prefer 14.44 / v143 for CUDA 12.6 compatibility)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($vsPath) -or -not (Test-Path $vsPath)) {
+            throw "Visual Studio installation with C++ tools not found"
+          }
+          $vcvarsall = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path $vcvarsall)) {
+            throw "vcvarsall.bat not found at $vcvarsall"
+          }
+
+          $msvc1444 = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Directory -Filter "14.44*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+          $vcvarsArgs = if ($msvc1444) { "x64 -vcvars_ver=$($msvc1444.Name)" } else { "x64" }
+          Write-Host "Initializing MSVC environment via: vcvarsall.bat $vcvarsArgs (VS: $vsPath)"
+
+          $prevPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) {
+            if (-not [string]::IsNullOrWhiteSpace($p)) { [void]$prevPathSet.Add($p.TrimEnd('\')) }
+          }
+
+          $wrapperCmd = Join-Path $env:RUNNER_TEMP "vcvars-export.cmd"
+          @(
+            "@echo off",
+            "call `"$vcvarsall`" $vcvarsArgs >nul || exit /b 1",
+            "set"
+          ) | Set-Content -Path $wrapperCmd -Encoding ascii
+          $envDump = & cmd.exe /d /c $wrapperCmd
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcvarsall.bat failed with exit code $LASTEXITCODE"
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue $wrapperCmd
+
+          $exportKeys = @(
+            "INCLUDE", "LIB", "LIBPATH",
+            "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkBinPath", "WindowsSdkVerBinPath",
+            "UniversalCRTSdkDir", "UCRTVersion",
+            "VCToolsInstallDir", "VCToolsVersion", "VCINSTALLDIR", "VSINSTALLDIR"
+          )
+          $msvcEnv = @{}
+          foreach ($line in $envDump) {
+            $eq = $line.IndexOf('=')
+            if ($eq -gt 0) {
+              $k = $line.Substring(0, $eq)
+              $v = $line.Substring($eq + 1)
+              $msvcEnv[$k] = $v
+            }
+          }
+
+          foreach ($k in $exportKeys) {
+            if ($msvcEnv.ContainsKey($k) -and -not [string]::IsNullOrWhiteSpace($msvcEnv[$k])) {
+              "$k=$($msvcEnv[$k])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Set-Item -Path "Env:$k" -Value $msvcEnv[$k]
+            }
+          }
+
+          $addedPaths = @()
+          if ($msvcEnv.ContainsKey("Path")) {
+            foreach ($p in ($msvcEnv["Path"] -split ';')) {
+              $clean = $p.Trim()
+              if (-not [string]::IsNullOrWhiteSpace($clean) -and -not $prevPathSet.Contains($clean.TrimEnd('\'))) {
+                $addedPaths += $clean
+              }
+            }
+          }
+          foreach ($p in $addedPaths) {
+            $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if ($addedPaths.Count -gt 0) {
+            $env:PATH = (($addedPaths -join ';') + ';' + $env:PATH)
+          }
+
+          # Ensure Ninja is available so CMake invokes nvcc + cl.exe directly (independent of VS 18/v180 MSBuild CUDA props)
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $ninjaExe = Get-ChildItem $vsPath -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ninjaExe) {
+              $ninjaExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$($ninjaExe.DirectoryName);$env:PATH"
+            } else {
+              Write-Host "Installing Ninja via Chocolatey..."
+              choco install ninja -y --no-progress
+            }
+          }
+
+          $clExe = (Get-Command cl.exe -ErrorAction Stop).Source
+          $clForward = $clExe -replace '\\', '/'
+          $nvccForward = $nvccExe -replace '\\', '/'
+
+          # Also mirror CUDA MSBuildExtensions into any Visual Studio BuildCustomizations folder if present
           $msBuildExt = Join-Path $cudaPath "extras\visual_studio_integration\MSBuildExtensions"
           if (Test-Path $msBuildExt) {
-            $vsBuildCustomizations = @(
-              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VC\v170\BuildCustomizations",
-              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\MSBuild\Microsoft\VC\v170\BuildCustomizations",
-              "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Microsoft\VC\v170\BuildCustomizations"
-            )
-            foreach ($destDir in $vsBuildCustomizations) {
-              if ((Test-Path $destDir) -and -not (Test-Path (Join-Path $destDir "CUDA 12.6.targets"))) {
-                Write-Host "Copying CUDA MSBuildExtensions into $destDir"
-                Copy-Item -Path (Join-Path $msBuildExt "*") -Destination $destDir -Force
+            Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Directory -Filter "BuildCustomizations" -ErrorAction SilentlyContinue | ForEach-Object {
+              if (-not (Test-Path (Join-Path $_.FullName "CUDA 12.6.targets"))) {
+                Write-Host "Copying CUDA MSBuildExtensions into $($_.FullName)"
+                Copy-Item -Path (Join-Path $msBuildExt "*") -Destination $_.FullName -Force
               }
             }
           }
 
-          # Export CUDA_PATH and explicit CUDA architectures (RTX 20/30/40 series) for headless CI runners
+          # Export CUDA_PATH, Ninja generator, explicit MSVC host compiler, and RTX 20/30/40 CUDA architectures
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $cudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_C_COMPILER=$clForward" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_CXX_COMPILER=$clForward" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_CUDA_COMPILER=$nvccForward" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_CUDA_HOST_COMPILER=$clForward" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CMAKE_CUDA_ARCHITECTURES=75;80;86;89" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          # Override whisper-rs-sys's Linux-oriented -Xcompiler=-fPIC on Windows MSVC and guard newer VS2022 toolsets
+          # Override whisper-rs-sys's Linux-oriented -Xcompiler=-fPIC on Windows MSVC and guard newer MSVC toolsets
           "CMAKE_CUDA_FLAGS=-allow-unsupported-compiler -Xcompiler=/utf-8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           Write-Host "CUDA_PATH=$cudaPath"
-          & (Join-Path $cudaBin "nvcc.exe") --version
+          Write-Host "MSVC cl.exe=$clExe"
+          & ninja --version
+          & $nvccExe --version
 
       - name: Configure Windows native toolchain (LIBCLANG_PATH & CMake)
         shell: pwsh
