@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod paths;
 pub mod storage;
 pub mod translate;
+pub mod vocab;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,7 @@ use crate::overlay::OverlayManager;
 use crate::paths::AppPaths;
 use crate::storage::{NewSessionInput, NewUtteranceInput, StorageService};
 use crate::translate::{TranslationDeltaEvent, TranslationEventSink, TranslationService};
+use crate::vocab::VocabService;
 
 pub struct AppState {
     pub paths: AppPaths,
@@ -49,6 +51,7 @@ pub struct AppState {
     pub db: Database,
     pub glossary: GlossaryStore,
     pub storage: Arc<StorageService>,
+    pub vocab: Arc<VocabService>,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<AsrManager>,
     pub translation: Arc<TranslationService>,
@@ -294,6 +297,11 @@ pub fn run() {
                 paths.clone(),
                 config.clone(),
             )?);
+            let vocab = Arc::new(VocabService::new(
+                db.clone(),
+                paths.clone(),
+                storage.clone(),
+            ));
             let audio_sink = Arc::new(TauriAudioEventSink {
                 app: app.handle().clone(),
             });
@@ -344,6 +352,7 @@ pub fn run() {
                 db,
                 glossary,
                 storage,
+                vocab,
                 audio,
                 asr,
                 translation,
@@ -454,6 +463,21 @@ pub fn run() {
             commands::history_export_session,
             commands::audio_cache_get_stats,
             commands::audio_cache_clear_all,
+            commands::vocab_add,
+            commands::vocab_list,
+            commands::vocab_update,
+            commands::vocab_delete,
+            commands::vocab_exists,
+            commands::vocab_get_review_queue,
+            commands::vocab_submit_review,
+            commands::vocab_get_stats,
+            commands::vocab_play_audio,
+            commands::vocab_stop_audio,
+            commands::vocab_read_audio,
+            commands::anki_test_connection,
+            commands::anki_get_model_fields,
+            commands::anki_push_vocab,
+            commands::vocab_export_tsv,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

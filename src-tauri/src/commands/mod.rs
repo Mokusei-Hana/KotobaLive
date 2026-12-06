@@ -22,6 +22,10 @@ use crate::storage::{
     UtteranceRecord, UtteranceSearchHit,
 };
 use crate::translate::{list_llm_presets, parse_translation_role, LlmPreset};
+use crate::vocab::{
+    AnkiConnectInfo, AnkiPushOptions, AnkiPushResult, CreateVocabInput, ExportTsvResult,
+    ReviewQueueResponse, ReviewRating, UpdateVocabInput, VocabItem, VocabListFilter, VocabStats,
+};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -694,6 +698,159 @@ pub async fn audio_cache_get_stats(state: State<'_, AppState>) -> AppResult<Audi
 pub async fn audio_cache_clear_all(state: State<'_, AppState>) -> AppResult<u64> {
     let storage = state.storage.clone();
     tauri::async_runtime::spawn_blocking(move || storage.clear_audio_cache())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_add(
+    state: State<'_, AppState>,
+    input: CreateVocabInput,
+) -> AppResult<VocabItem> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.add(input))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_list(
+    state: State<'_, AppState>,
+    filter: Option<VocabListFilter>,
+) -> AppResult<Vec<VocabItem>> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.list(filter.unwrap_or_default()))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_update(
+    state: State<'_, AppState>,
+    id: String,
+    patch: UpdateVocabInput,
+) -> AppResult<VocabItem> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.update(&id, patch))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.delete(&id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_exists(
+    state: State<'_, AppState>,
+    lemma: String,
+) -> AppResult<Option<VocabItem>> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.exists(&lemma))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_get_review_queue(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> AppResult<ReviewQueueResponse> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.get_review_queue(limit))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_submit_review(
+    state: State<'_, AppState>,
+    vocab_id: String,
+    rating: ReviewRating,
+) -> AppResult<VocabItem> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.submit_review(&vocab_id, rating))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_get_stats(state: State<'_, AppState>) -> AppResult<VocabStats> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.get_stats())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_play_audio(state: State<'_, AppState>, vocab_id: String) -> AppResult<()> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.play_vocab_audio(&vocab_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_stop_audio(state: State<'_, AppState>) -> AppResult<()> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.stop_vocab_audio())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_read_audio(
+    state: State<'_, AppState>,
+    vocab_id: String,
+) -> AppResult<AudioClipData> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.read_vocab_audio(&vocab_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn anki_test_connection(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+) -> AppResult<AnkiConnectInfo> {
+    state.vocab.anki_test_connection(endpoint.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn anki_get_model_fields(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+    model_name: String,
+) -> AppResult<Vec<String>> {
+    state
+        .vocab
+        .anki_get_model_fields(endpoint.as_deref(), &model_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn anki_push_vocab(
+    state: State<'_, AppState>,
+    vocab_ids: Vec<String>,
+    mapping: AnkiPushOptions,
+) -> AppResult<AnkiPushResult> {
+    state.vocab.anki_push_vocab(&vocab_ids, &mapping).await
+}
+
+#[tauri::command]
+pub async fn vocab_export_tsv(
+    state: State<'_, AppState>,
+    output_path: String,
+    filter: Option<VocabListFilter>,
+) -> AppResult<ExportTsvResult> {
+    let vocab = state.vocab.clone();
+    let path = PathBuf::from(output_path);
+    tauri::async_runtime::spawn_blocking(move || vocab.export_tsv(&path, filter))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
 }

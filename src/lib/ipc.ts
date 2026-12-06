@@ -394,6 +394,158 @@ export interface ExportSessionResult {
   bytes_written: number;
 }
 
+export type VocabState = "new" | "learning" | "review" | "relearning";
+export type ReviewRating = "again" | "hard" | "good" | "easy";
+export type DuplicateStrategy = "create_new" | "update_existing";
+
+export interface VocabItem {
+  id: string;
+  lemma: string;
+  surface: string;
+  reading: string;
+  pos: string;
+  meaning_summary: string;
+  ai_note: string | null;
+  example_sentence_ja: string;
+  example_translation: string | null;
+  source_utterance_id: string | null;
+  audio_path: string | null;
+  has_audio_clip: boolean;
+  tags: string[];
+  anki_note_id: number | null;
+  state: VocabState;
+  due_at: number;
+  stability: number;
+  difficulty: number;
+  reps: number;
+  lapses: number;
+  last_review_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CreateVocabInput {
+  lemma: string;
+  surface?: string;
+  reading?: string;
+  pos?: string;
+  meaning_summary?: string;
+  ai_note?: string | null;
+  example_sentence_ja?: string;
+  example_translation?: string | null;
+  source_utterance_id?: string | null;
+  audio_path?: string | null;
+  tags?: string[];
+  duplicate_strategy?: DuplicateStrategy;
+}
+
+export interface UpdateVocabInput {
+  lemma?: string;
+  surface?: string;
+  reading?: string;
+  pos?: string;
+  meaning_summary?: string;
+  ai_note?: string;
+  example_sentence_ja?: string;
+  example_translation?: string;
+  tags?: string[];
+}
+
+export interface VocabListFilter {
+  query?: string | null;
+  tag?: string | null;
+  state?: VocabState | null;
+  due_only?: boolean;
+  unsynced_anki_only?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ReviewRatingPreview {
+  due_at: number;
+  interval_ms: number;
+  scheduled_days: number;
+  label: string;
+}
+
+export interface ReviewIntervalPreviews {
+  again: ReviewRatingPreview;
+  hard: ReviewRatingPreview;
+  good: ReviewRatingPreview;
+  easy: ReviewRatingPreview;
+}
+
+export interface ReviewQueueItem {
+  item: VocabItem;
+  previews: ReviewIntervalPreviews;
+}
+
+export interface VocabStats {
+  total: number;
+  due_count: number;
+  new_count: number;
+  learning_count: number;
+  review_count: number;
+  mastered_count: number;
+  reviewed_today: number;
+}
+
+export interface ReviewQueueResponse {
+  items: ReviewQueueItem[];
+  stats: VocabStats;
+}
+
+export interface AnkiConnectInfo {
+  endpoint: string;
+  version: number;
+  decks: string[];
+  models: string[];
+}
+
+export interface AnkiFieldMapping {
+  word?: string | null;
+  surface?: string | null;
+  reading?: string | null;
+  pos?: string | null;
+  meaning?: string | null;
+  ai_note?: string | null;
+  example_sentence?: string | null;
+  example_translation?: string | null;
+  audio?: string | null;
+}
+
+export interface AnkiPushOptions {
+  endpoint?: string;
+  deck_name: string;
+  model_name: string;
+  field_mapping: AnkiFieldMapping;
+  extra_tags?: string[];
+  include_audio?: boolean;
+  allow_duplicate?: boolean;
+}
+
+export interface AnkiPushItemResult {
+  vocab_id: string;
+  lemma: string;
+  anki_note_id: number | null;
+  skipped: boolean;
+  uploaded_audio: string | null;
+  error: string | null;
+}
+
+export interface AnkiPushResult {
+  pushed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  results: AnkiPushItemResult[];
+}
+
+export interface ExportTsvResult {
+  output_path: string;
+  exported_count: number;
+  bytes_written: number;
+}
+
 export interface LogicalRect {
   x: number;
   y: number;
@@ -526,6 +678,8 @@ export const ipc = {
   configGet: () => invoke<AppConfig>("config_get"),
   configUpdate: (config: AppConfig) =>
     invoke<AppConfig>("config_update", { config }),
+  onConfigUpdated: (handler: (config: AppConfig) => void): Promise<UnlistenFn> =>
+    listen<AppConfig>("config:updated", (e) => handler(e.payload)),
 
   glossaryListProfiles: () =>
     invoke<GlossaryProfile[]>("glossary_list_profiles"),
@@ -745,4 +899,40 @@ export const ipc = {
   audioCacheGetStats: () =>
     invoke<AudioCacheStats>("audio_cache_get_stats"),
   audioCacheClearAll: () => invoke<number>("audio_cache_clear_all"),
+
+  vocabAdd: (input: CreateVocabInput) =>
+    invoke<VocabItem>("vocab_add", { input }),
+  vocabList: (filter?: VocabListFilter | null) =>
+    invoke<VocabItem[]>("vocab_list", { filter: filter ?? null }),
+  vocabUpdate: (id: string, patch: UpdateVocabInput) =>
+    invoke<VocabItem>("vocab_update", { id, patch }),
+  vocabDelete: (id: string) => invoke<void>("vocab_delete", { id }),
+  vocabExists: (lemma: string) =>
+    invoke<VocabItem | null>("vocab_exists", { lemma }),
+  vocabGetReviewQueue: (limit = 50) =>
+    invoke<ReviewQueueResponse>("vocab_get_review_queue", { limit }),
+  vocabSubmitReview: (vocabId: string, rating: ReviewRating) =>
+    invoke<VocabItem>("vocab_submit_review", { vocabId, rating }),
+  vocabGetStats: () => invoke<VocabStats>("vocab_get_stats"),
+  vocabPlayAudio: (vocabId: string) =>
+    invoke<void>("vocab_play_audio", { vocabId }),
+  vocabStopAudio: () => invoke<void>("vocab_stop_audio"),
+  vocabReadAudio: (vocabId: string) =>
+    invoke<AudioClipData>("vocab_read_audio", { vocabId }),
+  ankiTestConnection: (endpoint?: string | null) =>
+    invoke<AnkiConnectInfo>("anki_test_connection", {
+      endpoint: endpoint ?? null,
+    }),
+  ankiGetModelFields: (modelName: string, endpoint?: string | null) =>
+    invoke<string[]>("anki_get_model_fields", {
+      endpoint: endpoint ?? null,
+      modelName,
+    }),
+  ankiPushVocab: (vocabIds: string[], mapping: AnkiPushOptions) =>
+    invoke<AnkiPushResult>("anki_push_vocab", { vocabIds, mapping }),
+  vocabExportTsv: (outputPath: string, filter?: VocabListFilter | null) =>
+    invoke<ExportTsvResult>("vocab_export_tsv", {
+      outputPath,
+      filter: filter ?? null,
+    }),
 };

@@ -392,6 +392,27 @@ export function WordLookupPopover({
     }
   }, [cancelActiveExplain, isVisible, runLookup, token, tokenKey]);
 
+  // Query T12 vocabulary store to highlight already-saved words when not externally controlled.
+  useEffect(() => {
+    if (!isVisible || !headword || !savedKey || isSavedVocab !== undefined || !isTauriRuntime()) {
+      return;
+    }
+    let cancelled = false;
+    void ipc
+      .vocabExists(headword)
+      .then((existing) => {
+        if (cancelled) return;
+        setLocalSavedKeys((prev) => ({
+          ...prev,
+          [savedKey]: Boolean(existing),
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [headword, isSavedVocab, isVisible, savedKey]);
+
   const startAiExplain = useCallback(() => {
     if (!token) return;
     setAiOpen(true);
@@ -462,15 +483,42 @@ export function WordLookupPopover({
     };
 
     if (!onSaveVocab) {
-      setLocalSavedKeys((prev) => {
-        const nextSaved = !prev[savedKey];
+      if (!isTauriRuntime()) {
+        setLocalSavedKeys((prev) => {
+          const nextSaved = !prev[savedKey];
+          showTransientNotice(
+            nextSaved ? "已标记（预览模式）" : "已取消标记",
+          );
+          return { ...prev, [savedKey]: nextSaved };
+        });
+        return;
+      }
+
+      const wasSaved = Boolean(isSaved);
+      setSavingVocab(true);
+      try {
+        await ipc.vocabAdd({
+          lemma: headword,
+          surface: surface || headword,
+          reading,
+          pos: token.pos,
+          meaning_summary: summarizePrimaryMeaning(entries),
+          ai_note: aiText.trim() || null,
+          example_sentence_ja: context.textJa,
+          example_translation: context.translation ?? null,
+          source_utterance_id: context.utteranceId || null,
+          duplicate_strategy: "update_existing",
+        });
+        setLocalSavedKeys((prev) => ({ ...prev, [savedKey]: true }));
         showTransientNotice(
-          nextSaved
-            ? "已临时标记 · 生词本落库将在 T12 接入后自动同步"
-            : "已取消临时标记",
+          wasSaved ? "已更新生词本例句与释义" : "已收藏至生词本",
         );
-        return { ...prev, [savedKey]: nextSaved };
-      });
+      } catch (err) {
+        const parsed = parseAppError(err);
+        showTransientNotice(parsed.message || "收藏生词失败");
+      } finally {
+        setSavingVocab(false);
+      }
       return;
     }
 

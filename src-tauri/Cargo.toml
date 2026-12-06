@@ -47,6 +47,8 @@ rubato = "0.16"
 lindera = { version = "0.43", features = ["ipadic"] }
 silero-vad-crs = { version = "0.4", features = ["auto"] }
 whisper-rs = { version = "0.15.1", features = ["tracing_backend"] }
+rs-fsrs = "1.2.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-core = "0.61"

@@ -1,0 +1,467 @@
+import {
+  type MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { ArrowDown, Volume2, VolumeX } from "lucide-react";
+import { Badge, IconButton, RubyText, type RubyToken } from "@/design-system";
+import type {
+  SubtitleDisplayMode,
+  SubtitleEvent,
+  SubtitleToken,
+} from "@/lib/ipc";
+
+const OVERSCAN_COUNT = 6;
+const BOTTOM_STICKY_THRESHOLD_PX = 48;
+
+export interface ActiveWorkbenchTokenSelection {
+  utteranceId: string;
+  tokenIndex: number;
+}
+
+export interface VirtualizedSubtitleListProps {
+  items: SubtitleEvent[];
+  displayMode: SubtitleDisplayMode;
+  showFurigana: boolean;
+  selectedToken: ActiveWorkbenchTokenSelection | null;
+  playingUtteranceId: string | null;
+  onTokenClick: (payload: {
+    utterance: SubtitleEvent;
+    token: SubtitleToken;
+    tokenIndex: number;
+    anchorRect: DOMRect;
+  }) => void;
+  onTogglePlayClip: (utteranceId: string) => void;
+}
+
+function formatClockTime(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "--:--:--";
+  const d = new Date(timestampMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function estimateRowHeight(
+  item: SubtitleEvent,
+  displayMode: SubtitleDisplayMode,
+): number {
+  const showOrig = displayMode !== "translated_only";
+  const showTrans =
+    displayMode !== "original_only" &&
+    (Boolean(item.translation) || item.translation_streaming);
+  const basePadding = 26;
+  const origLines = showOrig
+    ? Math.max(1, Math.ceil((item.text_ja?.length || 12) / 34))
+    : 0;
+  const transLines = showTrans
+    ? Math.max(1, Math.ceil((item.translation?.length || 18) / 38))
+    : 0;
+  return basePadding + origLines * 32 + transLines * 22;
+}
+
+function binarySearchStart(offsets: number[], scrollTop: number): number {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((offsets[mid] ?? 0) < scrollTop) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return Math.max(0, lo - 1);
+}
+
+interface SubtitleRowMeasureProps {
+  utteranceId: string;
+  onMeasure: (utteranceId: string, height: number) => void;
+  children: React.ReactNode;
+}
+
+function SubtitleRowMeasurer({
+  utteranceId,
+  onMeasure,
+  children,
+}: SubtitleRowMeasureProps) {
+  const elRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+
+    const report = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) {
+        onMeasure(utteranceId, h);
+      }
+    };
+
+    report();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [onMeasure, utteranceId]);
+
+  return <div ref={elRef}>{children}</div>;
+}
+
+export function VirtualizedSubtitleList({
+  items,
+  displayMode,
+  showFurigana,
+  selectedToken,
+  playingUtteranceId,
+  onTokenClick,
+  onTogglePlayClip,
+}: VirtualizedSubtitleListProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const [measureVersion, setMeasureVersion] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(480);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [unseenCount, setUnseenCount] = useState(0);
+
+  const isAtBottomRef = useRef(true);
+  const prevItemCountRef = useRef(items.length);
+  const lastUtteranceIdRef = useRef<string | null>(
+    items[items.length - 1]?.utterance_id ?? null,
+  );
+
+  // Drop cached heights when display mode / furigana changes so rows re-measure cleanly.
+  useEffect(() => {
+    measuredHeightsRef.current.clear();
+    setMeasureVersion((v) => v + 1);
+  }, [displayMode, showFurigana]);
+
+  const handleMeasure = useCallback((utteranceId: string, height: number) => {
+    const prev = measuredHeightsRef.current.get(utteranceId);
+    if (prev === undefined || Math.abs(prev - height) >= 2) {
+      measuredHeightsRef.current.set(utteranceId, height);
+      setMeasureVersion((v) => v + 1);
+    }
+  }, []);
+
+  // Track viewport container height.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      setViewportHeight(Math.max(160, el.clientHeight));
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Build prefix sums for variable-height virtualization.
+  const layout = useMemo(() => {
+    // Depend on measureVersion to recompute when ResizeObserver updates row heights.
+    void measureVersion;
+    const count = items.length;
+    const offsets = new Array<number>(count + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < count; i += 1) {
+      const item = items[i]!;
+      const h =
+        measuredHeightsRef.current.get(item.utterance_id) ??
+        estimateRowHeight(item, displayMode);
+      offsets[i + 1] = offsets[i]! + h;
+    }
+    return {
+      offsets,
+      totalHeight: offsets[count] ?? 0,
+    };
+  }, [displayMode, items, measureVersion]);
+
+  // Compute visible slice [startIndex, endIndex].
+  const { startIndex, endIndex, topSpacerHeight } = useMemo(() => {
+    const count = items.length;
+    if (count === 0) {
+      return { startIndex: 0, endIndex: -1, topSpacerHeight: 0 };
+    }
+    const rawStart = binarySearchStart(layout.offsets, scrollTop);
+    const start = Math.max(0, rawStart - OVERSCAN_COUNT);
+    const viewBottom = scrollTop + viewportHeight;
+    let end = start;
+    while (end < count - 1 && (layout.offsets[end + 1] ?? 0) < viewBottom) {
+      end += 1;
+    }
+    end = Math.min(count - 1, end + OVERSCAN_COUNT);
+    return {
+      startIndex: start,
+      endIndex: end,
+      topSpacerHeight: layout.offsets[start] ?? 0,
+    };
+  }, [items.length, layout.offsets, scrollTop, viewportHeight]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setScrollTop(el.scrollTop);
+    isAtBottomRef.current = true;
+    setIsAtBottom(true);
+    setUnseenCount(0);
+  }, []);
+
+  // Smart auto-scroll when new utterances or streaming translations arrive.
+  const latestSignature = useMemo(() => {
+    const last = items[items.length - 1];
+    if (!last) return "empty";
+    return `${items.length}:${last.utterance_id}:${last.text_ja.length}:${last.translation?.length ?? 0}`;
+  }, [items]);
+
+  useEffect(() => {
+    const latestId = items[items.length - 1]?.utterance_id ?? null;
+    const addedCount =
+      items.length > prevItemCountRef.current
+        ? items.length - prevItemCountRef.current
+        : latestId && latestId !== lastUtteranceIdRef.current
+          ? 1
+          : 0;
+    prevItemCountRef.current = items.length;
+    lastUtteranceIdRef.current = latestId;
+
+    if (isAtBottomRef.current) {
+      const raf = window.requestAnimationFrame(() => {
+        const el = scrollRef.current;
+        if (el && isAtBottomRef.current) {
+          el.scrollTop = el.scrollHeight;
+          setScrollTop(el.scrollTop);
+        }
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    if (addedCount > 0) {
+      setUnseenCount((prev) => prev + addedCount);
+    }
+  }, [items, latestSignature, layout.totalHeight]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nextTop = el.scrollTop;
+    setScrollTop(nextTop);
+    const distanceToBottom = el.scrollHeight - el.clientHeight - nextTop;
+    const nearBottom = distanceToBottom <= BOTTOM_STICKY_THRESHOLD_PX;
+    if (nearBottom !== isAtBottomRef.current) {
+      isAtBottomRef.current = nearBottom;
+      setIsAtBottom(nearBottom);
+    }
+    if (nearBottom) {
+      setUnseenCount(0);
+    }
+  }, []);
+
+  const visibleItems = useMemo(() => {
+    if (endIndex < startIndex) return [];
+    return items.slice(startIndex, endIndex + 1);
+  }, [endIndex, items, startIndex]);
+
+  const handleRubyTokenClick = useCallback(
+    (
+      utterance: SubtitleEvent,
+      rubyToken: RubyToken,
+      event: ReactMouseEvent<HTMLSpanElement>,
+      tokenIndex: number,
+    ) => {
+      event.stopPropagation();
+      const targetEl = event.currentTarget;
+      const rect = targetEl.getBoundingClientRect();
+      const fullToken: SubtitleToken = utterance.tokens[tokenIndex] ?? {
+        surface: rubyToken.surface,
+        lemma: rubyToken.lemma || rubyToken.surface,
+        reading: rubyToken.reading || "",
+        pos: rubyToken.pos || "",
+        ruby: rubyToken.ruby.map((seg) => ({
+          text: seg.text,
+          reading: seg.reading ?? null,
+        })),
+        lookup_able: rubyToken.lookup_able,
+      };
+      onTokenClick({
+        utterance,
+        token: fullToken,
+        tokenIndex,
+        anchorRect: rect,
+      });
+    },
+    [onTokenClick],
+  );
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="kl-scroll-fade-top min-h-0 flex-1 overflow-y-auto px-5 pb-4 pt-5"
+      >
+        <div
+          className="relative mx-auto w-full max-w-4xl"
+          style={{ height: `${Math.max(layout.totalHeight, 1)}px` }}
+        >
+          <div
+            style={{ transform: `translateY(${topSpacerHeight}px)` }}
+            className="absolute inset-x-0 top-0"
+          >
+            {visibleItems.map((utterance) => {
+              const isPartial = utterance.stage === "partial";
+              const isPlaying = playingUtteranceId === utterance.utterance_id;
+              const isRowSelected =
+                selectedToken?.utteranceId === utterance.utterance_id;
+
+              const showOriginal = displayMode !== "translated_only";
+              const showTranslation =
+                displayMode !== "original_only" &&
+                (Boolean(utterance.translation) ||
+                  utterance.translation_streaming);
+              const showTranslatedFallbackOriginal =
+                displayMode === "translated_only" &&
+                !utterance.translation &&
+                !utterance.translation_streaming;
+
+              return (
+                <SubtitleRowMeasurer
+                  key={utterance.utterance_id}
+                  utteranceId={utterance.utterance_id}
+                  onMeasure={handleMeasure}
+                >
+                  <article
+                    data-utterance-id={utterance.utterance_id}
+                    className={`group flex items-start gap-3 border-b border-[var(--border-subtle)] py-3 transition-colors duration-[130ms] ${
+                      isPartial ? "opacity-80" : ""
+                    }`}
+                  >
+                    {/* Left meta: timestamp + audio clip replay */}
+                    <div className="flex w-[64px] shrink-0 flex-col items-end gap-1 pt-1">
+                      <time className="kl-tabular kl-font-mono text-[11px] leading-none text-[var(--text-muted)]">
+                        {formatClockTime(utterance.timestamp_ms)}
+                      </time>
+
+                      {utterance.has_audio_clip && !isPartial && (
+                        <IconButton
+                          size="sm"
+                          active={isPlaying}
+                          aria-label={
+                            isPlaying ? "停止原声回放" : "回放该句原声切片"
+                          }
+                          title={isPlaying ? "停止回放" : "回放原声"}
+                          onClick={() =>
+                            onTogglePlayClip(utterance.utterance_id)
+                          }
+                          className={`!h-6 !w-6 ${
+                            isPlaying
+                              ? ""
+                              : "opacity-65 group-hover:opacity-100"
+                          }`}
+                        >
+                          {isPlaying ? (
+                            <VolumeX className="h-3 w-3" strokeWidth={1.6} />
+                          ) : (
+                            <Volume2 className="h-3 w-3" strokeWidth={1.5} />
+                          )}
+                        </IconButton>
+                      )}
+                    </div>
+
+                    {/* Right text stack: Japanese RubyText + Chinese translation */}
+                    <div className="min-w-0 flex-1">
+                      {(showOriginal || showTranslatedFallbackOriginal) && (
+                        <div className="flex flex-wrap items-baseline gap-2">
+                          <div
+                            data-workbench-subtitle-tokens
+                            className={`text-[16px] font-medium tracking-[-0.005em] ${
+                              showTranslatedFallbackOriginal
+                                ? "text-[var(--text-muted)]"
+                                : "text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {utterance.tokens.length > 0 ? (
+                              <RubyText
+                                tokens={utterance.tokens}
+                                showFurigana={showFurigana}
+                                selectedTokenIndex={
+                                  isRowSelected
+                                    ? selectedToken.tokenIndex
+                                    : null
+                                }
+                                onTokenClick={(token, event, idx) =>
+                                  handleRubyTokenClick(
+                                    utterance,
+                                    token,
+                                    event,
+                                    idx,
+                                  )
+                                }
+                              />
+                            ) : (
+                              <span className="kl-font-jp leading-[1.72]">
+                                {utterance.text_ja}
+                              </span>
+                            )}
+                          </div>
+                          {isPartial && (
+                            <Badge
+                              tone="neutral"
+                              className="!px-1.5 !py-[1px] !text-[10px]"
+                            >
+                              识别中
+                            </Badge>
+                          )}
+                        </div>
+                      )}
+
+                      {showTranslation && (
+                        <p className="mt-1 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+                          {utterance.translation || "翻译中…"}
+                          {utterance.translation_streaming && (
+                            <span
+                              aria-hidden="true"
+                              className="ml-1 inline-block h-3 w-[2px] align-middle bg-[var(--accent-solid)] opacity-75"
+                            />
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  </article>
+                </SubtitleRowMeasurer>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Smart auto-scroll resume pill */}
+      {!isAtBottom && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="kl-pop-in pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--bg-elevated)] px-3.5 text-xs font-medium text-[var(--accent-text)] shadow-[var(--shadow-popover)] transition-colors duration-[130ms] hover:bg-[var(--accent-soft)] cursor-pointer"
+          >
+            <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span>回到最新</span>
+            {unseenCount > 0 && (
+              <span className="kl-tabular rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] leading-none">
+                +{unseenCount}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
