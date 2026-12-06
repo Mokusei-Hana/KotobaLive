@@ -253,6 +253,59 @@ export interface SubtitleToken {
   lookup_able: boolean;
 }
 
+export type UtteranceStage = "partial" | "final" | "translated";
+
+export interface SubtitleEvent {
+  utterance_id: string;
+  session_id: string;
+  stage: UtteranceStage;
+  timestamp_ms: number;
+  duration_ms: number;
+  text_ja: string;
+  tokens: SubtitleToken[];
+  translation: string | null;
+  translation_streaming: boolean;
+  has_audio_clip: boolean;
+}
+
+export interface TranslationDeltaEvent {
+  utterance_id: string;
+  delta: string;
+  full_text: string;
+  is_done: boolean;
+  error: string | null;
+}
+
+export interface LogicalRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OverlayBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_factor: number;
+}
+
+export interface OverlayRuntimeState {
+  visible: boolean;
+  locked: boolean;
+  hovered: boolean;
+  bounds: OverlayBounds;
+}
+
+export interface OverlayHoverEvent {
+  hovered: boolean;
+}
+
+export interface OverlayLockEvent {
+  locked: boolean;
+}
+
 export type AsrStage = "partial" | "final";
 
 export interface AsrOutputEvent {
@@ -389,6 +442,39 @@ export const ipc = {
 
   overlayToggleVisibility: (visible: boolean) =>
     invoke<boolean>("overlay_toggle_visibility", { visible }),
+  overlaySetInteractiveRects: (rects: LogicalRect[]) =>
+    invoke<void>("overlay_set_interactive_rects", { rects }),
+  overlaySetLocked: (locked: boolean) =>
+    invoke<boolean>("overlay_set_locked", { locked }),
+  overlayGetState: () => invoke<OverlayRuntimeState>("overlay_get_state"),
+  overlaySaveBounds: (bounds: OverlayBounds) =>
+    invoke<OverlayBounds>("overlay_save_bounds", { bounds }),
+  overlaySetGeometry: (x: number, y: number, width: number, height: number) =>
+    invoke<OverlayBounds>("overlay_set_geometry", { x, y, width, height }),
+  onOverlayVisibility: (
+    handler: (visible: boolean) => void,
+  ): Promise<UnlistenFn> =>
+    listen<boolean>("overlay:visibility", (e) => handler(e.payload)),
+  onOverlayHoverState: (
+    handler: (event: OverlayHoverEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<OverlayHoverEvent>("overlay:hover-state", (e) => handler(e.payload)),
+  onOverlayLockState: (
+    handler: (event: OverlayLockEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<OverlayLockEvent>("overlay:lock-state", (e) => handler(e.payload)),
+  onSubtitleUpdate: (
+    handler: (event: SubtitleEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<SubtitleEvent>("subtitle:update", (e) => handler(e.payload)),
+  onSubtitleTranslation: (
+    handler: (event: TranslationDeltaEvent | SubtitleEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<TranslationDeltaEvent | SubtitleEvent>("subtitle:translation", (e) =>
+      handler(e.payload),
+    ),
+  onShortcutToggleCapture: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>("shortcut:toggle-capture", () => handler()),
 
   audioGetCapabilities: () =>
     invoke<AudioCaptureCapabilities>("audio_get_capabilities"),

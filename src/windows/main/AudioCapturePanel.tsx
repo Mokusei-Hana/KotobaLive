@@ -14,10 +14,13 @@ import {
   Dialog,
   IconButton,
   LiveDot,
+  RubyText,
   SegmentedTabs,
   Select,
+  Switch,
 } from "@/design-system";
 import {
+  type AsrConnectionStatusEvent,
   type AudioCaptureCapabilities,
   type AudioInputDevice,
   type AudioLevelEvent,
@@ -25,6 +28,7 @@ import {
   type AudioProcessSession,
   type AudioRuntimeStatus,
   type AudioSourceMode,
+  type SubtitleEvent,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
@@ -58,6 +62,13 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
   const [selectedPid, setSelectedPid] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [linkAsr, setLinkAsr] = useState(true);
+  const [asrStatus, setAsrStatus] = useState<AsrConnectionStatusEvent | null>(
+    null,
+  );
+  const [latestSubtitle, setLatestSubtitle] = useState<SubtitleEvent | null>(
+    null,
+  );
 
   const [fallbackDialog, setFallbackDialog] = useState<{
     open: boolean;
@@ -123,6 +134,12 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
         }
       })
       .catch(() => () => {});
+    const unlistenAsr = ipc
+      .onAsrConnectionStatus((ev) => setAsrStatus(ev))
+      .catch(() => () => {});
+    const unlistenSubtitle = ipc
+      .onSubtitleUpdate((ev) => setLatestSubtitle(ev))
+      .catch(() => () => {});
 
     const seqBeforeInitial = statusEventSeqRef.current;
     void ipc
@@ -138,6 +155,8 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
       disposed = true;
       void unlistenLevel.then((fn) => fn());
       void unlistenStatus.then((fn) => fn());
+      void unlistenAsr.then((fn) => fn());
+      void unlistenSubtitle.then((fn) => fn());
     };
   }, [refreshInventory]);
 
@@ -174,7 +193,21 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
       if (statusEventSeqRef.current === seqBefore) {
         setStatus(next);
       }
-      onNotice(`音频捕获已启动：${next.target_label ?? source.mode}`);
+      if (linkAsr) {
+        try {
+          const provider = await ipc.asrStart();
+          onNotice(
+            `已启动音频捕获与实时识别（${provider}）：${next.target_label ?? source.mode}`,
+          );
+        } catch (asrErr) {
+          const parsedAsr = parseAppError(asrErr);
+          onNotice(
+            `音频捕获已启动，ASR 未启动：${parsedAsr.message}`,
+          );
+        }
+      } else {
+        onNotice(`音频捕获已启动：${next.target_label ?? source.mode}`);
+      }
     } catch (err) {
       const parsed = parseAppError(err);
       if (
@@ -210,6 +243,13 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
       if (statusEventSeqRef.current === seqBefore) {
         setStatus(next);
       }
+      if (linkAsr) {
+        try {
+          await ipc.asrStart();
+        } catch {
+          // Audio capture remains active even if ASR model is not yet downloaded.
+        }
+      }
       onNotice(`已按确认降级至整机系统回环：${next.target_label ?? "默认输出设备"}`);
     } catch (err) {
       const parsed = parseAppError(err);
@@ -223,12 +263,13 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
     setBusy(true);
     const seqBefore = statusEventSeqRef.current;
     try {
+      await ipc.asrStop().catch(() => {});
       const next = await ipc.audioStopCapture();
       if (statusEventSeqRef.current === seqBefore) {
         setStatus(next);
       }
       setLevel({ rms: 0, peak: 0 });
-      onNotice("音频捕获已停止");
+      onNotice("音频捕获与识别已停止");
     } catch (err) {
       const parsed = parseAppError(err);
       onNotice(null, parsed.message);
@@ -326,7 +367,12 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
             ]}
           />
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            <Switch
+              checked={linkAsr}
+              onChange={setLinkAsr}
+              label="联动 ASR → 悬浮字幕"
+            />
             {status.running ? (
               <Button
                 variant="danger"
@@ -439,6 +485,38 @@ export function AudioCapturePanel({ onNotice }: AudioCapturePanelProps) {
               />
             )}
           </div>
+
+          {(asrStatus || latestSubtitle) && (
+            <div className="mt-1 flex flex-col gap-1 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-window)] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--text-secondary)]">
+                  实时字幕管线（ASR → Lindera → Overlay）
+                </span>
+                {asrStatus && (
+                  <Badge
+                    tone={
+                      asrStatus.state === "connected"
+                        ? "live"
+                        : asrStatus.state === "error"
+                          ? "danger"
+                          : "neutral"
+                    }
+                  >
+                    {asrStatus.provider} · {asrStatus.state}
+                  </Badge>
+                )}
+              </div>
+              {latestSubtitle ? (
+                <div className="text-sm font-medium text-[var(--text-primary)]">
+                  <RubyText tokens={latestSubtitle.tokens} showFurigana />
+                </div>
+              ) : (
+                <span className="text-[var(--text-muted)]">
+                  等待实时语音输入…
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

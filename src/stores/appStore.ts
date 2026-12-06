@@ -11,6 +11,7 @@ interface AppStoreState {
   health: AppHealthInfo | null;
   config: AppConfig | null;
   overlayVisible: boolean;
+  overlayLocked: boolean;
   profiles: GlossaryProfile[];
   selectedProfileId: string | null;
   entries: GlossaryEntry[];
@@ -20,6 +21,7 @@ interface AppStoreState {
   refreshProfiles: (preferredProfileId?: string | null) => Promise<void>;
   selectProfile: (profileId: string | null) => Promise<void>;
   setOverlayVisible: (visible: boolean) => Promise<void>;
+  setOverlayLocked: (locked: boolean) => Promise<void>;
   saveConfig: (config: AppConfig) => Promise<void>;
   setNotice: (status: string | null, error?: string | null) => void;
 }
@@ -36,6 +38,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   health: null,
   config: null,
   overlayVisible: false,
+  overlayLocked: false,
   profiles: [],
   selectedProfileId: null,
   entries: [],
@@ -47,10 +50,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const [health, config, profiles] = await Promise.all([
+      const [health, config, profiles, overlayState] = await Promise.all([
         ipc.appPing(),
         ipc.configGet(),
         ipc.glossaryListProfiles(),
+        ipc.overlayGetState(),
       ]);
       const initialProfile =
         profiles.find((p) => p.is_active)?.id ?? profiles[0]?.id ?? null;
@@ -58,6 +62,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         health,
         config,
+        overlayVisible: overlayState.visible,
+        overlayLocked: overlayState.locked,
         profiles,
         selectedProfileId: initialProfile,
         entries,
@@ -108,10 +114,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  setOverlayLocked: async (locked) => {
+    try {
+      const actual = await ipc.overlaySetLocked(locked);
+      set({
+        overlayLocked: actual,
+        statusMessage: actual ? "悬浮窗已锁定全穿透" : "悬浮窗已恢复智能悬停",
+        errorMessage: null,
+      });
+    } catch (err) {
+      set({ errorMessage: formatError(err) });
+    }
+  },
+
   saveConfig: async (config) => {
     try {
       const saved = await ipc.configUpdate(config);
-      set({ config: saved, statusMessage: "配置已持久化保存", errorMessage: null });
+      set({
+        config: saved,
+        overlayLocked: saved.overlay.click_through_locked,
+        statusMessage: "配置已持久化保存",
+        errorMessage: null,
+      });
     } catch (err) {
       set({ errorMessage: formatError(err) });
     }

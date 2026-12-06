@@ -8,8 +8,31 @@ use lindera::segmenter::Segmenter;
 use lindera::tokenizer::Tokenizer;
 use serde::{Deserialize, Serialize};
 
+use crate::asr::{AsrOutputEvent, AsrStage};
 use crate::error::{AppError, AppResult};
 use align::{align_ruby, is_all_kana, katakana_to_hiragana};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UtteranceStage {
+    Partial,
+    Final,
+    Translated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleEvent {
+    pub utterance_id: String,
+    pub session_id: String,
+    pub stage: UtteranceStage,
+    pub timestamp_ms: i64,
+    pub duration_ms: u32,
+    pub text_ja: String,
+    pub tokens: Vec<SubtitleToken>,
+    pub translation: Option<String>,
+    pub translation_streaming: bool,
+    pub has_audio_clip: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RubySegment {
@@ -106,6 +129,44 @@ pub fn global_analyzer() -> AppResult<&'static JapaneseAnalyzer> {
 /// Convenience entry point for downstream ASR / translation pipelines.
 pub fn analyze_japanese(text: &str) -> AppResult<Vec<SubtitleToken>> {
     global_analyzer()?.analyze(text)
+}
+
+/// Converts an `AsrOutputEvent` into an enriched `SubtitleEvent` with Lindera tokenization
+/// and aligned `<ruby>` furigana segments. Falls back to a single plain token if analysis fails.
+pub fn build_subtitle_event(session_id: String, output: &AsrOutputEvent) -> SubtitleEvent {
+    let tokens = match analyze_japanese(&output.text_ja) {
+        Ok(tokens) => tokens,
+        Err(_) if output.text_ja.is_empty() => Vec::new(),
+        Err(_) => vec![SubtitleToken {
+            surface: output.text_ja.clone(),
+            lemma: output.text_ja.clone(),
+            reading: String::new(),
+            pos: "UNK".to_string(),
+            ruby: vec![RubySegment {
+                text: output.text_ja.clone(),
+                reading: None,
+            }],
+            lookup_able: false,
+        }],
+    };
+
+    let stage = match output.stage {
+        AsrStage::Partial => UtteranceStage::Partial,
+        AsrStage::Final => UtteranceStage::Final,
+    };
+
+    SubtitleEvent {
+        utterance_id: output.utterance_id.clone(),
+        session_id,
+        stage,
+        timestamp_ms: output.timestamp_ms,
+        duration_ms: output.duration_ms,
+        text_ja: output.text_ja.clone(),
+        tokens,
+        translation: None,
+        translation_streaming: false,
+        has_audio_clip: output.has_audio_clip,
+    }
 }
 
 fn make_gap_morpheme(gap: &str) -> RawMorpheme {
@@ -639,5 +700,38 @@ mod tests {
             assert!(item.get("lookup_able").and_then(|v| v.as_bool()).is_some());
         }
         println!("[T06 IPC JSON sample] {}", serde_json::to_string(&json).unwrap());
+    }
+
+    #[test]
+    fn build_subtitle_event_maps_asr_partial_and_final_with_ruby() {
+        let partial = AsrOutputEvent {
+            utterance_id: "utt-1".to_string(),
+            stage: AsrStage::Partial,
+            text_ja: "次の曲は".to_string(),
+            timestamp_ms: 1000,
+            duration_ms: 600,
+            has_audio_clip: false,
+        };
+        let ev_partial = build_subtitle_event("sess-1".to_string(), &partial);
+        assert_eq!(ev_partial.stage, UtteranceStage::Partial);
+        assert_eq!(ev_partial.utterance_id, "utt-1");
+        assert_eq!(ev_partial.session_id, "sess-1");
+        assert!(ev_partial
+            .tokens
+            .iter()
+            .any(|t| t.surface == "次" && t.ruby == vec![seg("次", Some("つぎ"))]));
+
+        let final_out = AsrOutputEvent {
+            utterance_id: "utt-1".to_string(),
+            stage: AsrStage::Final,
+            text_ja: "次の曲は盛り上がってね！".to_string(),
+            timestamp_ms: 1000,
+            duration_ms: 1900,
+            has_audio_clip: true,
+        };
+        let ev_final = build_subtitle_event("sess-1".to_string(), &final_out);
+        assert_eq!(ev_final.stage, UtteranceStage::Final);
+        assert!(ev_final.has_audio_clip);
+        assert_fidelity(&final_out.text_ja, &ev_final.tokens);
     }
 }

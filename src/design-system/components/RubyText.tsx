@@ -19,8 +19,14 @@ export interface RubyTextProps {
   segments?: RubySegment[];
   showFurigana?: boolean;
   selectedSurface?: string | null;
+  selectedTokenIndex?: number | null;
   overlayStyle?: boolean;
-  onTokenClick?: (token: RubyToken, event: MouseEvent<HTMLSpanElement>) => void;
+  useAccentHighlight?: boolean;
+  onTokenClick?: (
+    token: RubyToken,
+    event: MouseEvent<HTMLSpanElement>,
+    tokenIndex: number,
+  ) => void;
   className?: string;
 }
 
@@ -42,7 +48,9 @@ export function RubyText({
   segments,
   showFurigana = true,
   selectedSurface = null,
+  selectedTokenIndex = null,
   overlayStyle = false,
+  useAccentHighlight = true,
   onTokenClick,
   className = "",
 }: RubyTextProps) {
@@ -55,11 +63,19 @@ export function RubyText({
             return <span key={`${token.surface}-${idx}`}>{content}</span>;
           }
 
-          const isSelected = selectedSurface === token.surface;
+          const isSelected =
+            selectedTokenIndex !== null
+              ? selectedTokenIndex === idx
+              : selectedSurface === token.surface;
+
           const tokenClasses = overlayStyle
-            ? isSelected
-              ? "bg-[var(--overlay-soft)] border-b border-[var(--overlay-accent)] text-white"
-              : "border-b border-dotted border-white/35 hover:bg-[var(--overlay-soft)] hover:border-[var(--overlay-accent)]"
+            ? useAccentHighlight
+              ? isSelected
+                ? "bg-[var(--overlay-soft)] border-b border-[var(--overlay-accent)] text-white"
+                : "border-b border-dotted border-white/25 hover:bg-[var(--overlay-soft)] hover:border-[var(--overlay-accent)]"
+              : isSelected
+                ? "bg-white/20 border-b border-white/85 text-white"
+                : "border-b border-dotted border-white/25 hover:bg-white/14 hover:border-white/70"
             : isSelected
               ? "bg-[var(--accent-soft-strong)] border-b border-[var(--accent-solid)] text-[var(--accent-text)]"
               : "border-b border-dashed border-transparent hover:bg-[var(--accent-soft)] hover:border-[var(--accent-border)]";
@@ -69,13 +85,14 @@ export function RubyText({
               key={`${token.surface}-${idx}`}
               role="button"
               tabIndex={0}
-              onClick={(event) => onTokenClick(token, event)}
+              onClick={(event) => onTokenClick(token, event, idx)}
               onKeyDown={(event) => {
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
                   onTokenClick(
                     token,
                     event as unknown as MouseEvent<HTMLSpanElement>,
+                    idx,
                   );
                 }
               }}

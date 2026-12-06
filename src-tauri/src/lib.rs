@@ -6,10 +6,11 @@ pub mod db;
 pub mod error;
 pub mod glossary;
 pub mod nlp;
+pub mod overlay;
 pub mod paths;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tracing::info;
@@ -17,10 +18,11 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
+use uuid::Uuid;
 
 use crate::asr::{
-    ActiveBackendInfo, AsrConnectionStatusEvent, AsrEventSink, AsrManager, AsrOutputEvent,
-    ModelDownloadProgressEvent,
+    ActiveBackendInfo, AsrConnectionState, AsrConnectionStatusEvent, AsrEventSink, AsrManager,
+    AsrOutputEvent, ModelDownloadProgressEvent,
 };
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
@@ -28,7 +30,8 @@ use crate::audio::{
 use crate::config::ConfigStore;
 use crate::db::Database;
 use crate::glossary::GlossaryStore;
-use crate::nlp::global_analyzer;
+use crate::nlp::{build_subtitle_event, global_analyzer};
+use crate::overlay::OverlayManager;
 use crate::paths::AppPaths;
 
 pub struct AppState {
@@ -38,6 +41,7 @@ pub struct AppState {
     pub glossary: GlossaryStore,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<AsrManager>,
+    pub overlay: Arc<OverlayManager>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
 
@@ -57,6 +61,23 @@ impl AudioEventSink for TauriAudioEventSink {
 
 struct TauriAsrEventSink {
     app: AppHandle,
+    session_id: RwLock<String>,
+}
+
+impl TauriAsrEventSink {
+    fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            session_id: RwLock::new(Uuid::new_v4().to_string()),
+        }
+    }
+
+    fn current_session_id(&self) -> String {
+        self.session_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "session-default".to_string())
+    }
 }
 
 impl AsrEventSink for TauriAsrEventSink {
@@ -70,9 +91,18 @@ impl AsrEventSink for TauriAsrEventSink {
 
     fn on_output(&self, output: AsrOutputEvent) {
         let _ = self.app.emit("asr:output", &output);
+        if !output.text_ja.trim().is_empty() {
+            let subtitle = build_subtitle_event(self.current_session_id(), &output);
+            let _ = self.app.emit("subtitle:update", &subtitle);
+        }
     }
 
     fn on_connection_status(&self, status: AsrConnectionStatusEvent) {
+        if status.state == AsrConnectionState::Connected {
+            if let Ok(mut guard) = self.session_id.write() {
+                *guard = Uuid::new_v4().to_string();
+            }
+        }
         let _ = self.app.emit("asr:connection-status", &status);
     }
 }
@@ -96,6 +126,11 @@ fn init_logging(logs_dir: &Path) -> WorkerGuard {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(overlay::handle_global_shortcut_event)
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let paths = AppPaths::from_data_dir(data_dir)?;
@@ -108,14 +143,13 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
-            let asr_sink = Arc::new(TauriAsrEventSink {
-                app: app.handle().clone(),
-            });
+            let asr_sink = Arc::new(TauriAsrEventSink::new(app.handle().clone()));
             let asr = Arc::new(AsrManager::new(
                 paths.models_dir.clone(),
                 config.clone(),
                 asr_sink,
             )?);
+            let overlay = Arc::new(OverlayManager::new(db.clone(), config.clone()));
             let _ = global_analyzer()?;
 
             info!(
@@ -130,15 +164,19 @@ pub fn run() {
                 glossary,
                 audio,
                 asr,
+                overlay: overlay.clone(),
                 _log_guard: Mutex::new(Some(log_guard)),
             });
 
+            overlay.init_window_and_loop(app.handle().clone());
+
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
+        .on_window_event(|window, event| match window.label() {
+            "main" => {
                 if let WindowEvent::CloseRequested { .. } = event {
                     if let Some(state) = window.try_state::<AppState>() {
+                        state.overlay.shutdown();
                         let asr = state.asr.clone();
                         let _ = tauri::async_runtime::block_on(asr.stop());
                         let _ = state.audio.stop_capture();
@@ -146,6 +184,25 @@ pub fn run() {
                     window.app_handle().exit(0);
                 }
             }
+            "overlay" => match event {
+                WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        if let Some(ov) = window.app_handle().get_webview_window("overlay") {
+                            state.overlay.on_window_moved_or_resized(&ov);
+                        }
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if let Some(state) = window.try_state::<AppState>() {
+                        let _ = state.overlay.set_visibility(window.app_handle(), false);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_ping,
@@ -162,6 +219,11 @@ pub fn run() {
             commands::glossary_export,
             commands::glossary_import,
             commands::overlay_toggle_visibility,
+            commands::overlay_set_interactive_rects,
+            commands::overlay_set_locked,
+            commands::overlay_get_state,
+            commands::overlay_save_bounds,
+            commands::overlay_set_geometry,
             commands::audio_get_capabilities,
             commands::audio_list_devices,
             commands::audio_list_input_devices,

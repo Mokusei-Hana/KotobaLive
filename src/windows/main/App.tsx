@@ -6,6 +6,7 @@ import {
   Check,
   Eye,
   EyeOff,
+  Lock,
   Maximize2,
   Minimize2,
   Monitor,
@@ -16,6 +17,7 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  Unlock,
   Volume2,
 } from "lucide-react";
 import {
@@ -41,10 +43,11 @@ import {
   normalizeHex,
   useThemeSync,
 } from "@/design-system";
-import type {
-  AppConfig,
-  SubtitleDisplayMode,
-  ThemeMode,
+import {
+  type AppConfig,
+  type SubtitleDisplayMode,
+  type ThemeMode,
+  ipc,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
 import { AudioCapturePanel } from "./AudioCapturePanel";
@@ -222,10 +225,12 @@ export function MainApp() {
     health,
     config,
     overlayVisible,
+    overlayLocked,
     statusMessage,
     errorMessage,
     bootstrap,
     setOverlayVisible,
+    setOverlayLocked,
     saveConfig,
     setNotice,
   } = useAppStore();
@@ -253,11 +258,21 @@ export function MainApp() {
 
   useEffect(() => {
     void bootstrap();
-    const unlistenPromise = listen<boolean>("overlay:visibility", (event) => {
+    const unlistenVis = listen<boolean>("overlay:visibility", (event) => {
       useAppStore.setState({ overlayVisible: event.payload });
     }).catch(() => () => {});
+    const unlistenLock = ipc
+      .onOverlayLockState((event) => {
+        useAppStore.setState({ overlayLocked: event.locked });
+        setDraft((prev) => ({
+          ...prev,
+          overlay: { ...prev.overlay, click_through_locked: event.locked },
+        }));
+      })
+      .catch(() => () => {});
     return () => {
-      void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenVis.then((unlisten) => unlisten());
+      void unlistenLock.then((unlisten) => unlisten());
     };
   }, [bootstrap]);
 
@@ -302,6 +317,20 @@ export function MainApp() {
             </div>
           </div>
           <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              active={overlayLocked}
+              leftIcon={
+                overlayLocked ? (
+                  <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                ) : (
+                  <Unlock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                )
+              }
+              onClick={() => void setOverlayLocked(!overlayLocked)}
+            >
+              {overlayLocked ? "已锁穿透" : "智能悬停"}
+            </Button>
             <Button
               size="sm"
               active={overlayVisible}
@@ -385,6 +414,22 @@ export function MainApp() {
             onClick={() => setCompanionMode(true)}
           >
             收折为伴随条
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            active={overlayLocked}
+            title={`切换全穿透锁定（全局热键 ${draft.shortcuts.toggle_click_through_lock}）`}
+            leftIcon={
+              overlayLocked ? (
+                <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+              ) : (
+                <Unlock className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )
+            }
+            onClick={() => void setOverlayLocked(!overlayLocked)}
+          >
+            {overlayLocked ? "已锁穿透" : "智能悬停"}
           </Button>
           <Button
             size="sm"
@@ -623,6 +668,219 @@ export function MainApp() {
                 </div>
               </ScrollArea>
 
+              <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="kl-tabular flex items-center justify-between text-[var(--text-secondary)]">
+                    <span>字幕字号</span>
+                    <span className="kl-font-mono">{draft.overlay.font_size}px</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={16}
+                    max={40}
+                    step={1}
+                    value={draft.overlay.font_size}
+                    onChange={(e) =>
+                      void updateAndSyncConfig({
+                        ...draft,
+                        overlay: {
+                          ...draft.overlay,
+                          font_size: Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="accent-[var(--accent-solid)]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="kl-tabular flex items-center justify-between text-[var(--text-secondary)]">
+                    <span>假名字号</span>
+                    <span className="kl-font-mono">{draft.overlay.ruby_size}px</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={9}
+                    max={20}
+                    step={1}
+                    value={draft.overlay.ruby_size}
+                    onChange={(e) =>
+                      void updateAndSyncConfig({
+                        ...draft,
+                        overlay: {
+                          ...draft.overlay,
+                          ruby_size: Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="accent-[var(--accent-solid)]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="kl-tabular flex items-center justify-between text-[var(--text-secondary)]">
+                    <span>背景不透明度</span>
+                    <span className="kl-font-mono">
+                      {Math.round(draft.overlay.opacity * 100)}%
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={2}
+                    value={Math.round(draft.overlay.opacity * 100)}
+                    onChange={(e) =>
+                      void updateAndSyncConfig({
+                        ...draft,
+                        overlay: {
+                          ...draft.overlay,
+                          opacity: Number(e.target.value) / 100,
+                        },
+                      })
+                    }
+                    className="accent-[var(--accent-solid)]"
+                  />
+                </label>
+
+                <Select
+                  label="最大显示行数"
+                  value={String(draft.overlay.max_lines)}
+                  onChange={(e) =>
+                    void updateAndSyncConfig({
+                      ...draft,
+                      overlay: {
+                        ...draft.overlay,
+                        max_lines: Number(e.target.value),
+                      },
+                    })
+                  }
+                  options={[
+                    { value: "1", label: "1 行（精简专注）" },
+                    { value: "2", label: "2 行（默认平衡）" },
+                    { value: "3", label: "3 行（语言学习）" },
+                  ]}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Select
+                  label="字幕字体族"
+                  value={draft.overlay.font_family ?? ""}
+                  onChange={(e) =>
+                    void updateAndSyncConfig({
+                      ...draft,
+                      overlay: {
+                        ...draft.overlay,
+                        font_family: e.target.value || null,
+                      },
+                    })
+                  }
+                  options={[
+                    { value: "", label: "系统默认日文字体" },
+                    { value: "Yu Gothic UI", label: "Yu Gothic UI" },
+                    { value: "Meiryo", label: "Meiryo" },
+                    { value: "BIZ UDPGothic", label: "BIZ UDPGothic" },
+                    { value: "Microsoft YaHei UI", label: "Microsoft YaHei UI" },
+                  ]}
+                />
+
+                <div className="flex flex-col gap-1 text-xs">
+                  <span className="text-[var(--text-secondary)]">原文颜色</span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="color"
+                      aria-label="自定义原文颜色"
+                      value={normalizeHex(
+                        draft.overlay.original_color ?? "#F6F8FD",
+                      )}
+                      onChange={(e) =>
+                        void updateAndSyncConfig({
+                          ...draft,
+                          overlay: {
+                            ...draft.overlay,
+                            original_color: normalizeHex(e.target.value),
+                          },
+                        })
+                      }
+                      className="h-7 w-7 cursor-pointer rounded border border-[var(--border-subtle)] bg-transparent p-0.5"
+                    />
+                    <span className="kl-font-mono text-[11px] text-[var(--text-secondary)]">
+                      {draft.overlay.original_color ?? "主题默认"}
+                    </span>
+                    {draft.overlay.original_color && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void updateAndSyncConfig({
+                            ...draft,
+                            overlay: { ...draft.overlay, original_color: null },
+                          })
+                        }
+                      >
+                        重置
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1 text-xs">
+                  <span className="text-[var(--text-secondary)]">译文颜色</span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="color"
+                      aria-label="自定义译文颜色"
+                      value={normalizeHex(
+                        draft.overlay.translation_color ?? "#DAE1F4",
+                      )}
+                      onChange={(e) =>
+                        void updateAndSyncConfig({
+                          ...draft,
+                          overlay: {
+                            ...draft.overlay,
+                            translation_color: normalizeHex(e.target.value),
+                          },
+                        })
+                      }
+                      className="h-7 w-7 cursor-pointer rounded border border-[var(--border-subtle)] bg-transparent p-0.5"
+                    />
+                    <span className="kl-font-mono text-[11px] text-[var(--text-secondary)]">
+                      {draft.overlay.translation_color ?? "主题默认"}
+                    </span>
+                    {draft.overlay.translation_color && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void updateAndSyncConfig({
+                            ...draft,
+                            overlay: {
+                              ...draft.overlay,
+                              translation_color: null,
+                            },
+                          })
+                        }
+                      >
+                        重置
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <Switch
+                  checked={draft.overlay.use_accent_highlight}
+                  onChange={(use_accent_highlight) =>
+                    void updateAndSyncConfig({
+                      ...draft,
+                      overlay: { ...draft.overlay, use_accent_highlight },
+                    })
+                  }
+                  label="推色高亮跟随"
+                  description="点词悬停与微控制条跟随当前推色"
+                />
+              </div>
+
               {selectedToken && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
                   <span className="text-[var(--text-secondary)]">
@@ -758,6 +1016,9 @@ export function MainApp() {
                           display_mode: preset.display_mode,
                           show_furigana: preset.show_furigana,
                           opacity: preset.overlay_opacity,
+                          max_lines: preset.overlay_max_lines,
+                          font_size: preset.overlay_font_size,
+                          click_through_locked: preset.lock_click_through_on_start,
                         },
                       })
                     }

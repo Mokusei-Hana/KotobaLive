@@ -1,5 +1,5 @@
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::asr::{parse_asr_provider_kind, ActiveBackendInfo, ConnectionTestResult, LocalModelInfo};
 use crate::audio::{
@@ -13,6 +13,7 @@ use crate::glossary::{
     GlossaryProfile, UpdateGlossaryProfileInput, UpsertGlossaryEntryInput,
 };
 use crate::nlp::{analyze_japanese, SubtitleToken};
+use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +52,7 @@ pub async fn config_update(
     let updated = tauri::async_runtime::spawn_blocking(move || store.update(config))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))??;
+    state.overlay.on_config_updated(&app, &updated);
     let _ = app.emit("config:updated", &updated);
     Ok(updated)
 }
@@ -192,19 +194,62 @@ pub async fn glossary_import(
 }
 
 #[tauri::command]
-pub async fn overlay_toggle_visibility(app: AppHandle, visible: bool) -> AppResult<bool> {
-    let overlay = app
-        .get_webview_window("overlay")
-        .ok_or_else(|| AppError::NotFound("overlay window".to_string()))?;
+pub async fn overlay_toggle_visibility(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> AppResult<bool> {
+    state.overlay.set_visibility(&app, visible)
+}
 
-    if visible {
-        overlay.show()?;
-    } else {
-        overlay.hide()?;
-    }
+#[tauri::command]
+pub async fn overlay_set_interactive_rects(
+    state: State<'_, AppState>,
+    rects: Vec<LogicalRect>,
+) -> AppResult<()> {
+    state.overlay.set_interactive_rects(rects);
+    Ok(())
+}
 
-    let _ = app.emit("overlay:visibility", visible);
-    Ok(visible)
+#[tauri::command]
+pub async fn overlay_set_locked(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    locked: bool,
+) -> AppResult<bool> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.set_locked(&app, locked, true))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn overlay_get_state(state: State<'_, AppState>) -> AppResult<OverlayRuntimeState> {
+    Ok(state.overlay.get_state())
+}
+
+#[tauri::command]
+pub async fn overlay_save_bounds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bounds: OverlayBounds,
+) -> AppResult<OverlayBounds> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.save_bounds(&app, bounds))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn overlay_set_geometry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+) -> AppResult<OverlayBounds> {
+    state.overlay.set_geometry(&app, x, y, width, height)
 }
 
 #[tauri::command]
