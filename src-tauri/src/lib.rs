@@ -3,6 +3,7 @@ pub mod audio;
 pub mod commands;
 pub mod config;
 pub mod db;
+pub mod dictionary;
 pub mod error;
 pub mod glossary;
 pub mod nlp;
@@ -30,6 +31,9 @@ use crate::audio::{
 };
 use crate::config::ConfigStore;
 use crate::db::Database;
+use crate::dictionary::{
+    AiExplainDeltaEvent, DictImportProgressEvent, DictionaryEventSink, DictionaryService,
+};
 use crate::glossary::GlossaryStore;
 use crate::nlp::{build_subtitle_event, global_analyzer};
 use crate::overlay::OverlayManager;
@@ -44,6 +48,7 @@ pub struct AppState {
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<AsrManager>,
     pub translation: Arc<TranslationService>,
+    pub dictionary: Arc<DictionaryService>,
     pub overlay: Arc<OverlayManager>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
@@ -69,6 +74,20 @@ struct TauriTranslationEventSink {
 impl TranslationEventSink for TauriTranslationEventSink {
     fn on_delta(&self, event: TranslationDeltaEvent) {
         let _ = self.app.emit("subtitle:translation", &event);
+    }
+}
+
+struct TauriDictionaryEventSink {
+    app: AppHandle,
+}
+
+impl DictionaryEventSink for TauriDictionaryEventSink {
+    fn on_import_progress(&self, event: DictImportProgressEvent) {
+        let _ = self.app.emit("dict:import-progress", &event);
+    }
+
+    fn on_ai_explain_delta(&self, event: AiExplainDeltaEvent) {
+        let _ = self.app.emit("dict:ai-explain-delta", &event);
     }
 }
 
@@ -173,6 +192,16 @@ pub fn run() {
                 glossary.clone(),
                 translation_sink,
             )?);
+            let dictionary_sink = Arc::new(TauriDictionaryEventSink {
+                app: app.handle().clone(),
+            });
+            let dictionary = Arc::new(DictionaryService::open(
+                &paths.dict_db_file,
+                config.clone(),
+                glossary.clone(),
+                translation.llm_client(),
+                dictionary_sink,
+            )?);
             let asr_sink = Arc::new(TauriAsrEventSink::new(
                 app.handle().clone(),
                 translation.clone(),
@@ -198,6 +227,7 @@ pub fn run() {
                 audio,
                 asr,
                 translation,
+                dictionary,
                 overlay: overlay.clone(),
                 _log_guard: Mutex::new(Some(log_guard)),
             });
@@ -212,6 +242,7 @@ pub fn run() {
                     if let Some(state) = window.try_state::<AppState>() {
                         state.overlay.shutdown();
                         state.translation.cancel_all();
+                        state.dictionary.cancel_all_ai_explains();
                         let asr = state.asr.clone();
                         let _ = tauri::async_runtime::block_on(asr.stop());
                         let _ = state.audio.stop_capture();
@@ -283,6 +314,14 @@ pub fn run() {
             commands::translate_test_profile,
             commands::translate_list_presets,
             commands::translate_sentence_manual,
+            commands::dict_lookup,
+            commands::dict_list,
+            commands::dict_import_yomitan,
+            commands::dict_set_enabled,
+            commands::dict_reorder,
+            commands::dict_delete,
+            commands::dict_ai_explain_stream,
+            commands::dict_ai_explain_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

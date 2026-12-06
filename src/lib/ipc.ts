@@ -289,6 +289,54 @@ export interface LlmPreset {
   recommended_temperature: number;
 }
 
+export interface DictionaryInfo {
+  id: string;
+  title: string;
+  revision: string;
+  source_type: "builtin" | "yomitan" | string;
+  enabled: boolean;
+  priority: number;
+  entry_count: number;
+}
+
+export interface DictLookupEntry {
+  dictionary_id: string;
+  dictionary_title: string;
+  expression: string;
+  reading: string;
+  tags: string[];
+  glosses: string[];
+}
+
+export interface DictLookupResult {
+  query_surface: string;
+  query_lemma: string;
+  entries: DictLookupEntry[];
+}
+
+export interface AiExplainRequest {
+  request_id: string;
+  surface: string;
+  lemma: string;
+  reading: string;
+  sentence_ja: string;
+  sentence_translation?: string | null;
+}
+
+export interface DictImportProgressEvent {
+  filename: string;
+  processed_entries: number;
+  status: "starting" | "parsing" | "indexing" | "completed" | "failed" | string;
+}
+
+export interface AiExplainDeltaEvent {
+  request_id: string;
+  delta: string;
+  full_text: string;
+  is_done: boolean;
+  error: string | null;
+}
+
 export interface LogicalRect {
   x: number;
   y: number;
@@ -570,4 +618,35 @@ export const ipc = {
   translateListPresets: () => invoke<LlmPreset[]>("translate_list_presets"),
   translateSentenceManual: (utteranceId: string, textJa: string) =>
     invoke<string>("translate_sentence_manual", { utteranceId, textJa }),
+
+  dictLookup: (surface: string, lemma: string, reading?: string | null) =>
+    invoke<DictLookupResult>("dict_lookup", {
+      surface,
+      lemma,
+      reading: reading ?? null,
+    }),
+  dictList: () => invoke<DictionaryInfo[]>("dict_list"),
+  dictImportYomitan: (zipPath: string) =>
+    invoke<DictionaryInfo>("dict_import_yomitan", { zipPath }),
+  dictSetEnabled: (dictId: string, enabled: boolean) =>
+    invoke<void>("dict_set_enabled", { dictId, enabled }),
+  dictReorder: (orderedIds: string[]) =>
+    invoke<void>("dict_reorder", { orderedIds }),
+  dictDelete: (dictId: string) => invoke<void>("dict_delete", { dictId }),
+  dictAiExplainStream: (req: AiExplainRequest) =>
+    invoke<void>("dict_ai_explain_stream", { req }),
+  dictAiExplainCancel: (requestId: string) =>
+    invoke<void>("dict_ai_explain_cancel", { requestId }),
+  onDictImportProgress: (
+    handler: (event: DictImportProgressEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<DictImportProgressEvent>("dict:import-progress", (e) =>
+      handler(e.payload),
+    ),
+  onDictAiExplainDelta: (
+    handler: (event: AiExplainDeltaEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<AiExplainDeltaEvent>("dict:ai-explain-delta", (e) =>
+      handler(e.payload),
+    ),
 };

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -7,6 +9,7 @@ use crate::audio::{
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
 };
 use crate::config::{AppConfig, AsrProviderKind};
+use crate::dictionary::{AiExplainRequest, DictLookupResult, DictionaryInfo};
 use crate::error::{AppError, AppResult};
 use crate::glossary::{
     CreateGlossaryProfileInput, GlossaryEntry, GlossaryFormat, GlossaryImportResult,
@@ -477,4 +480,87 @@ pub async fn translate_sentence_manual(
         .translation
         .translate_sentence_manual(utterance_id, text_ja)
         .await
+}
+
+#[tauri::command]
+pub async fn dict_lookup(
+    state: State<'_, AppState>,
+    surface: String,
+    lemma: String,
+    reading: Option<String>,
+) -> AppResult<DictLookupResult> {
+    let dictionary = state.dictionary.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        dictionary.lookup(&surface, &lemma, reading.as_deref())
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_list(state: State<'_, AppState>) -> AppResult<Vec<DictionaryInfo>> {
+    let dictionary = state.dictionary.clone();
+    tauri::async_runtime::spawn_blocking(move || dictionary.list_dictionaries())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_import_yomitan(
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> AppResult<DictionaryInfo> {
+    let dictionary = state.dictionary.clone();
+    let path = PathBuf::from(zip_path);
+    tauri::async_runtime::spawn_blocking(move || dictionary.import_yomitan(&path))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_set_enabled(
+    state: State<'_, AppState>,
+    dict_id: String,
+    enabled: bool,
+) -> AppResult<()> {
+    let dictionary = state.dictionary.clone();
+    tauri::async_runtime::spawn_blocking(move || dictionary.set_enabled(&dict_id, enabled))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_reorder(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> AppResult<()> {
+    let dictionary = state.dictionary.clone();
+    tauri::async_runtime::spawn_blocking(move || dictionary.reorder(&ordered_ids))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_delete(state: State<'_, AppState>, dict_id: String) -> AppResult<()> {
+    let dictionary = state.dictionary.clone();
+    tauri::async_runtime::spawn_blocking(move || dictionary.delete(&dict_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn dict_ai_explain_stream(
+    state: State<'_, AppState>,
+    req: AiExplainRequest,
+) -> AppResult<()> {
+    state.dictionary.start_ai_explain_stream(req)
+}
+
+#[tauri::command]
+pub async fn dict_ai_explain_cancel(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> AppResult<()> {
+    state.dictionary.cancel_ai_explain(&request_id);
+    Ok(())
 }

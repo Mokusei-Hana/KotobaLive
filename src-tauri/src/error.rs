@@ -38,6 +38,8 @@ pub enum AppError {
     Nlp(String),
     #[error("Translation error: {0}")]
     Translation(String),
+    #[error("Dictionary error: {0}")]
+    Dictionary(String),
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -88,6 +90,7 @@ impl Serialize for AppError {
             AppError::Asr(_) => ("ASR_ERROR", None, None),
             AppError::Nlp(_) => ("NLP_ERROR", None, None),
             AppError::Translation(_) => ("TRANSLATION_ERROR", None, None),
+            AppError::Dictionary(_) => ("DICTIONARY_ERROR", None, None),
             AppError::Internal(_) => ("INTERNAL_ERROR", None, None),
         };
         SerializedError {

@@ -8,6 +8,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub db_file: PathBuf,
+    pub dict_db_file: PathBuf,
     pub models_dir: PathBuf,
     pub audio_cache_dir: PathBuf,
     pub vocab_audio_dir: PathBuf,
@@ -19,6 +20,7 @@ impl AppPaths {
         let paths = Self {
             config_file: data_dir.join("config.json"),
             db_file: data_dir.join("app.db"),
+            dict_db_file: data_dir.join("dictionaries.db"),
             models_dir: data_dir.join("models"),
             audio_cache_dir: data_dir.join("audio_cache"),
             vocab_audio_dir: data_dir.join("vocab_audio"),
