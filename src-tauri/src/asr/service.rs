@@ -18,7 +18,7 @@ use crate::asr::models::{LocalModelInfo, ModelManager};
 use crate::asr::openai_compat::{
     test_openai_compat_connection, OpenAiCompatConfig, OpenAiCompatProvider,
 };
-use crate::asr::{AsrEventSink, AsrOutput, AsrOutputEvent, AsrProvider};
+use crate::asr::{AsrEventSink, AsrOutput, AsrProvider};
 use crate::audio::{AudioCapture, PcmSubscription};
 use crate::config::{AppConfig, AsrProviderKind, ConfigStore, LocalComputeBackend};
 use crate::error::{AppError, AppResult};
@@ -502,8 +502,8 @@ impl AsrManager {
                         None => break,
                     },
                 };
-                sink.on_output(AsrOutputEvent::from(&output));
                 if let Some(tx) = forward_downstream.as_ref() {
+                    sink.on_output_with_audio(output.clone());
                     let send_ok = tokio::select! {
                         biased;
                         _ = forward_stop_rx.wait_for(|&stopped| stopped) => false,
@@ -512,6 +512,8 @@ impl AsrManager {
                     if !send_ok {
                         break;
                     }
+                } else {
+                    sink.on_output_with_audio(output);
                 }
             }
         });

@@ -9,10 +9,11 @@ pub mod glossary;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
+pub mod storage;
 pub mod translate;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tracing::info;
@@ -24,13 +25,14 @@ use uuid::Uuid;
 
 use crate::asr::{
     ActiveBackendInfo, AsrConnectionState, AsrConnectionStatusEvent, AsrEventSink, AsrManager,
-    AsrOutputEvent, AsrStage, ModelDownloadProgressEvent,
+    AsrOutput, AsrOutputEvent, AsrStage, ModelDownloadProgressEvent,
 };
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
+    AudioSourceMode,
 };
-use crate::config::ConfigStore;
-use crate::db::Database;
+use crate::config::{AsrProviderKind, ConfigStore};
+use crate::db::{now_unix_ms, Database};
 use crate::dictionary::{
     AiExplainDeltaEvent, DictImportProgressEvent, DictionaryEventSink, DictionaryService,
 };
@@ -38,6 +40,7 @@ use crate::glossary::GlossaryStore;
 use crate::nlp::{build_subtitle_event, global_analyzer};
 use crate::overlay::OverlayManager;
 use crate::paths::AppPaths;
+use crate::storage::{NewSessionInput, NewUtteranceInput, StorageService};
 use crate::translate::{TranslationDeltaEvent, TranslationEventSink, TranslationService};
 
 pub struct AppState {
@@ -45,6 +48,7 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub db: Database,
     pub glossary: GlossaryStore,
+    pub storage: Arc<StorageService>,
     pub audio: Arc<dyn AudioCapture>,
     pub asr: Arc<AsrManager>,
     pub translation: Arc<TranslationService>,
@@ -69,11 +73,16 @@ impl AudioEventSink for TauriAudioEventSink {
 
 struct TauriTranslationEventSink {
     app: AppHandle,
+    storage: Arc<StorageService>,
 }
 
 impl TranslationEventSink for TauriTranslationEventSink {
     fn on_delta(&self, event: TranslationDeltaEvent) {
         let _ = self.app.emit("subtitle:translation", &event);
+        if event.is_done && event.error.is_none() && !event.full_text.trim().is_empty() {
+            self.storage
+                .enqueue_translation_update(event.utterance_id, event.full_text);
+        }
     }
 }
 
@@ -93,24 +102,128 @@ impl DictionaryEventSink for TauriDictionaryEventSink {
 
 struct TauriAsrEventSink {
     app: AppHandle,
-    session_id: RwLock<String>,
+    active_session_id: Mutex<Option<String>>,
+    config: Arc<ConfigStore>,
+    audio: Arc<dyn AudioCapture>,
+    glossary: GlossaryStore,
+    storage: Arc<StorageService>,
     translation: Arc<TranslationService>,
 }
 
 impl TauriAsrEventSink {
-    fn new(app: AppHandle, translation: Arc<TranslationService>) -> Self {
+    fn new(
+        app: AppHandle,
+        config: Arc<ConfigStore>,
+        audio: Arc<dyn AudioCapture>,
+        glossary: GlossaryStore,
+        storage: Arc<StorageService>,
+        translation: Arc<TranslationService>,
+    ) -> Self {
         Self {
             app,
-            session_id: RwLock::new(Uuid::new_v4().to_string()),
+            active_session_id: Mutex::new(None),
+            config,
+            audio,
+            glossary,
+            storage,
             translation,
         }
     }
 
-    fn current_session_id(&self) -> String {
-        self.session_id
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "session-default".to_string())
+    fn ensure_active_session(&self, provider_hint: Option<&str>) -> String {
+        let mut guard = match self.active_session_id.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+
+        let session_id = Uuid::new_v4().to_string();
+        let started_at = now_unix_ms();
+        let audio_status = self.audio.status();
+        let source_mode = match audio_status.active_mode.as_ref() {
+            Some(AudioSourceMode::ProcessLoopback { .. }) => "process_loopback",
+            Some(AudioSourceMode::SystemDevice { .. }) => "system_device",
+            Some(AudioSourceMode::Microphone { .. }) => "microphone",
+            None => "unknown",
+        }
+        .to_string();
+        let source_label = audio_status
+            .target_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| match source_mode.as_str() {
+                "process_loopback" => "单应用音频".to_string(),
+                "system_device" => "系统音频".to_string(),
+                "microphone" => "麦克风".to_string(),
+                _ => "实时会话".to_string(),
+            });
+        let asr_provider = provider_hint
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match self.config.get().map(|c| c.asr.provider) {
+                Ok(AsrProviderKind::LocalWhisper) => "local_whisper".to_string(),
+                Ok(AsrProviderKind::Deepgram) => "deepgram".to_string(),
+                Ok(AsrProviderKind::OpenaiCompat) => "openai_compat".to_string(),
+                Err(_) => "unknown".to_string(),
+            });
+        let glossary_profile_id = self
+            .glossary
+            .list_profiles()
+            .ok()
+            .and_then(|profiles| profiles.into_iter().find(|p| p.is_active).map(|p| p.id));
+
+        self.storage.enqueue_begin_session(NewSessionInput {
+            id: session_id.clone(),
+            title: source_label.clone(),
+            source_label,
+            source_mode,
+            asr_provider,
+            glossary_profile_id,
+            started_at,
+        });
+
+        *guard = Some(session_id.clone());
+        session_id
+    }
+
+    fn finish_active_session(&self) {
+        let ended = {
+            let mut guard = match self.active_session_id.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(session_id) = ended {
+            self.storage.enqueue_end_session(session_id, now_unix_ms());
+        }
+    }
+
+    fn handle_output(&self, event: AsrOutputEvent, audio_pcm_16k: Option<Vec<f32>>) {
+        let _ = self.app.emit("asr:output", &event);
+        if !event.text_ja.trim().is_empty() {
+            let session_id = self.ensure_active_session(None);
+            let subtitle = build_subtitle_event(session_id.clone(), &event);
+            let _ = self.app.emit("subtitle:update", &subtitle);
+            if event.stage == AsrStage::Final {
+                self.storage.enqueue_final_utterance(
+                    NewUtteranceInput {
+                        id: event.utterance_id.clone(),
+                        session_id,
+                        timestamp_ms: event.timestamp_ms,
+                        duration_ms: event.duration_ms,
+                        text_ja: event.text_ja.clone(),
+                        tokens: subtitle.tokens,
+                        translation: None,
+                        created_at: now_unix_ms(),
+                    },
+                    audio_pcm_16k,
+                );
+                self.translation
+                    .enqueue_final_utterance(event.utterance_id, event.text_ja);
+            }
+        }
     }
 }
 
@@ -124,23 +237,19 @@ impl AsrEventSink for TauriAsrEventSink {
     }
 
     fn on_output(&self, output: AsrOutputEvent) {
-        let _ = self.app.emit("asr:output", &output);
-        if !output.text_ja.trim().is_empty() {
-            let subtitle = build_subtitle_event(self.current_session_id(), &output);
-            let _ = self.app.emit("subtitle:update", &subtitle);
-            if output.stage == AsrStage::Final {
-                self.translation
-                    .enqueue_final_utterance(output.utterance_id, output.text_ja);
-            }
-        }
+        self.handle_output(output, None);
+    }
+
+    fn on_output_with_audio(&self, output: AsrOutput) {
+        let event = AsrOutputEvent::from(&output);
+        self.handle_output(event, output.audio_pcm_16k);
     }
 
     fn on_connection_status(&self, status: AsrConnectionStatusEvent) {
         if status.state == AsrConnectionState::Connected {
-            if let Ok(mut guard) = self.session_id.write() {
-                *guard = Uuid::new_v4().to_string();
-            }
+            let _ = self.ensure_active_session(Some(&status.provider));
         } else if status.state == AsrConnectionState::Stopped {
+            self.finish_active_session();
             self.translation.cancel_all();
             self.translation.clear_context();
         }
@@ -180,12 +289,18 @@ pub fn run() {
             let config = Arc::new(ConfigStore::load_or_init(paths.config_file.clone())?);
             let db = Database::open(&paths.db_file)?;
             let glossary = GlossaryStore::new(db.clone());
+            let storage = Arc::new(StorageService::new(
+                db.clone(),
+                paths.clone(),
+                config.clone(),
+            )?);
             let audio_sink = Arc::new(TauriAudioEventSink {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
             let translation_sink = Arc::new(TauriTranslationEventSink {
                 app: app.handle().clone(),
+                storage: storage.clone(),
             });
             let translation = Arc::new(TranslationService::new(
                 config.clone(),
@@ -204,6 +319,10 @@ pub fn run() {
             )?);
             let asr_sink = Arc::new(TauriAsrEventSink::new(
                 app.handle().clone(),
+                config.clone(),
+                audio.clone(),
+                glossary.clone(),
+                storage.clone(),
                 translation.clone(),
             ));
             let asr = Arc::new(AsrManager::new(
@@ -224,6 +343,7 @@ pub fn run() {
                 config,
                 db,
                 glossary,
+                storage,
                 audio,
                 asr,
                 translation,
@@ -246,6 +366,7 @@ pub fn run() {
                         let asr = state.asr.clone();
                         let _ = tauri::async_runtime::block_on(asr.stop());
                         let _ = state.audio.stop_capture();
+                        state.storage.shutdown();
                     }
                     window.app_handle().exit(0);
                 }
@@ -322,6 +443,17 @@ pub fn run() {
             commands::dict_delete,
             commands::dict_ai_explain_stream,
             commands::dict_ai_explain_cancel,
+            commands::history_list_sessions,
+            commands::history_get_session_utterances,
+            commands::history_search,
+            commands::history_rename_session,
+            commands::history_delete_session,
+            commands::history_play_audio_clip,
+            commands::history_stop_audio_clip,
+            commands::history_read_audio_clip,
+            commands::history_export_session,
+            commands::audio_cache_get_stats,
+            commands::audio_cache_clear_all,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KotobaLive");

@@ -6,11 +6,18 @@ use rusqlite::{params, Connection};
 
 use crate::error::{AppError, AppResult};
 
-const MIGRATIONS: &[(i64, &str, &str)] = &[(
-    1,
-    "001_init_core",
-    include_str!("../../migrations/001_init_core.sql"),
-)];
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "001_init_core",
+        include_str!("../../migrations/001_init_core.sql"),
+    ),
+    (
+        2,
+        "002_history_and_vocab",
+        include_str!("../../migrations/002_history_and_vocab.sql"),
+    ),
+];
 
 #[derive(Clone)]
 pub struct Database {

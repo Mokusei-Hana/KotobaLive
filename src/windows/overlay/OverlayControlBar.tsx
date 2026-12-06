@@ -188,7 +188,7 @@ export function OverlayControlBar({
         </button>
       </div>
 
-      {/* Right-aligned restrained context pill: selected word hook (pre-T10) or standby note */}
+      {/* Right-aligned restrained context pill: standby note (or selected word chip only when external hook overrides popover) */}
       <div className="flex items-center gap-1.5">
         {selectedToken ? (
           <div className="inline-flex h-[28px] max-w-[260px] items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
@@ -216,7 +216,7 @@ export function OverlayControlBar({
           </div>
         ) : isStandby ? (
           <span className="inline-flex h-[26px] items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] text-[var(--text-secondary)] shadow-[var(--shadow-dock)]">
-            待机预览 · 可拖动边缘调宽
+            待机预览 · 点击单词可查词
           </span>
         ) : null}
       </div>

@@ -17,6 +17,10 @@ use crate::glossary::{
 };
 use crate::nlp::{analyze_japanese, SubtitleToken};
 use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState};
+use crate::storage::{
+    AudioCacheStats, AudioClipData, ExportFormat, ExportSessionResult, SessionSummary,
+    UtteranceRecord, UtteranceSearchHit,
+};
 use crate::translate::{list_llm_presets, parse_translation_role, LlmPreset};
 use crate::AppState;
 
@@ -58,6 +62,7 @@ pub async fn config_update(
         .map_err(|err| AppError::Internal(err.to_string()))??;
     state.overlay.on_config_updated(&app, &updated);
     state.translation.on_config_updated(&updated);
+    state.storage.enqueue_enforce_quota();
     let _ = app.emit("config:updated", &updated);
     Ok(updated)
 }
@@ -563,4 +568,132 @@ pub async fn dict_ai_explain_cancel(
 ) -> AppResult<()> {
     state.dictionary.cancel_ai_explain(&request_id);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn history_list_sessions(
+    state: State<'_, AppState>,
+    limit: u32,
+    offset: u32,
+) -> AppResult<Vec<SessionSummary>> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.list_sessions(limit, offset))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_get_session_utterances(
+    state: State<'_, AppState>,
+    session_id: String,
+    limit: u32,
+    offset: u32,
+) -> AppResult<Vec<UtteranceRecord>> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        storage.get_session_utterances(&session_id, limit, offset)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_search(
+    state: State<'_, AppState>,
+    query: String,
+    session_id: Option<String>,
+    limit: u32,
+) -> AppResult<Vec<UtteranceSearchHit>> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        storage.search(&query, session_id.as_deref(), limit)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_rename_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    title: String,
+) -> AppResult<SessionSummary> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.rename_session(&session_id, &title))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_delete_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<()> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.delete_session(&session_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_play_audio_clip(
+    state: State<'_, AppState>,
+    utterance_id: String,
+) -> AppResult<()> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.play_audio_clip(&utterance_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_stop_audio_clip(state: State<'_, AppState>) -> AppResult<()> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.stop_audio_clip())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_read_audio_clip(
+    state: State<'_, AppState>,
+    utterance_id: String,
+) -> AppResult<AudioClipData> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.read_audio_clip(&utterance_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn history_export_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    format: ExportFormat,
+    include_translation: bool,
+    output_path: String,
+) -> AppResult<ExportSessionResult> {
+    let storage = state.storage.clone();
+    let path = PathBuf::from(output_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        storage.export_session(&session_id, format, include_translation, &path)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_cache_get_stats(state: State<'_, AppState>) -> AppResult<AudioCacheStats> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.get_audio_cache_stats())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn audio_cache_clear_all(state: State<'_, AppState>) -> AppResult<u64> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.clear_audio_cache())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
 }

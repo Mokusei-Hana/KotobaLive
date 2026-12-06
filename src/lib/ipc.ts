@@ -337,6 +337,63 @@ export interface AiExplainDeltaEvent {
   error: string | null;
 }
 
+export interface SessionSummary {
+  id: string;
+  title: string;
+  source_label: string;
+  source_mode: string;
+  asr_provider: string;
+  glossary_profile_id: string | null;
+  started_at: number;
+  ended_at: number | null;
+  utterance_count: number;
+}
+
+export interface UtteranceRecord {
+  id: string;
+  session_id: string;
+  timestamp_ms: number;
+  duration_ms: number;
+  text_ja: string;
+  tokens: SubtitleToken[];
+  translation: string | null;
+  audio_clip_path: string | null;
+  audio_clip_bytes: number;
+  has_audio_clip: boolean;
+  created_at: number;
+}
+
+export interface UtteranceSearchHit {
+  utterance: UtteranceRecord;
+  session_title: string;
+  session_started_at: number;
+  matched_snippet: string;
+}
+
+export interface AudioClipData {
+  clip_id: string;
+  mime_type: string;
+  wav_base64: string;
+  sample_rate: number;
+  duration_ms: number;
+}
+
+export interface AudioCacheStats {
+  used_bytes: number;
+  max_bytes: number;
+  clip_count: number;
+  retain_session_audio: boolean;
+}
+
+export type ExportFormat = "srt" | "markdown";
+
+export interface ExportSessionResult {
+  output_path: string;
+  format: ExportFormat;
+  utterance_count: number;
+  bytes_written: number;
+}
+
 export interface LogicalRect {
   x: number;
   y: number;
@@ -649,4 +706,43 @@ export const ipc = {
     listen<AiExplainDeltaEvent>("dict:ai-explain-delta", (e) =>
       handler(e.payload),
     ),
+
+  historyListSessions: (limit = 50, offset = 0) =>
+    invoke<SessionSummary[]>("history_list_sessions", { limit, offset }),
+  historyGetSessionUtterances: (sessionId: string, limit = 200, offset = 0) =>
+    invoke<UtteranceRecord[]>("history_get_session_utterances", {
+      sessionId,
+      limit,
+      offset,
+    }),
+  historySearch: (query: string, sessionId?: string | null, limit = 50) =>
+    invoke<UtteranceSearchHit[]>("history_search", {
+      query,
+      sessionId: sessionId ?? null,
+      limit,
+    }),
+  historyRenameSession: (sessionId: string, title: string) =>
+    invoke<SessionSummary>("history_rename_session", { sessionId, title }),
+  historyDeleteSession: (sessionId: string) =>
+    invoke<void>("history_delete_session", { sessionId }),
+  historyPlayAudioClip: (utteranceId: string) =>
+    invoke<void>("history_play_audio_clip", { utteranceId }),
+  historyStopAudioClip: () => invoke<void>("history_stop_audio_clip"),
+  historyReadAudioClip: (utteranceId: string) =>
+    invoke<AudioClipData>("history_read_audio_clip", { utteranceId }),
+  historyExportSession: (
+    sessionId: string,
+    format: ExportFormat,
+    includeTranslation: boolean,
+    outputPath: string,
+  ) =>
+    invoke<ExportSessionResult>("history_export_session", {
+      sessionId,
+      format,
+      includeTranslation,
+      outputPath,
+    }),
+  audioCacheGetStats: () =>
+    invoke<AudioCacheStats>("audio_cache_get_stats"),
+  audioCacheClearAll: () => invoke<number>("audio_cache_clear_all"),
 };

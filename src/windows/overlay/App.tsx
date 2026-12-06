@@ -10,6 +10,12 @@ import {
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Lock, Unlock } from "lucide-react";
+import {
+  type AnchorRectLike,
+  WordLookupPopover,
+  type WordLookupSavePayload,
+  type WordLookupSentenceContext,
+} from "@/components";
 import { RubyText, type RubyToken, useThemeSync } from "@/design-system";
 import {
   type AppConfig,
@@ -56,6 +62,37 @@ const MIN_HEIGHT_LOGICAL = 120;
 const MAX_HEIGHT_LOGICAL = 720;
 const TOOLBAR_RESERVE_LOGICAL = 42;
 const CANVAS_PADDING_LOGICAL = 22;
+const POPOVER_CANVAS_RESERVE_LOGICAL = 408;
+const MIN_TOP_POPOVER_SPACE_LOGICAL = 250;
+
+type OverlayCanvasMode = "normal" | "expanded-top" | "expanded-bottom";
+
+interface ActiveOverlayLookup {
+  utterance: SubtitleEvent;
+  tokenIndex: number;
+  token: SubtitleToken;
+  anchorRect: AnchorRectLike;
+}
+
+function toAnchorRectLike(rect: DOMRect): AnchorRectLike {
+  return {
+    top: Math.round(rect.top * 10) / 10,
+    bottom: Math.round(rect.bottom * 10) / 10,
+    left: Math.round(rect.left * 10) / 10,
+    right: Math.round(rect.right * 10) / 10,
+    width: Math.round(rect.width * 10) / 10,
+    height: Math.round(rect.height * 10) / 10,
+  };
+}
+
+function anchorRectsEqual(a: AnchorRectLike, b: AnchorRectLike): boolean {
+  return (
+    Math.abs(a.top - b.top) < 0.5 &&
+    Math.abs(a.bottom - b.bottom) < 0.5 &&
+    Math.abs(a.left - b.left) < 0.5 &&
+    Math.abs(a.right - b.right) < 0.5
+  );
+}
 
 export interface OverlayTokenClickPayload {
   token: SubtitleToken;
@@ -65,10 +102,16 @@ export interface OverlayTokenClickPayload {
 }
 
 export interface OverlayAppProps {
-  /** Extension hook for T10 WordLookupPopover integration. */
+  /** Extension hook for external consumers observing overlay token selection. */
   onTokenSelect?: (payload: OverlayTokenClickPayload | null) => void;
-  /** External interactive rectangles (e.g. an open T10 lookup popover). */
+  /** External interactive rectangles merged into overlay hit testing. */
   externalInteractiveRects?: LogicalRect[];
+  /** Optional vocabulary save handler passed through to WordLookupPopover (T12). */
+  onSaveVocab?: (
+    payload: WordLookupSavePayload,
+  ) => void | boolean | Promise<void | boolean>;
+  /** Optional predicate/flag indicating whether the active token is saved in vocab. */
+  isSavedVocab?: boolean;
 }
 
 function rectsEqual(a: LogicalRect[], b: LogicalRect[]): boolean {
@@ -104,6 +147,8 @@ function toLogicalRect(domRect: DOMRect): LogicalRect | null {
 export function OverlayApp({
   onTokenSelect,
   externalInteractiveRects = [],
+  onSaveVocab,
+  isSavedVocab,
 }: OverlayAppProps = {}) {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [fallbackOverlay, setFallbackOverlay] =
@@ -111,17 +156,25 @@ export function OverlayApp({
   const [hovered, setHovered] = useState(false);
   const [locked, setLocked] = useState(false);
   const [manuallyPaused, setManuallyPaused] = useState(false);
-  const [selectedToken, setSelectedToken] =
-    useState<SelectedOverlayToken | null>(null);
+  const [activeLookup, setActiveLookup] = useState<ActiveOverlayLookup | null>(
+    null,
+  );
+  const [popoverRects, setPopoverRects] = useState<LogicalRect[]>([]);
+  const [canvasMode, setCanvasMode] = useState<OverlayCanvasMode>("normal");
+  const [popoverCanvasReady, setPopoverCanvasReady] = useState(true);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
 
   const subtitleCardRef = useRef<HTMLDivElement | null>(null);
   const toolbarBridgeRef = useRef<HTMLDivElement | null>(null);
+  const selectedAnchorElRef = useRef<HTMLSpanElement | null>(null);
   const lastReportedRectsRef = useRef<LogicalRect[]>([]);
   const resizingRef = useRef(false);
   const resizeRafRef = useRef<number | null>(null);
   const lockNoticeTimerRef = useRef<number | null>(null);
   const boundsCacheRef = useRef<OverlayBounds | null>(null);
+  const prePopoverBoundsRef = useRef<OverlayBounds | null>(null);
+  const canvasOpSeqRef = useRef(0);
+  const lookupOpenedAtRef = useRef(0);
 
   const isTauri =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -147,6 +200,157 @@ export function OverlayApp({
       lockNoticeTimerRef.current = null;
     }, 1600);
   }, []);
+
+  const syncSelectedAnchorRect = useCallback(() => {
+    const el = selectedAnchorElRef.current;
+    if (!el || !el.isConnected) return;
+    const nextRect = toAnchorRectLike(el.getBoundingClientRect());
+    if (nextRect.width <= 0 || nextRect.height <= 0) return;
+    setActiveLookup((prev) => {
+      if (!prev || anchorRectsEqual(prev.anchorRect, nextRect)) {
+        return prev;
+      }
+      return { ...prev, anchorRect: nextRect };
+    });
+  }, []);
+
+  const restoreCanvasAfterLookup = useCallback(() => {
+    canvasOpSeqRef.current += 1;
+    setCanvasMode("normal");
+    setPopoverCanvasReady(true);
+    const savedBase = prePopoverBoundsRef.current;
+    prePopoverBoundsRef.current = null;
+
+    if (!isTauri || !savedBase) {
+      return;
+    }
+
+    void ipc
+      .overlaySetGeometry(
+        savedBase.x,
+        savedBase.y,
+        savedBase.width,
+        savedBase.height,
+      )
+      .then((restored) => {
+        boundsCacheRef.current = restored;
+      })
+      .catch(() => {});
+  }, [isTauri]);
+
+  const closeLookup = useCallback(() => {
+    selectedAnchorElRef.current = null;
+    setActiveLookup(null);
+    setPopoverRects([]);
+    onTokenSelect?.(null);
+    restoreCanvasAfterLookup();
+  }, [onTokenSelect, restoreCanvasAfterLookup]);
+
+  const expandCanvasForLookup = useCallback(async () => {
+    if (!isTauri || resizingRef.current) {
+      setPopoverCanvasReady(true);
+      return;
+    }
+    if (prePopoverBoundsRef.current !== null) {
+      // Already expanded for an active lookup; just resync anchor on next frame.
+      setPopoverCanvasReady(true);
+      window.requestAnimationFrame(() => syncSelectedAnchorRect());
+      return;
+    }
+
+    const seq = ++canvasOpSeqRef.current;
+    setPopoverCanvasReady(false);
+    const cardDom = subtitleCardRef.current?.getBoundingClientRect();
+    const cardHeight = cardDom?.height ?? 110;
+    const existingTopSpace = Math.max(0, (cardDom?.top ?? 40) - 10);
+
+    let baseBounds = boundsCacheRef.current;
+    try {
+      const state = await ipc.overlayGetState();
+      if (canvasOpSeqRef.current !== seq) return;
+      baseBounds = state.bounds;
+      boundsCacheRef.current = state.bounds;
+    } catch {
+      if (!baseBounds || canvasOpSeqRef.current !== seq) {
+        if (canvasOpSeqRef.current === seq) setPopoverCanvasReady(true);
+        return;
+      }
+    }
+
+    prePopoverBoundsRef.current = baseBounds;
+
+    const targetHeight = Math.min(
+      MAX_HEIGHT_LOGICAL,
+      Math.max(
+        baseBounds.height,
+        Math.ceil(cardHeight + POPOVER_CANVAS_RESERVE_LOGICAL),
+      ),
+    );
+    const extraHeight = Math.max(0, targetHeight - baseBounds.height);
+
+    // Prefer expanding upward so the subtitle card stays visually anchored in place.
+    const desiredTopY =
+      baseBounds.y - Math.round(extraHeight * baseBounds.scale_factor);
+    let appliedTop: OverlayBounds;
+    try {
+      appliedTop = await ipc.overlaySetGeometry(
+        baseBounds.x,
+        desiredTopY,
+        baseBounds.width,
+        targetHeight,
+      );
+    } catch {
+      if (canvasOpSeqRef.current === seq) setPopoverCanvasReady(true);
+      return;
+    }
+    if (canvasOpSeqRef.current !== seq) return;
+
+    const topGainLogical =
+      (baseBounds.y - appliedTop.y) / Math.max(0.5, appliedTop.scale_factor);
+
+    if (existingTopSpace + topGainLogical >= MIN_TOP_POPOVER_SPACE_LOGICAL) {
+      boundsCacheRef.current = appliedTop;
+      setCanvasMode("expanded-top");
+    } else {
+      // Near top edge of screen: flip downward while keeping the top edge anchored.
+      try {
+        const appliedBottom = await ipc.overlaySetGeometry(
+          baseBounds.x,
+          baseBounds.y,
+          baseBounds.width,
+          targetHeight,
+        );
+        if (canvasOpSeqRef.current !== seq) return;
+        boundsCacheRef.current = appliedBottom;
+      } catch {
+        // Fallback to whatever appliedTop gave us.
+      }
+      setCanvasMode("expanded-bottom");
+    }
+
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        if (canvasOpSeqRef.current === seq) {
+          syncSelectedAnchorRect();
+          setPopoverCanvasReady(true);
+        }
+      });
+    });
+  }, [isTauri, syncSelectedAnchorRect]);
+
+  const handlePopoverRectsChange = useCallback((nextRects: LogicalRect[]) => {
+    setPopoverRects((prev) => (rectsEqual(prev, nextRects) ? prev : nextRects));
+  }, []);
+
+  const shouldIgnorePopoverOutsideClick = useCallback(
+    (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      return Boolean(
+        target.closest("[data-overlay-subtitle-tokens] [role='button']"),
+      );
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!isTauri) {
@@ -180,8 +384,7 @@ export function OverlayApp({
         setLocked(ev.locked);
         if (ev.locked) {
           setHovered(false);
-          setSelectedToken(null);
-          onTokenSelect?.(null);
+          closeLookup();
         }
         showTransientLockNotice(
           ev.locked ? "已锁定全穿透" : "已解锁智能悬停",
@@ -194,8 +397,7 @@ export function OverlayApp({
         if (disposed) return;
         if (!visible) {
           setHovered(false);
-          setSelectedToken(null);
-          onTokenSelect?.(null);
+          closeLookup();
         } else {
           void ipc
             .overlayGetState()
@@ -219,28 +421,28 @@ export function OverlayApp({
       void unlistenLock.then((fn) => fn());
       void unlistenVisibility.then((fn) => fn());
     };
-  }, [isTauri, onTokenSelect, showTransientLockNotice]);
+  }, [closeLookup, isTauri, showTransientLockNotice]);
 
-  // Esc clears active word selection cleanly.
+  // Close lookup popover when user clicks outside onto an underlying desktop window.
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && selectedToken) {
-        setSelectedToken(null);
-        onTokenSelect?.(null);
-      }
+    if (!isTauri || !activeLookup) return;
+    const handleWindowBlur = () => {
+      if (Date.now() - lookupOpenedAtRef.current < 180) return;
+      closeLookup();
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedToken, onTokenSelect]);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => window.removeEventListener("blur", handleWindowBlur);
+  }, [activeLookup, closeLookup, isTauri]);
 
   const overlay = config?.overlay ?? fallbackOverlay;
   const shortcuts = config?.shortcuts ?? DEFAULT_SHORTCUTS;
 
-  const isHoverToolbarVisible = hovered && !locked;
+  const isHoverToolbarVisible = hovered && !locked && activeLookup === null;
   const isFrozen =
     (hovered && !locked) ||
     manuallyPaused ||
-    selectedToken !== null ||
+    activeLookup !== null ||
+    popoverRects.length > 0 ||
     externalInteractiveRects.length > 0;
 
   const { displayItems, hasLiveSubtitles, pendingCount } =
@@ -273,6 +475,11 @@ export function OverlayApp({
       );
       if (barRect) rects.push(barRect);
     }
+    for (const popRect of popoverRects) {
+      if (popRect.width > 0 && popRect.height > 0) {
+        rects.push(popRect);
+      }
+    }
     for (const extra of externalInteractiveRects) {
       if (extra.width > 0 && extra.height > 0) {
         rects.push(extra);
@@ -283,12 +490,20 @@ export function OverlayApp({
       lastReportedRectsRef.current = rects;
       void ipc.overlaySetInteractiveRects(rects).catch(() => {});
     }
-  }, [externalInteractiveRects, isHoverToolbarVisible, isTauri]);
+  }, [externalInteractiveRects, isHoverToolbarVisible, isTauri, popoverRects]);
 
   // Fit window height smoothly if large font_size / 3 lines exceed current canvas,
   // keeping the bottom edge pinned above video player controls.
   const ensureWindowHeightFits = useCallback(() => {
-    if (!isTauri || resizingRef.current || !subtitleCardRef.current) return;
+    if (
+      !isTauri ||
+      resizingRef.current ||
+      activeLookup !== null ||
+      prePopoverBoundsRef.current !== null ||
+      !subtitleCardRef.current
+    ) {
+      return;
+    }
     const cardHeight = subtitleCardRef.current.getBoundingClientRect().height;
     if (cardHeight <= 0) return;
 
@@ -322,12 +537,13 @@ export function OverlayApp({
           });
       })
       .catch(() => {});
-  }, [isTauri]);
+  }, [activeLookup, isTauri]);
 
   useEffect(() => {
     let rafId = window.requestAnimationFrame(() => {
       pushInteractiveRects();
       ensureWindowHeightFits();
+      syncSelectedAnchorRect();
     });
 
     const observer = new ResizeObserver(() => {
@@ -335,6 +551,7 @@ export function OverlayApp({
       rafId = window.requestAnimationFrame(() => {
         pushInteractiveRects();
         ensureWindowHeightFits();
+        syncSelectedAnchorRect();
       });
     });
 
@@ -343,7 +560,10 @@ export function OverlayApp({
 
     const handleResize = () => {
       window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => pushInteractiveRects());
+      rafId = window.requestAnimationFrame(() => {
+        pushInteractiveRects();
+        syncSelectedAnchorRect();
+      });
     };
     window.addEventListener("resize", handleResize);
 
@@ -353,8 +573,10 @@ export function OverlayApp({
       window.removeEventListener("resize", handleResize);
     };
   }, [
+    canvasMode,
     pushInteractiveRects,
     ensureWindowHeightFits,
+    syncSelectedAnchorRect,
     visibleItems,
     overlay.font_size,
     overlay.ruby_size,
@@ -389,15 +611,21 @@ export function OverlayApp({
 
   const handleStartDrag = useCallback(() => {
     if (!isTauri || locked) return;
+    if (activeLookup) {
+      closeLookup();
+    }
     void getCurrentWindow()
       .startDragging()
       .catch(() => {});
-  }, [isTauri, locked]);
+  }, [activeLookup, closeLookup, isTauri, locked]);
 
   // Smooth left/right edge resize keeping opposite edge anchored.
   const handleResizePointerDown = useCallback(
     (edge: "left" | "right", event: ReactPointerEvent<HTMLDivElement>) => {
       if (!isTauri || locked || event.button !== 0) return;
+      if (activeLookup) {
+        closeLookup();
+      }
       event.preventDefault();
       event.stopPropagation();
 
@@ -491,7 +719,7 @@ export function OverlayApp({
       window.addEventListener("pointerup", finish);
       window.addEventListener("pointercancel", finish);
     },
-    [isTauri, locked, pushInteractiveRects],
+    [activeLookup, closeLookup, isTauri, locked, pushInteractiveRects],
   );
 
   const handleTokenClick = useCallback(
@@ -518,30 +746,55 @@ export function OverlayApp({
         };
 
       const isSame =
-        selectedToken?.utteranceId === utterance.utterance_id &&
-        selectedToken?.tokenIndex === tokenIndex;
+        activeLookup?.utterance.utterance_id === utterance.utterance_id &&
+        activeLookup?.tokenIndex === tokenIndex;
 
       if (isSame) {
-        setSelectedToken(null);
-        onTokenSelect?.(null);
+        closeLookup();
         return;
       }
 
-      const nextSelection: SelectedOverlayToken = {
-        utteranceId: utterance.utterance_id,
+      const domRect = event.currentTarget.getBoundingClientRect();
+      selectedAnchorElRef.current = event.currentTarget;
+      lookupOpenedAtRef.current = Date.now();
+
+      setActiveLookup({
+        utterance,
         tokenIndex,
         token: fullToken,
-      };
-      setSelectedToken(nextSelection);
+        anchorRect: toAnchorRectLike(domRect),
+      });
+
       onTokenSelect?.({
         token: fullToken,
         utterance,
         tokenIndex,
-        anchorRect: event.currentTarget.getBoundingClientRect(),
+        anchorRect: domRect,
       });
+
+      void expandCanvasForLookup();
     },
-    [locked, onTokenSelect, selectedToken],
+    [activeLookup, closeLookup, expandCanvasForLookup, locked, onTokenSelect],
   );
+
+  const selectedControlToken: SelectedOverlayToken | null = null;
+  const activeSentenceContext: WordLookupSentenceContext | null = activeLookup
+    ? {
+        utteranceId: activeLookup.utterance.utterance_id,
+        textJa: activeLookup.utterance.text_ja,
+        translation: activeLookup.utterance.translation,
+        sessionId: activeLookup.utterance.session_id,
+        timestampMs: activeLookup.utterance.timestamp_ms,
+        hasAudioClip: activeLookup.utterance.has_audio_clip,
+        tokenIndex: activeLookup.tokenIndex,
+      }
+    : null;
+  const forcedPopoverPlacement =
+    canvasMode === "expanded-top"
+      ? "top"
+      : canvasMode === "expanded-bottom"
+        ? "bottom"
+        : null;
 
   const clampedOpacity = Math.max(0, Math.min(1, overlay.opacity));
   const showOriginal = overlay.display_mode !== "translated_only";
@@ -584,7 +837,9 @@ export function OverlayApp({
 
   return (
     <div
-      className="flex h-screen w-screen flex-col justify-end bg-transparent px-3 pb-2.5 pt-1.5"
+      className={`flex h-screen w-screen flex-col bg-transparent px-3 pb-2.5 pt-1.5 ${
+        canvasMode === "expanded-bottom" ? "justify-start" : "justify-end"
+      }`}
       onMouseEnter={() => {
         if (!isTauri && !locked) setHovered(true);
       }}
@@ -601,11 +856,8 @@ export function OverlayApp({
         manuallyPaused={manuallyPaused}
         pendingCount={pendingCount}
         isStandby={!hasLiveSubtitles}
-        selectedToken={selectedToken}
-        onClearSelectedToken={() => {
-          setSelectedToken(null);
-          onTokenSelect?.(null);
-        }}
+        selectedToken={selectedControlToken}
+        onClearSelectedToken={closeLookup}
         onStartDrag={handleStartDrag}
         onChangeDisplayMode={(display_mode) =>
           void patchOverlayConfig({ display_mode })
@@ -712,6 +964,7 @@ export function OverlayApp({
               >
                 {showOriginal && (
                   <div
+                    data-overlay-subtitle-tokens
                     style={{
                       fontSize: `${overlay.font_size}px`,
                       color: overlay.original_color ?? "#F6F8FD",
@@ -725,8 +978,9 @@ export function OverlayApp({
                         tokens={item.tokens}
                         showFurigana={overlay.show_furigana}
                         selectedTokenIndex={
-                          selectedToken?.utteranceId === item.utterance_id
-                            ? selectedToken.tokenIndex
+                          activeLookup?.utterance.utterance_id ===
+                          item.utterance_id
+                            ? activeLookup.tokenIndex
                             : null
                         }
                         overlayStyle
@@ -778,6 +1032,22 @@ export function OverlayApp({
           })}
         </div>
       </div>
+
+      {/* Unified cross-window WordLookupPopover (T10) */}
+      <WordLookupPopover
+        open={activeLookup !== null && popoverCanvasReady}
+        anchorRect={activeLookup?.anchorRect ?? null}
+        token={activeLookup?.token ?? null}
+        sentenceContext={activeSentenceContext}
+        mode="overlay"
+        preferredPlacement="top"
+        forcedPlacement={forcedPopoverPlacement}
+        onClose={closeLookup}
+        onRectsChange={handlePopoverRectsChange}
+        onSaveVocab={onSaveVocab}
+        isSavedVocab={isSavedVocab}
+        shouldIgnoreOutsideClick={shouldIgnorePopoverOutsideClick}
+      />
     </div>
   );
 }

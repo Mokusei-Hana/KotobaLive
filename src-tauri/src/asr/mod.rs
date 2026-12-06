@@ -103,6 +103,9 @@ pub trait AsrEventSink: Send + Sync + 'static {
     fn on_backend_status(&self, info: ActiveBackendInfo);
     fn on_model_download_progress(&self, progress: ModelDownloadProgressEvent);
     fn on_output(&self, output: AsrOutputEvent);
+    fn on_output_with_audio(&self, output: AsrOutput) {
+        self.on_output(AsrOutputEvent::from(&output));
+    }
     fn on_connection_status(&self, _status: AsrConnectionStatusEvent) {}
 }
 
