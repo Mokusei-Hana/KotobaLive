@@ -261,4 +261,5 @@ export const FALLBACK_APP_CONFIG: AppConfig = {
   },
   scene_presets: DEFAULT_BUILTIN_SCENE_PRESETS.map(cloneScenePreset),
   active_scene_preset_id: "idol_live",
+  minimize_to_tray: true,
 };

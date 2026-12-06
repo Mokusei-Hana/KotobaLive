@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod paths;
 pub mod storage;
 pub mod translate;
+pub mod tray;
 pub mod vocab;
 
 use std::path::Path;
@@ -71,6 +72,7 @@ impl AudioEventSink for TauriAudioEventSink {
 
     fn on_status(&self, status: AudioRuntimeStatus) {
         let _ = self.app.emit("audio:status", &status);
+        tray::refresh_tray_menu(&self.app);
     }
 }
 
@@ -362,22 +364,27 @@ pub fn run() {
             });
 
             overlay.init_window_and_loop(app.handle().clone());
+            if let Err(err) = tray::init_tray(app.handle()) {
+                tracing::warn!(error = %err, "Failed to initialize system tray icon");
+            }
 
             Ok(())
         })
         .on_window_event(|window, event| match window.label() {
             "main" => {
-                if let WindowEvent::CloseRequested { .. } = event {
-                    if let Some(state) = window.try_state::<AppState>() {
-                        state.overlay.shutdown();
-                        state.translation.cancel_all();
-                        state.dictionary.cancel_all_ai_explains();
-                        let asr = state.asr.clone();
-                        let _ = tauri::async_runtime::block_on(asr.stop());
-                        let _ = state.audio.stop_capture();
-                        state.storage.shutdown();
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let minimize_to_tray = window
+                        .try_state::<AppState>()
+                        .and_then(|s| s.config.get().ok())
+                        .map(|c| c.minimize_to_tray)
+                        .unwrap_or(true);
+                    if minimize_to_tray {
+                        info!("Main window hidden to system tray");
+                        tray::hide_main_window_to_tray(window.app_handle());
+                    } else {
+                        tray::graceful_shutdown_and_exit(window.app_handle().clone());
                     }
-                    window.app_handle().exit(0);
                 }
             }
             "overlay" => match event {

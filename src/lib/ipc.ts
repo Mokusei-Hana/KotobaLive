@@ -147,6 +147,7 @@ export interface AppConfig {
   storage: StorageSettings;
   scene_presets: ScenePreset[];
   active_scene_preset_id: string;
+  minimize_to_tray?: boolean;
 }
 
 export interface GlossaryProfile {
@@ -224,6 +225,7 @@ export interface AudioProcessSession {
   process_name: string;
   display_name: string;
   is_active: boolean;
+  has_audio_session?: boolean;
 }
 
 export interface AudioLevelEvent {
@@ -941,6 +943,10 @@ export const ipc = {
     }),
 
   systemOpenDataDir: () => invoke<void>("system_open_data_dir"),
+  onTrayScenePresetApplied: (
+    handler: (presetId: string) => void,
+  ): Promise<UnlistenFn> =>
+    listen<string>("tray:scene-preset-applied", (e) => handler(e.payload)),
   dialogPickOpenFile: (title?: string | null, extensions?: string[]) =>
     invoke<string | null>("dialog_pick_open_file", {
       title: title ?? null,

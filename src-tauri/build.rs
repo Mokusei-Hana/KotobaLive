@@ -12,13 +12,11 @@ fn configure_gpu_delayload() {
         return;
     }
 
-    #[allow(unused_mut)]
-    let mut need_delayimp = false;
+    let need_delayimp = cfg!(any(feature = "asr-vulkan", feature = "asr-cuda"));
 
     #[cfg(feature = "asr-vulkan")]
     {
         println!("cargo:rustc-link-arg=/DELAYLOAD:vulkan-1.dll");
-        need_delayimp = true;
     }
 
     #[cfg(feature = "asr-cuda")]
@@ -55,7 +53,6 @@ fn configure_gpu_delayload() {
         for dll in cuda_dlls {
             println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
         }
-        need_delayimp = true;
     }
 
     if need_delayimp {

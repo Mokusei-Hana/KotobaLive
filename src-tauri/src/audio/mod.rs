@@ -56,6 +56,8 @@ pub struct AudioProcessSession {
     pub process_name: String,
     pub display_name: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub has_audio_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

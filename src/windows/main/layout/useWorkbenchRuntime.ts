@@ -217,30 +217,50 @@ export function useWorkbenchRuntime({
     }
     setRefreshingInventory(true);
     try {
-      const [caps, outputs, inputs, procs] = await Promise.all([
-        ipc.audioGetCapabilities(),
-        ipc.audioListDevices(),
-        ipc.audioListInputDevices(),
-        ipc.audioListProcesses(),
-      ]);
-      setCapabilities(caps);
-      setOutputDevices(outputs);
-      setInputDevices(inputs);
-      setProcesses(procs);
+      const [capsRes, outputsRes, inputsRes, procsRes] =
+        await Promise.allSettled([
+          ipc.audioGetCapabilities(),
+          ipc.audioListDevices(),
+          ipc.audioListInputDevices(),
+          ipc.audioListProcesses(),
+        ]);
 
-      const firstProc = procs[0];
-      if (firstProc) {
-        setSelectedPid((prev) =>
-          prev && procs.some((p) => String(p.pid) === prev)
-            ? prev
-            : String(firstProc.pid),
-        );
+      const errors: string[] = [];
+      if (capsRes.status === "fulfilled") {
+        setCapabilities(capsRes.value);
       } else {
-        setSelectedPid("");
+        errors.push(parseAppError(capsRes.reason).message);
       }
-    } catch (err) {
-      const parsed = parseAppError(err);
-      onNotice(null, parsed.message);
+      if (outputsRes.status === "fulfilled") {
+        setOutputDevices(outputsRes.value);
+      } else {
+        errors.push(parseAppError(outputsRes.reason).message);
+      }
+      if (inputsRes.status === "fulfilled") {
+        setInputDevices(inputsRes.value);
+      } else {
+        errors.push(parseAppError(inputsRes.reason).message);
+      }
+      if (procsRes.status === "fulfilled") {
+        const procs = procsRes.value;
+        setProcesses(procs);
+        const firstProc = procs[0];
+        if (firstProc) {
+          setSelectedPid((prev) =>
+            prev && procs.some((p) => String(p.pid) === prev)
+              ? prev
+              : String(firstProc.pid),
+          );
+        } else {
+          setSelectedPid("");
+        }
+      } else {
+        errors.push(parseAppError(procsRes.reason).message);
+      }
+
+      if (errors.length > 0) {
+        onNotice(null, errors[0] ?? "刷新音频设备列表失败");
+      }
     } finally {
       setRefreshingInventory(false);
     }
@@ -311,7 +331,7 @@ export function useWorkbenchRuntime({
 
     const source = buildSelectedSource();
     if (!source) {
-      onNotice(null, "请先选择一个正在发声的应用进程，或切换至整机音频 / 麦克风");
+      onNotice(null, "请先选择一个可捕获的应用进程，或切换至整机音频 / 麦克风");
       return;
     }
 
@@ -502,6 +522,25 @@ export function useWorkbenchRuntime({
       })
       .catch(() => () => {});
 
+    const unlistenTrayPreset = ipc
+      .onTrayScenePresetApplied((presetId) => {
+        if (disposed) return;
+        const preset = configRef.current.scene_presets.find(
+          (p) => p.id === presetId,
+        );
+        const preferred = preferredAudioModeToSourceKind(
+          preset?.preferred_audio_mode,
+        );
+        if (preferred && !audioStatusRef.current.running) {
+          setSourceKind(preferred);
+        }
+        void refreshGlossaryProfiles();
+        if (preset) {
+          onNotice(`已通过托盘切换至「${preset.name}」场景预设`);
+        }
+      })
+      .catch(() => () => {});
+
     const seqBeforeInitial = statusEventSeqRef.current;
     void ipc
       .audioGetStatus()
@@ -531,8 +570,9 @@ export function useWorkbenchRuntime({
       void unlistenSubtitle.then((fn) => fn());
       void unlistenTranslation.then((fn) => fn());
       void unlistenShortcutToggle.then((fn) => fn());
+      void unlistenTrayPreset.then((fn) => fn());
     };
-  }, [refreshInventory, toggleCapture]);
+  }, [onNotice, refreshGlossaryProfiles, refreshInventory, toggleCapture]);
 
   const clearSubtitles = useCallback(() => {
     setSubtitles([]);
@@ -627,6 +667,16 @@ export function useWorkbenchRuntime({
     setFallbackDialog((prev) => ({ ...prev, open: false }));
   }, []);
 
+  const setSourceKindWithRefresh = useCallback(
+    (kind: AudioSourceKind) => {
+      setSourceKind(kind);
+      if (kind === "process_loopback" && isTauriRuntime()) {
+        void refreshInventory();
+      }
+    },
+    [refreshInventory],
+  );
+
   return {
     capabilities,
     outputDevices,
@@ -635,7 +685,7 @@ export function useWorkbenchRuntime({
     audioStatus,
     audioLevel,
     sourceKind,
-    setSourceKind,
+    setSourceKind: setSourceKindWithRefresh,
     selectedOutputId,
     setSelectedOutputId,
     selectedInputId,

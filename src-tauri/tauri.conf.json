@@ -47,13 +47,30 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "KotobaLive Contributors",
+    "category": "Utility",
+    "shortDescription": "AI 实时日语字幕与沉浸式语言学习桌面应用",
+    "longDescription": "KotobaLive 是一款面向 Windows 的开源 AI 实时语音识别、双语翻译与沉浸式语言学习桌面应用，支持单应用进程/整机/麦克风三源捕获、本地 Whisper 与云端 ASR、透明置顶智能穿透悬浮字幕、精准假名标注、离线词典点词查词与 FSRS 间隔重复学习。",
+    "copyright": "Copyright © 2026 KotobaLive Contributors",
+    "license": "MIT",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English", "Japanese"],
+        "displayLanguageSelector": false,
+        "compression": "lzma"
+      }
+    }
   }
 }

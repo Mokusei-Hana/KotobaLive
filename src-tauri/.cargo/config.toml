@@ -8,3 +8,5 @@ CMAKE_C_FLAGS_RELEASE = { value = "/MD /O2 /Ob2 /DNDEBUG", force = false }
 CMAKE_CXX_FLAGS_RELEASE = { value = "/MD /O2 /Ob2 /DNDEBUG", force = false }
 CMAKE_C_FLAGS_RELWITHDEBINFO = { value = "/MD /O2 /Ob1 /DNDEBUG", force = false }
 CMAKE_CXX_FLAGS_RELWITHDEBINFO = { value = "/MD /O2 /Ob1 /DNDEBUG", force = false }
+# Lock whisper.cpp CPU codegen to portable x86-64 AVX2+FMA+F16C (no AVX-512 crashes on consumer CPUs).
+CMAKE_PROJECT_INCLUDE = { value = "cmake/portable-cpu.cmake", relative = true, force = false }

@@ -597,6 +597,8 @@ pub struct AppConfig {
     pub scene_presets: Vec<ScenePreset>,
     #[serde(default = "default_active_scene_preset_id")]
     pub active_scene_preset_id: String,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -611,6 +613,7 @@ impl Default for AppConfig {
             storage: StorageSettings::default(),
             scene_presets: default_scene_presets(),
             active_scene_preset_id: default_active_scene_preset_id(),
+            minimize_to_tray: true,
         }
     }
 }

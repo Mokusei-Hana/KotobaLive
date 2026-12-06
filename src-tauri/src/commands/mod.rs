@@ -68,6 +68,7 @@ pub async fn config_update(
     state.translation.on_config_updated(&updated);
     state.storage.enqueue_enforce_quota();
     let _ = app.emit("config:updated", &updated);
+    crate::tray::refresh_tray_menu(&app);
     Ok(updated)
 }
 
@@ -213,7 +214,9 @@ pub async fn overlay_toggle_visibility(
     state: State<'_, AppState>,
     visible: bool,
 ) -> AppResult<bool> {
-    state.overlay.set_visibility(&app, visible)
+    let actual = state.overlay.set_visibility(&app, visible)?;
+    crate::tray::refresh_tray_menu(&app);
+    Ok(actual)
 }
 
 #[tauri::command]
@@ -232,9 +235,13 @@ pub async fn overlay_set_locked(
     locked: bool,
 ) -> AppResult<bool> {
     let overlay = state.overlay.clone();
-    tauri::async_runtime::spawn_blocking(move || overlay.set_locked(&app, locked, true))
-        .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+    let app_for_task = app.clone();
+    let actual =
+        tauri::async_runtime::spawn_blocking(move || overlay.set_locked(&app_for_task, locked, true))
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))??;
+    crate::tray::refresh_tray_menu(&app);
+    Ok(actual)
 }
 
 #[tauri::command]
@@ -879,7 +886,7 @@ pub async fn system_open_data_dir(state: State<'_, AppState>) -> AppResult<()> {
             .arg(&dir)
             .spawn()
             .map_err(|err| AppError::Internal(format!("无法打开数据目录: {err}")))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -887,7 +894,7 @@ pub async fn system_open_data_dir(state: State<'_, AppState>) -> AppResult<()> {
             .arg(&dir)
             .spawn()
             .map_err(|err| AppError::Internal(format!("无法打开数据目录: {err}")))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {

@@ -118,7 +118,7 @@ export function OverlayLivePreview({
       <div
         style={stageStyle}
         className={`relative flex w-full flex-col justify-end overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-strong)] ${
-          compact ? "min-h-[138px] p-3" : "min-h-[184px] p-4"
+          compact ? "min-h-[146px] p-3 pt-8" : "min-h-[192px] p-4 pt-9"
         }`}
       >
         {/* Subtle Stage Metadata Corner */}

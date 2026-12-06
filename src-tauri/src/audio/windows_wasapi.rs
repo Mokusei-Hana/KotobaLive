@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
@@ -14,9 +14,10 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionState,
-    AudioSessionStateActive, AudioSessionStateExpired, EDataFlow, ERole,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, ActivateAudioInterfaceAsync,
+    AudioSessionState, AudioSessionStateActive, AudioSessionStateExpired, EDataFlow, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
@@ -35,7 +36,10 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
-    IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    IAgileObject_Impl, BLOB, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, OpenProcess,
@@ -44,7 +48,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 use windows_core::{implement, w, Interface, Ref, BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -1302,26 +1307,41 @@ fn open_endpoint_audio_client(
 fn initialize_process_loopback_stream(pid: u32, os_build: u32) -> AppResult<InitializedStream> {
     let fallback_notice = process_loopback_fallback_notice(Some(os_build));
 
-    // Open target process for synchronization so we detect process exit immediately and
-    // verify the PID is alive before activating the virtual loopback interface.
+    // Open target process for exit synchronization when permitted; if the target is elevated
+    // (e.g. an Admin game) and `OpenProcess(PROCESS_SYNCHRONIZE)` is denied, confirm it is
+    // still alive in the ToolHelp snapshot and proceed with `process_handle = None`.
     // SAFETY: Standard Win32 OpenProcess with SYNCHRONIZE right.
-    let proc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-        .map(OwnedHandle)
-        .map_err(|e| AppError::ProcessLoopbackFailed {
-            pid,
-            reason: format!("无法打开目标进程（可能已退出或权限不足）: {e}"),
-            fallback_notice: fallback_notice.clone(),
-        })?;
-
-    // Verify process has not already exited.
-    let already_exited = unsafe { WaitForSingleObject(proc_handle.raw(), 0) } == WAIT_OBJECT_0;
-    if already_exited {
-        return Err(AppError::ProcessLoopbackFailed {
-            pid,
-            reason: "目标进程已退出".to_string(),
-            fallback_notice,
-        });
-    }
+    let proc_handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => {
+            let owned = OwnedHandle(handle);
+            let already_exited =
+                unsafe { WaitForSingleObject(owned.raw(), 0) } == WAIT_OBJECT_0;
+            if already_exited {
+                return Err(AppError::ProcessLoopbackFailed {
+                    pid,
+                    reason: "目标进程已退出".to_string(),
+                    fallback_notice,
+                });
+            }
+            Some(owned)
+        }
+        Err(err) => {
+            let snapshot = snapshot_processes();
+            if !snapshot.contains_key(&pid) {
+                return Err(AppError::ProcessLoopbackFailed {
+                    pid,
+                    reason: format!("无法打开目标进程（可能已退出或权限不足）: {err}"),
+                    fallback_notice: fallback_notice.clone(),
+                });
+            }
+            debug!(
+                pid,
+                error = %err,
+                "OpenProcess(PROCESS_SYNCHRONIZE) denied for live elevated process; proceeding without exit handle"
+            );
+            None
+        }
+    };
 
     let target_label = resolve_process_label(pid);
 
@@ -1468,7 +1488,7 @@ fn initialize_process_loopback_stream(pid: u32, os_build: u32) -> AppResult<Init
         audio_client,
         capture_client,
         audio_event: Some(audio_event),
-        process_handle: Some(proc_handle),
+        process_handle: proc_handle,
         endpoint_watcher: None,
         bound_device_id: String::new(),
         input_format: AudioInputFormat {
@@ -1659,29 +1679,217 @@ fn propvariant_to_string(prop: &PROPVARIANT) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone)]
+struct ProcessSnapshotEntry {
+    parent_pid: u32,
+    exe_name: String,
+}
+
+struct ProcessCandidate {
+    pid: u32,
+    process_name: String,
+    session_display: Option<String>,
+    window_title: Option<String>,
+    is_active: bool,
+    has_audio_session: bool,
+}
+
+fn snapshot_processes() -> HashMap<u32, ProcessSnapshotEntry> {
+    let mut map = HashMap::new();
+    // SAFETY: Standard ToolHelp snapshot; handle is closed automatically by `OwnedHandle`.
+    let Ok(raw_handle) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return map;
+    };
+    let handle = OwnedHandle(raw_handle);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    if unsafe { Process32FirstW(handle.raw(), &mut entry) }.is_ok() {
+        loop {
+            let nul_pos = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+            if entry.th32ProcessID != 0 && !exe_name.is_empty() {
+                map.insert(
+                    entry.th32ProcessID,
+                    ProcessSnapshotEntry {
+                        parent_pid: entry.th32ParentProcessID,
+                        exe_name,
+                    },
+                );
+            }
+            if unsafe { Process32NextW(handle.raw(), &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    map
+}
+
+/// Normalizes multi-process browser/Electron audio utility subprocesses (such as Chromium's
+/// `--utility-sub-type=audio.mojom.AudioService`) up to their same-executable root PID so
+/// `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` survives AudioService restarts and
+/// picks up the main application window title.
+fn resolve_same_image_root_pid(
+    pid: u32,
+    exe_name: &str,
+    snapshot: &HashMap<u32, ProcessSnapshotEntry>,
+) -> u32 {
+    let mut current = pid;
+    for _ in 0..16 {
+        let Some(info) = snapshot.get(&current) else {
+            break;
+        };
+        let parent = info.parent_pid;
+        if parent == 0 || parent == current {
+            break;
+        }
+        let Some(parent_info) = snapshot.get(&parent) else {
+            break;
+        };
+        if !parent_info.exe_name.eq_ignore_ascii_case(exe_name) {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+fn parse_exe_from_session_identifier(session_id: &str) -> Option<String> {
+    let (_, path_part) = session_id.split_once('|')?;
+    let trimmed = path_part.split("%b").next()?.trim();
+    if trimmed.is_empty() || trimmed == "#" {
+        return None;
+    }
+    let file_name = trimmed.rsplit(['\\', '/']).next()?.trim();
+    if file_name.is_empty() {
+        return None;
+    }
+    Some(file_name.to_string())
+}
+
+fn is_shell_or_system_noise_exe(exe_name: &str) -> bool {
+    matches!(
+        exe_name.to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "lockapp.exe"
+            | "systemsettings.exe"
+            | "applicationframehost.exe"
+            | "widgets.exe"
+            | "widgetboard.exe"
+            | "gamebar.exe"
+            | "nvidia overlay.exe"
+            | "dwm.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "taskmgr.exe"
+            | "csrss.exe"
+            | "svchost.exe"
+    )
+}
+
+fn activate_session_manager(device: &IMMDevice) -> Option<IAudioSessionManager2> {
+    match unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) } {
+        Ok(mgr) => Some(mgr),
+        Err(first_err) => {
+            match unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_INPROC_SERVER, None) } {
+                Ok(mgr) => Some(mgr),
+                Err(second_err) => {
+                    debug!(
+                        first_err = %first_err,
+                        second_err = %second_err,
+                        "Failed to activate IAudioSessionManager2 on render endpoint"
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn collect_render_devices(enumerator: &IMMDeviceEnumerator) -> AppResult<Vec<IMMDevice>> {
+    let mut devices = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Ok(collection) = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+        let count = unsafe { collection.GetCount() }.unwrap_or(0);
+        for idx in 0..count {
+            if let Ok(device) = unsafe { collection.Item(idx) } {
+                let id = get_device_id(&device).unwrap_or_else(|_| format!("idx-{idx}"));
+                if seen_ids.insert(id.to_ascii_lowercase()) {
+                    devices.push(device);
+                }
+            }
+        }
+    }
+
+    // Ensure default console/multimedia render endpoints are always inspected even on quirky drivers.
+    for role in [eConsole, eMultimedia] {
+        if let Ok(device) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) } {
+            let id = get_device_id(&device).unwrap_or_default();
+            if !id.is_empty() && seen_ids.insert(id.to_ascii_lowercase()) {
+                devices.push(device);
+            }
+        }
+    }
+
+    Ok(devices)
+}
+
 fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
     let enumerator = create_device_enumerator()?;
-    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
-        .map_err(|e| AppError::AudioCapture(format!("EnumAudioEndpoints failed: {e}")))?;
-    let device_count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let devices = collect_render_devices(&enumerator)?;
 
     let self_pid = std::process::id();
-    let window_titles = collect_window_titles_by_pid();
+    let snapshot = snapshot_processes();
+    let raw_window_titles = collect_window_titles_by_pid();
 
-    // Merge multiple audio sessions per PID (active wins over inactive).
-    let mut by_pid: HashMap<u32, (bool, Option<String>)> = HashMap::new();
+    // Map visible window titles to normalized same-exe root PIDs so multi-process apps
+    // (Chrome / Edge / Bilibili / Electron) always display their main window title.
+    let mut root_window_titles: HashMap<u32, String> = HashMap::new();
+    for (&win_pid, title) in &raw_window_titles {
+        let exe_name = snapshot
+            .get(&win_pid)
+            .map(|e| e.exe_name.clone())
+            .or_else(|| query_process_image_name(win_pid));
+        let root_pid = match exe_name.as_deref() {
+            Some(name) => resolve_same_image_root_pid(win_pid, name, &snapshot),
+            None => win_pid,
+        };
+        root_window_titles
+            .entry(root_pid)
+            .and_modify(|existing| {
+                if title.chars().count() > existing.chars().count() {
+                    *existing = title.clone();
+                }
+            })
+            .or_insert_with(|| title.clone());
+    }
 
-    for dev_idx in 0..device_count {
-        let Ok(device) = (unsafe { collection.Item(dev_idx) }) else {
+    let mut candidates: HashMap<u32, ProcessCandidate> = HashMap::new();
+
+    for device in &devices {
+        let Some(manager) = activate_session_manager(device) else {
             continue;
         };
-        let Ok(manager): Result<IAudioSessionManager2, _> =
-            (unsafe { device.Activate(CLSCTX_ALL, None) })
-        else {
-            continue;
-        };
-        let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
-            continue;
+        let session_enum = match unsafe { manager.GetSessionEnumerator() } {
+            Ok(se) => se,
+            Err(err) => {
+                debug!(error = %err, "IAudioSessionManager2::GetSessionEnumerator failed");
+                continue;
+            }
         };
         let session_count = unsafe { session_enum.GetCount() }.unwrap_or(0);
 
@@ -1697,10 +1905,10 @@ fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
             if unsafe { control2.IsSystemSoundsSession() } == S_OK {
                 continue;
             }
-            let Ok(pid) = (unsafe { control2.GetProcessId() }) else {
+            let Ok(raw_pid) = (unsafe { control2.GetProcessId() }) else {
                 continue;
             };
-            if pid == 0 || pid == self_pid {
+            if raw_pid == 0 || raw_pid == self_pid {
                 continue;
             }
 
@@ -1708,10 +1916,30 @@ fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
                 Ok(st) => st,
                 Err(_) => continue,
             };
-            if state == AudioSessionStateExpired {
+            // Keep expired sessions only if the underlying process is still alive (e.g. paused tab).
+            if state == AudioSessionStateExpired && !snapshot.contains_key(&raw_pid) {
                 continue;
             }
             let is_active = state == AudioSessionStateActive;
+
+            let session_id_exe = unsafe { control2.GetSessionIdentifier() }.ok().and_then(|pw| {
+                let _guard = CoTaskMemGuard(pw.0);
+                unsafe { pw.to_string() }
+                    .ok()
+                    .and_then(|sid| parse_exe_from_session_identifier(&sid))
+            });
+
+            let Some(process_name) = query_process_image_name(raw_pid)
+                .or_else(|| snapshot.get(&raw_pid).map(|e| e.exe_name.clone()))
+                .or(session_id_exe)
+            else {
+                continue;
+            };
+
+            let target_pid = resolve_same_image_root_pid(raw_pid, &process_name, &snapshot);
+            if target_pid == 0 || target_pid == self_pid {
+                continue;
+            }
 
             let session_display = unsafe { control.GetDisplayName() }.ok().and_then(|pw| {
                 let _guard = CoTaskMemGuard(pw.0);
@@ -1721,40 +1949,96 @@ fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
                 })
             });
 
-            let entry = by_pid.entry(pid).or_insert((false, None));
-            entry.0 |= is_active;
-            if entry.1.is_none() {
-                entry.1 = session_display;
+            let window_title = root_window_titles
+                .get(&target_pid)
+                .or_else(|| raw_window_titles.get(&raw_pid))
+                .cloned();
+
+            let entry = candidates.entry(target_pid).or_insert_with(|| ProcessCandidate {
+                pid: target_pid,
+                process_name: process_name.clone(),
+                session_display: None,
+                window_title: window_title.clone(),
+                is_active: false,
+                has_audio_session: true,
+            });
+            entry.is_active |= is_active;
+            entry.has_audio_session = true;
+            if entry.session_display.is_none() {
+                entry.session_display = session_display;
+            }
+            if entry.window_title.is_none() {
+                entry.window_title = window_title;
             }
         }
     }
 
-    let mut sessions: Vec<AudioProcessSession> = by_pid
-        .into_iter()
-        .filter_map(|(pid, (is_active, session_display))| {
-            let process_name = query_process_image_name(pid)?;
-            let display_name = window_titles
-                .get(&pid)
-                .cloned()
-                .or(session_display)
-                .unwrap_or_else(|| strip_exe_suffix(&process_name));
-            Some(AudioProcessSession {
-                pid,
+    // Merge currently visible desktop application windows so paused browsers/players/games
+    // (whose Chromium AudioService session was torn down during silence) remain selectable
+    // for PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE even before audio starts.
+    for (root_pid, title) in root_window_titles {
+        if root_pid == 0 || root_pid == self_pid || candidates.contains_key(&root_pid) {
+            continue;
+        }
+        let Some(process_name) = snapshot
+            .get(&root_pid)
+            .map(|e| e.exe_name.clone())
+            .or_else(|| query_process_image_name(root_pid))
+        else {
+            continue;
+        };
+        if is_shell_or_system_noise_exe(&process_name) {
+            continue;
+        }
+        candidates.insert(
+            root_pid,
+            ProcessCandidate {
+                pid: root_pid,
                 process_name,
-                display_name,
-                is_active,
-            })
+                session_display: None,
+                window_title: Some(title),
+                is_active: false,
+                has_audio_session: false,
+            },
+        );
+    }
+
+    let mut ranked: Vec<(bool, bool, bool, AudioProcessSession)> = candidates
+        .into_values()
+        .map(|cand| {
+            let has_title = cand.window_title.is_some();
+            let display_name = cand
+                .window_title
+                .or(cand.session_display)
+                .unwrap_or_else(|| strip_exe_suffix(&cand.process_name));
+            (
+                cand.is_active,
+                cand.has_audio_session,
+                has_title,
+                AudioProcessSession {
+                    pid: cand.pid,
+                    process_name: cand.process_name,
+                    display_name,
+                    is_active: cand.is_active,
+                    has_audio_session: cand.has_audio_session,
+                },
+            )
         })
         .collect();
 
-    sessions.sort_by(|a, b| {
-        b.is_active
-            .cmp(&a.is_active)
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
-            .then_with(|| a.pid.cmp(&b.pid))
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| {
+                a.3.display_name
+                    .to_lowercase()
+                    .cmp(&b.3.display_name.to_lowercase())
+            })
+            .then_with(|| a.3.pid.cmp(&b.3.pid))
     });
 
-    Ok(sessions)
+    Ok(ranked.into_iter().map(|(_, _, _, s)| s).collect())
 }
 
 fn query_process_image_name(pid: u32) -> Option<String> {
@@ -1780,7 +2064,8 @@ fn query_process_image_name(pid: u32) -> Option<String> {
 
 fn resolve_process_label(pid: u32) -> String {
     let titles = collect_window_titles_by_pid();
-    let proc_name = query_process_image_name(pid);
+    let proc_name = query_process_image_name(pid)
+        .or_else(|| snapshot_processes().get(&pid).map(|e| e.exe_name.clone()));
     match (titles.get(&pid), proc_name) {
         (Some(title), Some(name)) => format!("{title} ({name})"),
         (Some(title), None) => title.clone(),
@@ -1796,11 +2081,31 @@ fn strip_exe_suffix(name: &str) -> String {
         .to_string()
 }
 
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    res.is_ok() && cloaked != 0
+}
+
 fn collect_window_titles_by_pid() -> HashMap<u32, String> {
     let mut map: HashMap<u32, String> = HashMap::new();
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
             return BOOL(1);
         }
         let len = GetWindowTextLengthW(hwnd);
@@ -1814,10 +2119,6 @@ fn collect_window_titles_by_pid() -> HashMap<u32, String> {
         }
 
         let map = &mut *(lparam.0 as *mut HashMap<u32, String>);
-        if map.contains_key(&pid) {
-            return BOOL(1);
-        }
-
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(hwnd, &mut buf);
         if copied > 0 {
@@ -1825,7 +2126,13 @@ fn collect_window_titles_by_pid() -> HashMap<u32, String> {
                 .trim()
                 .to_string();
             if !title.is_empty() {
-                map.insert(pid, title);
+                map.entry(pid)
+                    .and_modify(|existing| {
+                        if title.chars().count() > existing.chars().count() {
+                            *existing = title.clone();
+                        }
+                    })
+                    .or_insert(title);
             }
         }
         BOOL(1)
@@ -1843,4 +2150,49 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_chromium_audio_subprocess_to_root_browser_pid() {
+        let mut snap = HashMap::new();
+        snap.insert(
+            15544,
+            ProcessSnapshotEntry {
+                parent_pid: 1000,
+                exe_name: "explorer.exe".to_string(),
+            },
+        );
+        snap.insert(
+            28928,
+            ProcessSnapshotEntry {
+                parent_pid: 15544,
+                exe_name: "chrome.exe".to_string(),
+            },
+        );
+        snap.insert(
+            34216,
+            ProcessSnapshotEntry {
+                parent_pid: 28928,
+                exe_name: "chrome.exe".to_string(),
+            },
+        );
+
+        assert_eq!(resolve_same_image_root_pid(34216, "chrome.exe", &snap), 28928);
+        assert_eq!(resolve_same_image_root_pid(28928, "chrome.exe", &snap), 28928);
+    }
+
+    #[test]
+    fn parses_exe_name_from_wasapi_session_identifier() {
+        let sid = r"{0.0.0.00000000}.{eb6bd787-afa6-49c5-9ba2-567b5e20b403}|\Device\HarddiskVolume5\App\Netease\CloudMusic\cloudmusic.exe%b{00000000-0000-0000-0000-000000000000}";
+        assert_eq!(
+            parse_exe_from_session_identifier(sid).as_deref(),
+            Some("cloudmusic.exe")
+        );
+        let sys = r"{0.0.0.00000000}.{guid}|#%b{A9EF3FD9-4240-455E-A4D5-F2B3301887B2}";
+        assert_eq!(parse_exe_from_session_identifier(sys), None);
+    }
 }

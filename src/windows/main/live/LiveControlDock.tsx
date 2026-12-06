@@ -68,9 +68,9 @@ export function LiveControlDock({
       return runtime.processes.length > 0
         ? runtime.processes.map((proc) => ({
             value: String(proc.pid),
-            label: `${proc.is_active ? "● " : "○ "}${proc.display_name} (${proc.process_name})`,
+            label: `${proc.is_active ? "● " : proc.has_audio_session ? "○ " : "◇ "}${proc.display_name} (${proc.process_name})`,
           }))
-        : [{ value: "", label: "未检测到发声应用（点右侧刷新）" }];
+        : [{ value: "", label: "未检测到可捕获应用（点右侧刷新）" }];
     }
     if (runtime.sourceKind === "system_device") {
       return [

@@ -213,6 +213,23 @@ export function SystemSection({
     }
   };
 
+  const handleToggleMinimizeToTray = (minimize_to_tray: boolean) => {
+    void onSaveConfig({
+      ...config,
+      minimize_to_tray,
+    })
+      .then(() =>
+        onNotice(
+          minimize_to_tray
+            ? "已开启关闭主窗口时最小化到系统托盘"
+            : "已关闭最小化到托盘，关闭主窗口将直接退出应用",
+        ),
+      )
+      .catch((err) =>
+        onNotice(null, `保存托盘设置失败：${parseAppError(err).message}`),
+      );
+  };
+
   const handleToggleRetainAudio = (retain_session_audio: boolean) => {
     void onSaveConfig({
       ...config,
@@ -292,6 +309,26 @@ export function SystemSection({
 
   return (
     <div className="flex flex-col gap-5">
+      {/* Window & System Tray Behavior */}
+      <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="border-b border-[var(--border-subtle)] px-4 py-3">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            窗口与系统托盘
+          </h2>
+          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+            系统托盘支持快速显示/隐藏主控台、启停实时捕获、切换场景预设与悬浮窗控制。
+          </p>
+        </div>
+        <div className="px-4 py-3.5">
+          <Switch
+            checked={config.minimize_to_tray ?? true}
+            onChange={handleToggleMinimizeToTray}
+            label="关闭主窗口时最小化到系统托盘"
+            description="开启后点击窗口关闭按钮会隐藏至任务栏右下角托盘继续后台常驻；可通过托盘右键菜单彻底退出"
+          />
+        </div>
+      </section>
+
       {/* Global Shortcuts */}
       <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
