@@ -65,18 +65,22 @@ Revisit full bilingual transcripts with original audio replay, or study saved vo
 
 ---
 
-## Installer vs. Portable Edition
+## Download & Installation
 
-Both editions are published on every [GitHub Release](https://github.com/Mokusei-Hana/KotobaLive/releases) with SHA-256 checksums (`SHA256SUMS.txt`):
+Every [GitHub Release](https://github.com/Mokusei-Hana/KotobaLive/releases) publishes **4 prebuilt Windows packages** (CPU Universal & CUDA Accelerated, each in Installer and Portable formats) along with a unified `SHA256SUMS.txt` checksum file:
 
-| Edition | Download File | Data & Model Storage | Best For |
-| :--- | :--- | :--- | :--- |
-| **Installer (NSIS / MSI)** | `KotobaLive_<ver>_x64-setup.exe` / `.msi` | `%APPDATA%\com.kotobalive.app\` | Daily desktop use, Start Menu shortcuts, current-user installation (no admin rights required) |
-| **Portable (`.zip`)** | `KotobaLive_<ver>_x64-portable.zip` | `<app_folder>\data\` (includes `config.json`, `app.db`, `dictionaries.db`, `models/`, `audio_cache/`, and `webview2/`) | Extract-and-run usage, USB/external drives, keeping Whisper models & databases completely self-contained |
+| Edition | Download File | Hardware / Driver Requirements | Data & Model Storage | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **CPU Universal · Installer (NSIS)** | `KotobaLive_<ver>_x64-cpu-setup.exe` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `%APPDATA%\com.kotobalive.app\` | Daily desktop use out of the box, Start Menu shortcuts, current-user install (no admin rights required) |
+| **CPU Universal · Portable (`.zip`)** | `KotobaLive_<ver>_x64-cpu-portable.zip` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `<app_folder>\data\` (`config.json`, `app.db`, `dictionaries.db`, `models/`, `audio_cache/`, `webview2/`) | Extract-and-run usage on any PC, USB/external drives, self-contained backups |
+| **CUDA Accelerated · Installer (NSIS)** | `KotobaLive_<ver>_x64-cuda-setup.exe` | **NVIDIA RTX 20 / 30 / 40 series GPU** + up-to-date NVIDIA driver (**no CUDA Toolkit needed**) | `%APPDATA%\com.kotobalive.app\` | Dramatically lower local Whisper latency (recommended for `Kotoba-Whisper v2` / `Whisper Small`), daily desktop install |
+| **CUDA Accelerated · Portable (`.zip`)** | `KotobaLive_<ver>_x64-cuda-portable.zip` | **NVIDIA RTX 20 / 30 / 40 series GPU** + up-to-date NVIDIA driver (**no CUDA Toolkit needed**) | `<app_folder>\data\` (all config, models, databases & WebView2 self-contained) | GPU-accelerated extract-and-run usage without writing to system user directories |
 
-> **How Portable Mode works**: KotobaLive checks whether an empty `portable` or `portable.txt` marker file exists next to `KotobaLive.exe`. The portable `.zip` includes this marker out of the box. You can check the active mode (*Installed* / *Portable*) and exact data directory anytime under **Settings → Shortcuts & Storage**.
+> **Zero-Setup CUDA Runtime**: Both CUDA packages bundle the required CUDA 12 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) right next to `KotobaLive.exe` and use `/DELAYLOAD` fallback — just keep your NVIDIA graphics driver up to date (no separate CUDA Toolkit installation required).
 
-> **WebView2 Runtime**: Windows 11 and modern Windows 10 systems already include Microsoft Edge WebView2 Runtime. The NSIS/MSI installer embeds the automatic bootstrapper; if a stripped Windows image lacks WebView2 when running the Portable `.zip`, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+> **How Portable Mode works**: KotobaLive checks whether an empty `portable` or `portable.txt` marker file exists next to `KotobaLive.exe`. Both portable `.zip` archives include this marker out of the box. You can check the active mode (*Installed* / *Portable*) and exact data directory anytime under **Settings → Shortcuts & Storage**.
+
+> **WebView2 Runtime**: Windows 11 and modern Windows 10 systems already include Microsoft Edge WebView2 Runtime. The NSIS installers embed the automatic bootstrapper; if a stripped Windows image lacks WebView2 when running a Portable `.zip`, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 
 ---
 
@@ -104,14 +108,14 @@ Measured on Windows 11 Pro (Build 26200), AMD Ryzen 7 9800X3D, 64 GB RAM, NVIDIA
 - **Local Japanese NLP (`lindera`)**: P50 **0.020 ms** / P95 **0.034 ms** per utterance.
 - **Offline SQLite Dictionary (24,753 entries)**: P50 **0.013 ms** / P95 **0.021 ms**.
 - **Cold Start & Idle Footprint (Default CPU Release)**: Main window visible in **123 ms**; Rust native process idle Working Set **57.1 MB** (Private Bytes **20.5 MB**); zero frame drops on 160 Hz DWM compositing (`160.0 FPS`) with overlay active.
-- **Distribution Backend Choice**: Prebuilt release binaries use the portable **AVX2 CPU** baseline (zero GPU runtime DLL dependencies, ~15.7 MB NSIS installer). Pair with `whisper-base-q5_1` or Cloud ASR out of the box, or build with `--features asr-vulkan` for GPU-accelerated `kotoba-whisper-v2`.
+- **Distribution Backend Choice**: Prebuilt releases ship both **CPU Universal** (portable AVX2 baseline, zero GPU requirements) and **CUDA Accelerated** (NVIDIA RTX 20/30/40 series with bundled CUDA 12 runtime DLLs and safe CPU fallback). Non-NVIDIA discrete GPU users can also build with `--features asr-vulkan` from source.
 
 ---
 
 ## Quick Start & Building from Source
 
 ### Download Prebuilt Release
-1. Download the Installer (`.exe` / `.msi`) or Portable archive (`-portable.zip`) from [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases).
+1. Download the **CPU Universal** or **CUDA Accelerated** build — either the NSIS Installer (`*-setup.exe`) or Portable archive (`*-portable.zip`) — from [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases).
 2. Launch KotobaLive and complete (or skip) the **3-step onboarding**.
 3. Add your favorite idol group / streamer terms under **Presets & Glossary**, pick your browser or game audio source, and start watching.
 
@@ -140,10 +144,11 @@ pnpm tauri build
 # Vulkan GPU acceleration (NVIDIA / AMD / Intel with Vulkan 1.2+ drivers; requires LunarG Vulkan SDK)
 $env:VULKAN_SDK = "C:\VulkanSDK\1.4.x.x"
 $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
-pnpm tauri build -- --features asr-vulkan
+pnpm tauri build --features asr-vulkan
 
 # NVIDIA CUDA acceleration (requires CUDA Toolkit 12+)
-pnpm tauri build -- --features asr-cuda
+$env:CMAKE_CUDA_ARCHITECTURES = "75;80;86;89"
+pnpm tauri build --features asr-cuda
 ```
 
 > `src-tauri/.cargo/config.toml` includes `cmake/portable-cpu.cmake`, locking `whisper.cpp` CPU codegen to portable `AVX2 + FMA + F16C` so binaries built on AVX-512 hosts never crash with `STATUS_ILLEGAL_INSTRUCTION` on consumer CPUs.
