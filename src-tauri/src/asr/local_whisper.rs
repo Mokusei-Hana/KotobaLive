@@ -30,7 +30,7 @@ const MAX_GLOSSARY_PROMPT_CHARS: usize = 180;
 const MAX_GLOSSARY_PROMPT_BYTES: usize = 512;
 const TOKENIZE_BUF_CAP: usize = 1024;
 const MAX_WHISPER_PROMPT_TOKENS: usize = 224;
-const VAD_INPUT_QUEUE_CAP: usize = 128;
+const VAD_INPUT_QUEUE_CAP: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct LocalWhisperConfig {
@@ -717,9 +717,9 @@ fn cached_base_params(language: &str) -> FullParams<'static, 'static> {
             params.set_suppress_nst(true);
             params.set_temperature(0.0);
             params.set_temperature_inc(0.2);
-            params.set_entropy_thold(2.4);
-            params.set_logprob_thold(-1.0);
-            params.set_no_speech_thold(0.6);
+            params.set_entropy_thold(2.6);
+            params.set_logprob_thold(-1.2);
+            params.set_no_speech_thold(0.75);
             params
         })
         .clone()

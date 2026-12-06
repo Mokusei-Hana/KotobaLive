@@ -32,8 +32,6 @@ const STRICT_HALLUCINATION_PHRASES: &[&str] = &[
     "字幕提供",
     "amaraorg",
     "mbcニュース",
-    "おわり",
-    "終わり",
     "エンディング",
     "音楽",
     "拍手",
@@ -55,15 +53,19 @@ const SOFT_HALLUCINATION_PHRASES: &[&str] = &[
     "お疲れ様でした",
     "おつかれさまでした",
     "おやすみなさい",
+    "おわり",
+    "終わり",
     "バイバイ",
     "はい",
     "ん",
     "あ",
 ];
 
-const NO_SPEECH_HARD_DROP: f32 = 0.82;
-const NO_SPEECH_SOFT_DROP: f32 = 0.60;
-const LOW_ENERGY_RMS_THRESHOLD: f32 = 0.008;
+const NO_SPEECH_HARD_DROP: f32 = 0.88;
+const NO_SPEECH_SOFT_DROP: f32 = 0.72;
+const NO_SPEECH_SHORT_SEGMENT_DROP: f32 = 0.78;
+const LOW_ENERGY_RMS_THRESHOLD: f32 = 0.004;
+const SOFT_SHORT_RMS_THRESHOLD: f32 = 0.008;
 
 /// Computes RMS energy of a 16kHz normalized `f32` audio buffer.
 pub fn compute_rms(samples: &[f32]) -> f32 {
@@ -113,8 +115,12 @@ pub fn filter_decoded_segments(segments: &[DecodedSegment], audio_rms: f32) -> O
         if cleaned.is_empty() {
             continue;
         }
-        if seg.no_speech_prob >= NO_SPEECH_SOFT_DROP
-            && (audio_rms < LOW_ENERGY_RMS_THRESHOLD || cleaned.chars().count() <= 6)
+        if seg.no_speech_prob >= NO_SPEECH_SOFT_DROP && audio_rms < LOW_ENERGY_RMS_THRESHOLD {
+            continue;
+        }
+        if seg.no_speech_prob >= NO_SPEECH_SHORT_SEGMENT_DROP
+            && cleaned.chars().count() <= 4
+            && audio_rms < SOFT_SHORT_RMS_THRESHOLD
         {
             continue;
         }
@@ -149,7 +155,8 @@ pub fn filter_decoded_segments(segments: &[DecodedSegment], audio_rms: f32) -> O
     } else {
         0.0
     };
-    if (avg_no_speech_prob >= 0.45 || audio_rms < LOW_ENERGY_RMS_THRESHOLD)
+    if (avg_no_speech_prob >= 0.68
+        || (avg_no_speech_prob >= 0.45 && audio_rms < LOW_ENERGY_RMS_THRESHOLD))
         && SOFT_HALLUCINATION_PHRASES
             .iter()
             .any(|&phrase| normalized == phrase)
@@ -423,6 +430,39 @@ mod tests {
         assert_eq!(
             filter_decoded_segments(&real_sentence, 0.06).as_deref(),
             Some("今日は渋谷のライブに来てくれて本当にありがとう！")
+        );
+    }
+
+    #[test]
+    fn preserves_short_idol_mc_interjections_and_soft_greetings() {
+        // Short lively MC exclamation with moderate Whisper no_speech_prob over live BGM
+        let exclamation = vec![DecodedSegment {
+            text: "かわいい！".to_string(),
+            no_speech_prob: 0.66,
+        }];
+        assert_eq!(
+            filter_decoded_segments(&exclamation, 0.05).as_deref(),
+            Some("かわいい！")
+        );
+
+        // Softly spoken genuine greeting (low no_speech_prob, gentle volume)
+        let soft_thanks = vec![DecodedSegment {
+            text: "ありがとうございます".to_string(),
+            no_speech_prob: 0.18,
+        }];
+        assert_eq!(
+            filter_decoded_segments(&soft_thanks, 0.005).as_deref(),
+            Some("ありがとうございます")
+        );
+
+        // Lively farewell over stage BGM
+        let bye_bgm = vec![DecodedSegment {
+            text: "バイバイ！".to_string(),
+            no_speech_prob: 0.52,
+        }];
+        assert_eq!(
+            filter_decoded_segments(&bye_bgm, 0.04).as_deref(),
+            Some("バイバイ！")
         );
     }
 }

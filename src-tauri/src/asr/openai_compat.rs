@@ -23,8 +23,8 @@ use crate::audio::{AudioChunk, PcmSubscription, TARGET_SAMPLE_RATE};
 use crate::config::{OpenAiAsrConfig, VadSettings};
 use crate::error::{AppError, AppResult};
 
-const VAD_INPUT_QUEUE_CAP: usize = 128;
-const PENDING_UPLOAD_CAP: usize = 16;
+const VAD_INPUT_QUEUE_CAP: usize = 512;
+const PENDING_UPLOAD_CAP: usize = 64;
 const OPENAI_PROMPT_CHAR_BUDGET: usize = 180;
 const MIN_TIMEOUT_MS: u64 = 2_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;

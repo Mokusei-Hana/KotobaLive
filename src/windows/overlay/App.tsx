@@ -807,11 +807,12 @@ export function OverlayApp({
     overlay.font_size * 1.32 + (overlay.show_furigana ? overlay.ruby_size + 6 : 6),
   );
 
-  const resolvedFontFamily = overlay.font_family?.trim()
-    ? `${overlay.font_family.trim()}, var(--font-jp)`
+  const customFontFamily = overlay.font_family?.trim() || "";
+  const resolvedFontFamily = customFontFamily
+    ? `${customFontFamily}, var(--font-jp)`
     : undefined;
-  const resolvedTranslationFamily = overlay.font_family?.trim()
-    ? `${overlay.font_family.trim()}, var(--font-sans)`
+  const resolvedTranslationFamily = customFontFamily
+    ? `${customFontFamily}, var(--font-sans)`
     : undefined;
 
   const cardBorderColor = isHoverToolbarVisible
@@ -970,6 +971,9 @@ export function OverlayApp({
                       color: overlay.original_color ?? "#F6F8FD",
                       fontFamily: resolvedFontFamily,
                       minHeight: `${originalLineMinHeight}px`,
+                      ...(resolvedFontFamily
+                        ? { ["--kl-font-jp-override" as string]: resolvedFontFamily }
+                        : {}),
                     }}
                     className="kl-overlay-ruby kl-overlay-text-shadow flex items-baseline break-words font-medium"
                   >
@@ -1020,6 +1024,7 @@ export function OverlayApp({
                         color:
                           overlay.translation_color ??
                           "rgba(218, 225, 244, 0.62)",
+                        fontFamily: resolvedTranslationFamily,
                       }}
                       className="kl-overlay-text-shadow leading-snug"
                     >

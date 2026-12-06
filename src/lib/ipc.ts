@@ -8,6 +8,8 @@ export type SubtitleDisplayMode =
   | "bilingual";
 export type AsrProviderKind = "local_whisper" | "deepgram" | "openai_compat";
 export type LocalComputeBackend = "auto" | "cuda" | "vulkan" | "cpu";
+export type ModelMirrorMode = "official" | "hf_mirror" | "custom";
+export type ProxyMode = "system" | "none" | "custom";
 export type GlossaryFormat = "json" | "csv";
 
 export interface AppHealthInfo {
@@ -149,6 +151,10 @@ export interface AppConfig {
   scene_presets: ScenePreset[];
   active_scene_preset_id: string;
   minimize_to_tray?: boolean;
+  model_mirror?: ModelMirrorMode;
+  custom_mirror_url?: string | null;
+  proxy_mode?: ProxyMode;
+  custom_proxy_url?: string | null;
 }
 
 export interface GlossaryProfile {
@@ -240,6 +246,66 @@ export interface AudioRuntimeStatus {
   degraded_from_process: boolean;
   target_label: string | null;
   rms_level: number;
+}
+
+export type WindowPreviewStatus =
+  | "ok"
+  | "minimized"
+  | "not_found"
+  | "capture_failed"
+  | "unsupported";
+
+export interface WindowPreviewFrame {
+  status: WindowPreviewStatus;
+  width: number;
+  height: number;
+  title: string;
+  rgba: Uint8ClampedArray | null;
+}
+
+const PREVIEW_TEXT_DECODER = new TextDecoder("utf-8");
+
+function parseWindowPreviewPacket(buffer: ArrayBuffer): WindowPreviewFrame {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength < 7) {
+    return {
+      status: "capture_failed",
+      width: 0,
+      height: 0,
+      title: "",
+      rgba: null,
+    };
+  }
+  const view = new DataView(buffer);
+  const statusCode = view.getUint8(0);
+  const width = view.getUint16(1, true);
+  const height = view.getUint16(3, true);
+  const titleLen = view.getUint16(5, true);
+  const titleEnd = Math.min(bytes.byteLength, 7 + titleLen);
+  const title =
+    titleLen > 0
+      ? PREVIEW_TEXT_DECODER.decode(bytes.subarray(7, titleEnd))
+      : "";
+  const statusMap: Record<number, WindowPreviewStatus> = {
+    0: "ok",
+    1: "minimized",
+    2: "not_found",
+    3: "capture_failed",
+    4: "unsupported",
+  };
+  const status = statusMap[statusCode] ?? "capture_failed";
+  const expectedRgbaLen = width * height * 4;
+  if (
+    status !== "ok" ||
+    expectedRgbaLen === 0 ||
+    bytes.byteLength < titleEnd + expectedRgbaLen
+  ) {
+    return { status, width, height, title, rgba: null };
+  }
+  const rgba = new Uint8ClampedArray(
+    buffer.slice(titleEnd, titleEnd + expectedRgbaLen),
+  );
+  return { status, width, height, title, rgba };
 }
 
 export interface RubySegment {
@@ -768,6 +834,16 @@ export const ipc = {
     }),
   audioStopCapture: () => invoke<AudioRuntimeStatus>("audio_stop_capture"),
   audioGetStatus: () => invoke<AudioRuntimeStatus>("audio_get_status"),
+  previewCaptureWindow: async (
+    pid: number,
+    maxWidth = 480,
+  ): Promise<WindowPreviewFrame> => {
+    const raw = await invoke<ArrayBuffer>("preview_capture_window", {
+      pid,
+      maxWidth,
+    });
+    return parseWindowPreviewPacket(raw);
+  },
   onAudioLevel: (handler: (event: AudioLevelEvent) => void): Promise<UnlistenFn> =>
     listen<AudioLevelEvent>("audio:level", (e) => handler(e.payload)),
   onAudioStatus: (
@@ -778,8 +854,8 @@ export const ipc = {
   asrListLocalModels: () => invoke<LocalModelInfo[]>("asr_list_local_models"),
   asrDownloadModel: (modelId: string) =>
     invoke<LocalModelInfo>("asr_download_model", { modelId }),
-  asrCancelDownload: (modelId: string) =>
-    invoke<boolean>("asr_cancel_download", { modelId }),
+  asrCancelDownload: (modelId: string, keepPartial = false) =>
+    invoke<boolean>("asr_cancel_download", { modelId, keepPartial }),
   asrDeleteModel: (modelId: string) =>
     invoke<void>("asr_delete_model", { modelId }),
   asrImportLocalModel: (path: string, name: string) =>

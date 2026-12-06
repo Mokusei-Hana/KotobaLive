@@ -17,8 +17,8 @@ pub use capabilities::{
 };
 pub use resampler::{OUTPUT_CHUNK_SAMPLES, TARGET_SAMPLE_RATE};
 
-/// Bounded broadcast capacity: 256 chunks * 32ms (~8.2 seconds of 16kHz mono f32 audio).
-pub const PCM_CHANNEL_CAPACITY: usize = 256;
+/// Bounded broadcast capacity: 512 chunks * 32ms (~16.4 seconds of 16kHz mono f32 audio).
+pub const PCM_CHANNEL_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]

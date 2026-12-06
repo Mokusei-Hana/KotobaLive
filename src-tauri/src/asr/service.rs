@@ -92,9 +92,14 @@ impl AsrManager {
     }
 
     pub async fn download_model(&self, model_id: &str) -> AppResult<LocalModelInfo> {
+        let network = self
+            .config
+            .get()
+            .map(|c| c.download_network_config())
+            .unwrap_or_default();
         let sink = Arc::clone(&self.event_sink);
         self.models
-            .download_model(model_id, move |ev| {
+            .download_model_with_network(model_id, &network, move |ev| {
                 sink.on_model_download_progress(ev);
             })
             .await
@@ -102,6 +107,15 @@ impl AsrManager {
 
     pub fn cancel_download(&self, model_id: &str) -> AppResult<bool> {
         self.models.cancel_download(model_id)
+    }
+
+    pub fn cancel_download_with_options(
+        &self,
+        model_id: &str,
+        keep_partial: bool,
+    ) -> AppResult<bool> {
+        self.models
+            .cancel_download_with_options(model_id, keep_partial)
     }
 
     pub fn delete_model(&self, model_id: &str) -> AppResult<()> {

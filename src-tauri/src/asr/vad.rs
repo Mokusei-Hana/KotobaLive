@@ -10,8 +10,11 @@ pub const VAD_SAMPLE_RATE: u32 = SAMPLE_RATE as u32;
 pub const VAD_FRAME_SAMPLES: usize = DEFAULT_CHUNK_SAMPLES; // 512 samples = 32ms @ 16kHz
 pub const VAD_FRAME_MS: u32 = 32;
 
-const PRE_SPEECH_FRAMES: usize = 6; // 192ms onset padding to avoid clipping initial consonants
-const POST_SPEECH_PAD_FRAMES: usize = 4; // 128ms release padding at utterance end
+const PRE_SPEECH_FRAMES: usize = 10; // 320ms onset padding to avoid clipping initial consonants
+const POST_SPEECH_PAD_FRAMES: usize = 8; // 256ms release padding to preserve devoiced Japanese endings
+const FORCE_SPLIT_LOOKBACK_FRAMES: usize = 38; // ~1216ms lookback window to prefer low-energy valley
+const FORCE_SPLIT_OVERLAP_FRAMES: usize = 12; // 384ms sliding overlap carried across forced splits
+const FORCE_SPLIT_EMIT_TAIL_FRAMES: usize = 4; // 128ms release margin past valley split point
 const DEFAULT_PARTIAL_INTERVAL_MS: u32 = 750;
 const MIN_PARTIAL_SPEECH_MS: u32 = 480;
 /// Cap sliding-window `Partial` buffers to the latest 8 seconds so long continuous
@@ -163,7 +166,7 @@ impl VadSegmenter {
             .map_err(|err| AppError::Asr(format!("Silero VAD inference failed: {err}")))?;
 
         let start_threshold = self.config.settings.threshold.clamp(0.05, 0.98);
-        let end_threshold = (start_threshold - 0.15).max(0.05);
+        let end_threshold = (start_threshold - 0.18).max(0.05);
         let min_silence_frames = self
             .config
             .settings
@@ -218,10 +221,14 @@ impl VadSegmenter {
             return Ok(self.finalize_current(true));
         }
 
-        // 2. Maximum utterance duration reached -> force split cleanly without duplicating tail audio.
+        // 2. Maximum utterance duration reached -> split at lowest-energy valley with sliding overlap
+        //    so words spanning the boundary are never clipped or dropped.
         if self.speech_buffer.len() >= max_speech_samples {
-            let ev = self.finalize_current(false);
-            self.pre_speech.clear();
+            let ev = self.force_split_with_overlap(
+                max_speech_samples,
+                frame_ts_ms,
+                prob >= end_threshold,
+            );
             return Ok(ev);
         }
 
@@ -283,6 +290,73 @@ impl VadSegmenter {
         })
     }
 
+    fn force_split_with_overlap(
+        &mut self,
+        max_speech_samples: usize,
+        frame_ts_ms: i64,
+        still_speaking: bool,
+    ) -> Option<VadSegmentEvent> {
+        let speech_ms = self.speech_frames * VAD_FRAME_MS;
+        let min_speech_ms = self.config.settings.min_speech_ms;
+        let peak = self.speech_peak;
+        let total_len = self.speech_buffer.len();
+
+        let lookback = (FORCE_SPLIT_LOOKBACK_FRAMES * VAD_FRAME_SAMPLES)
+            .min(max_speech_samples / 4);
+        let overlap = (FORCE_SPLIT_OVERLAP_FRAMES * VAD_FRAME_SAMPLES)
+            .min(max_speech_samples / 4);
+        let emit_tail = (FORCE_SPLIT_EMIT_TAIL_FRAMES * VAD_FRAME_SAMPLES).min(overlap);
+
+        let valley_idx = find_low_energy_split_index(&self.speech_buffer, lookback);
+        let emit_end = (valley_idx + emit_tail).min(total_len);
+        let carry_start = emit_end.saturating_sub(overlap);
+
+        let emitted = self.speech_buffer[..emit_end].to_vec();
+        let carryover = self.speech_buffer[carry_start..].to_vec();
+
+        let utterance_id = std::mem::take(&mut self.utterance_id);
+        let timestamp_ms = self.utterance_start_ms;
+
+        // Keep pre_speech seeded with the trailing context rather than wiping it.
+        self.seed_pre_speech_from_tail(&carryover);
+
+        if still_speaking && !carryover.is_empty() {
+            let carry_ms = ((carryover.len() as i64) * 1000) / VAD_SAMPLE_RATE as i64;
+            let carry_peak = carryover
+                .iter()
+                .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            self.speaking = true;
+            self.utterance_id = Uuid::new_v4().to_string();
+            self.utterance_start_ms = frame_ts_ms + (VAD_FRAME_MS as i64) - carry_ms;
+            self.speech_buffer = carryover;
+            self.speech_frames = (self.speech_buffer.len() / VAD_FRAME_SAMPLES).max(1) as u32;
+            self.silence_frames = 0;
+            self.frames_since_partial = 0;
+            self.speech_peak = carry_peak;
+        } else {
+            self.clear_active_utterance();
+        }
+
+        if speech_ms < min_speech_ms || peak < MIN_AUDIBLE_PEAK || emitted.is_empty() {
+            return None;
+        }
+
+        let duration_ms = ((emitted.len() as u64 * 1000) / VAD_SAMPLE_RATE as u64) as u32;
+        Some(VadSegmentEvent::Final {
+            utterance_id,
+            timestamp_ms,
+            duration_ms,
+            samples: emitted,
+        })
+    }
+
+    fn seed_pre_speech_from_tail(&mut self, tail: &[f32]) {
+        let max_len = PRE_SPEECH_FRAMES * VAD_FRAME_SAMPLES;
+        self.pre_speech.clear();
+        let start = tail.len().saturating_sub(max_len);
+        self.pre_speech.extend(tail[start..].iter().copied());
+    }
+
     fn clear_active_utterance(&mut self) {
         self.speaking = false;
         self.utterance_id.clear();
@@ -301,6 +375,35 @@ impl VadSegmenter {
             self.pre_speech.pop_front();
         }
     }
+}
+
+/// Scans the trailing `lookback_samples` window in 32ms frames and returns the frame boundary
+/// with the lowest RMS energy so forced long-utterance splits land in a natural pause/dip.
+pub(crate) fn find_low_energy_split_index(samples: &[f32], lookback_samples: usize) -> usize {
+    let total = samples.len();
+    if total <= VAD_FRAME_SAMPLES || lookback_samples < VAD_FRAME_SAMPLES {
+        return total;
+    }
+
+    let min_keep = total / 2;
+    let search_start = total.saturating_sub(lookback_samples).max(min_keep);
+    let aligned_start = search_start - (search_start % VAD_FRAME_SAMPLES);
+
+    let mut best_end = total;
+    let mut best_energy = f64::INFINITY;
+    let mut pos = aligned_start;
+
+    while pos + VAD_FRAME_SAMPLES <= total {
+        let frame = &samples[pos..pos + VAD_FRAME_SAMPLES];
+        let energy: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best_end = pos + VAD_FRAME_SAMPLES;
+        }
+        pos += VAD_FRAME_SAMPLES;
+    }
+
+    best_end
 }
 
 #[cfg(test)]
@@ -328,6 +431,81 @@ mod tests {
         assert!(
             tone_events.is_empty(),
             "steady non-speech sine wave should not trigger speech segments"
+        );
+    }
+
+    #[test]
+    fn low_energy_split_prefers_quiet_valley_and_preserves_overlap() {
+        // Construct 60 frames (~1.92s) of loud signal with a quiet valley at frame 48.
+        let total_frames = 60usize;
+        let mut buf = vec![0.4_f32; total_frames * VAD_FRAME_SAMPLES];
+        let valley_frame = 48usize;
+        let valley_start = valley_frame * VAD_FRAME_SAMPLES;
+        let valley_end = (valley_frame + 1) * VAD_FRAME_SAMPLES;
+        for s in &mut buf[valley_start..valley_end] {
+            *s = 0.001;
+        }
+
+        let split = find_low_energy_split_index(&buf, 20 * VAD_FRAME_SAMPLES);
+        assert_eq!(
+            split, valley_end,
+            "forced split must pick the quiet valley boundary"
+        );
+
+        let mut seg = VadSegmenter::new(VadRuntimeConfig::from(VadSettings::default()))
+            .expect("init silero vad");
+        seg.speaking = true;
+        seg.utterance_id = "long-utt-1".to_string();
+        seg.utterance_start_ms = 1_000;
+        seg.speech_buffer = buf.clone();
+        seg.speech_frames = total_frames as u32;
+        seg.speech_peak = 0.4;
+
+        let ev = seg
+            .force_split_with_overlap(buf.len(), 2_920, true)
+            .expect("forced split should emit Final segment");
+
+        let emitted_len = match ev {
+            VadSegmentEvent::Final {
+                utterance_id,
+                samples,
+                ..
+            } => {
+                assert_eq!(utterance_id, "long-utt-1");
+                samples.len()
+            }
+            _ => panic!("expected Final event"),
+        };
+
+        // Next utterance stays active with overlap + post-valley tail preserved (zero dropped samples).
+        assert!(seg.is_speaking());
+        assert_ne!(seg.utterance_id, "long-utt-1");
+        assert!(
+            emitted_len + seg.speech_buffer.len() > buf.len(),
+            "emitted + carryover must overlap rather than hard-cut without overlap"
+        );
+        let overlap_samples = emitted_len + seg.speech_buffer.len() - buf.len();
+        assert!(
+            overlap_samples >= 8 * VAD_FRAME_SAMPLES,
+            "overlap ({overlap_samples} samples) should be at least 256ms"
+        );
+        assert!(
+            !seg.pre_speech.is_empty(),
+            "pre_speech must remain seeded after forced split"
+        );
+    }
+
+    #[test]
+    fn pre_and_post_speech_padding_meet_word_drop_guardrails() {
+        let pre_ms = PRE_SPEECH_FRAMES as u32 * VAD_FRAME_MS;
+        let post_ms = POST_SPEECH_PAD_FRAMES as u32 * VAD_FRAME_MS;
+        assert!(
+            (250..=350).contains(&pre_ms),
+            "pre-speech padding ({pre_ms}ms) should be in 250..=350ms"
+        );
+        assert!(
+            post_ms >= 220,
+            "post-speech padding ({post_ms}ms) should preserve Japanese sentence endings"
         );
     }
 }

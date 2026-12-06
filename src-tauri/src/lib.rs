@@ -9,6 +9,7 @@ pub mod glossary;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
+pub mod preview;
 pub mod storage;
 pub mod translate;
 pub mod tray;
@@ -454,6 +455,7 @@ pub fn run() {
             commands::audio_start_capture,
             commands::audio_stop_capture,
             commands::audio_get_status,
+            commands::preview_capture_window,
             commands::asr_list_local_models,
             commands::asr_download_model,
             commands::asr_cancel_download,

@@ -562,7 +562,7 @@ export function AsrSection({
                 className="accent-[var(--accent-solid)]"
               />
               <span className="text-[11px] text-[var(--text-muted)]">
-                值越高越抗背景音乐误触发，值越低越易捕获轻声细语（推荐 0.45–0.60）
+                值越高越抗背景音乐误触发，值越低越易捕获轻声细语（推荐 0.38–0.50）
               </span>
             </label>
 

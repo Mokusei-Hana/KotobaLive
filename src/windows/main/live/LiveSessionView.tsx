@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookMarked,
+  MonitorPlay,
   Play,
   Radio,
   Settings,
@@ -30,6 +31,7 @@ import {
   type ActiveWorkbenchTokenSelection,
   VirtualizedSubtitleList,
 } from "./VirtualizedSubtitleList";
+import { TargetWindowPreview } from "./TargetWindowPreview";
 
 interface ActiveLookupState {
   utterance: SubtitleEvent;
@@ -92,6 +94,57 @@ export function LiveSessionView({
   const [activeLookup, setActiveLookup] = useState<ActiveLookupState | null>(
     null,
   );
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  const isProcessPreviewEligible =
+    runtime.sourceKind === "process_loopback" &&
+    !runtime.audioStatus.degraded_from_process;
+
+  // Auto-collapse preview cleanly when user switches away from ProcessLoopback mode.
+  const prevEligibleRef = useRef(isProcessPreviewEligible);
+  useEffect(() => {
+    if (prevEligibleRef.current && !isProcessPreviewEligible && previewOpen) {
+      setPreviewOpen(false);
+    }
+    prevEligibleRef.current = isProcessPreviewEligible;
+  }, [isProcessPreviewEligible, previewOpen]);
+
+  const previewTarget = useMemo(() => {
+    if (!isProcessPreviewEligible) {
+      return { pid: null, name: null };
+    }
+    if (
+      runtime.audioStatus.running &&
+      runtime.audioStatus.active_mode?.mode === "process_loopback"
+    ) {
+      const activePid = runtime.audioStatus.active_mode.pid;
+      const matched = runtime.processes.find((p) => p.pid === activePid);
+      return {
+        pid: activePid,
+        name:
+          runtime.audioStatus.target_label ??
+          matched?.display_name ??
+          matched?.process_name ??
+          null,
+      };
+    }
+    const selectedNum = Number(runtime.selectedPid);
+    if (Number.isInteger(selectedNum) && selectedNum > 0) {
+      const matched = runtime.processes.find((p) => p.pid === selectedNum);
+      return {
+        pid: selectedNum,
+        name: matched?.display_name ?? matched?.process_name ?? null,
+      };
+    }
+    return { pid: null, name: null };
+  }, [
+    isProcessPreviewEligible,
+    runtime.audioStatus.active_mode,
+    runtime.audioStatus.running,
+    runtime.audioStatus.target_label,
+    runtime.processes,
+    runtime.selectedPid,
+  ]);
 
   const effectiveDisplayMode: SubtitleDisplayMode =
     localDisplayMode === "follow"
@@ -226,6 +279,29 @@ export function LiveSessionView({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            aria-expanded={previewOpen}
+            onClick={() => setPreviewOpen((v) => !v)}
+            title={
+              isProcessPreviewEligible
+                ? previewOpen
+                  ? "收起目标窗口画面预览"
+                  : "展开目标窗口画面预览（低开销）"
+                : "目标窗口画面预览（仅单应用捕获模式可用）"
+            }
+            className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-[background-color,border-color,color] duration-[130ms] cursor-pointer ${
+              previewOpen
+                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                : isProcessPreviewEligible
+                  ? "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  : "border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+            }`}
+          >
+            <MonitorPlay className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+            <span>{previewOpen ? "收起预览" : "画面预览"}</span>
+          </button>
+
           <span className="kl-tabular text-[11.5px] text-[var(--text-muted)]">
             {runtime.subtitles.length > 0
               ? `本次会话 ${runtime.subtitles.length} 句`
@@ -247,6 +323,16 @@ export function LiveSessionView({
           )}
         </div>
       </div>
+
+      {/* Collapsible Low-Overhead Target Window Preview (Default Collapsed) */}
+      <TargetWindowPreview
+        open={previewOpen}
+        isProcessMode={isProcessPreviewEligible}
+        targetPid={previewTarget.pid}
+        targetName={previewTarget.name}
+        onClose={() => setPreviewOpen(false)}
+        onSwitchToProcessMode={() => runtime.setSourceKind("process_loopback")}
+      />
 
       {/* Main Live Subtitle Stream or Restrained Idle Empty State */}
       {runtime.subtitles.length > 0 ? (

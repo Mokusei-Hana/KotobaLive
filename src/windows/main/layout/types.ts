@@ -186,9 +186,9 @@ export const FALLBACK_APP_CONFIG: AppConfig = {
     local_model: "kotoba-whisper-v2-q5_0",
     language: "ja",
     vad: {
-      threshold: 0.5,
-      min_speech_ms: 250,
-      min_silence_ms: 450,
+      threshold: 0.42,
+      min_speech_ms: 160,
+      min_silence_ms: 600,
       max_speech_ms: 15000,
     },
     deepgram: {
@@ -262,4 +262,8 @@ export const FALLBACK_APP_CONFIG: AppConfig = {
   scene_presets: DEFAULT_BUILTIN_SCENE_PRESETS.map(cloneScenePreset),
   active_scene_preset_id: "idol_live",
   minimize_to_tray: true,
+  model_mirror: "official",
+  custom_mirror_url: null,
+  proxy_mode: "system",
+  custom_proxy_url: null,
 };

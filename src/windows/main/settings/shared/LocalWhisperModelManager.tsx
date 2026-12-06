@@ -5,8 +5,12 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Globe,
   HardDriveDownload,
   RefreshCw,
+  RotateCw,
+  Save,
+  Shield,
   Trash2,
   X,
 } from "lucide-react";
@@ -17,6 +21,8 @@ import {
   type LocalComputeBackend,
   type LocalModelInfo,
   type ModelDownloadProgressEvent,
+  type ModelMirrorMode,
+  type ProxyMode,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
@@ -39,6 +45,18 @@ const BACKEND_OPTIONS = [
   { value: "cuda", label: "NVIDIA CUDA" },
   { value: "vulkan", label: "Vulkan GPU" },
   { value: "cpu", label: "纯 CPU 推理" },
+];
+
+const MIRROR_OPTIONS: readonly { value: ModelMirrorMode; label: string }[] = [
+  { value: "official", label: "官方" },
+  { value: "hf_mirror", label: "HF-Mirror" },
+  { value: "custom", label: "自定义" },
+];
+
+const PROXY_OPTIONS: readonly { value: ProxyMode; label: string }[] = [
+  { value: "system", label: "跟随系统" },
+  { value: "none", label: "直连" },
+  { value: "custom", label: "自定义" },
 ];
 
 const TIER_LABELS: Record<string, string> = {
@@ -76,6 +94,12 @@ export function LocalWhisperModelManager({
   const [downloads, setDownloads] = useState<
     Record<string, ModelDownloadProgressEvent>
   >({});
+  const [failedDownloads, setFailedDownloads] = useState<Record<string, string>>(
+    {},
+  );
+  const [switchingMirrorModelId, setSwitchingMirrorModelId] = useState<
+    string | null
+  >(null);
   const [deleteTarget, setDeleteTarget] = useState<LocalModelInfo | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -83,6 +107,24 @@ export function LocalWhisperModelManager({
   const [importPath, setImportPath] = useState("");
   const [importName, setImportName] = useState("");
   const [importing, setImporting] = useState(false);
+
+  const currentMirror: ModelMirrorMode = config.model_mirror ?? "official";
+  const currentProxyMode: ProxyMode = config.proxy_mode ?? "system";
+  const [customMirrorDraft, setCustomMirrorDraft] = useState(
+    config.custom_mirror_url ?? "",
+  );
+  const [customProxyDraft, setCustomProxyDraft] = useState(
+    config.custom_proxy_url ?? "",
+  );
+  const [savingNetwork, setSavingNetwork] = useState(false);
+
+  useEffect(() => {
+    setCustomMirrorDraft(config.custom_mirror_url ?? "");
+  }, [config.custom_mirror_url]);
+
+  useEffect(() => {
+    setCustomProxyDraft(config.custom_proxy_url ?? "");
+  }, [config.custom_proxy_url]);
 
   const refreshAll = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -139,12 +181,20 @@ export function LocalWhisperModelManager({
         });
 
         if (ev.status === "completed") {
+          setFailedDownloads((prev) => {
+            if (!(ev.model_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[ev.model_id];
+            return next;
+          });
           void refreshAll();
           onNotice("模型下载并校验完成，可直接选用");
         } else if (ev.status === "cancelled") {
           onNotice("已取消模型下载");
         } else if (ev.status === "failed") {
-          onNotice(null, ev.error || "模型下载失败，请检查网络或尝试手动导入");
+          const reason = ev.error || "模型下载失败，请切换镜像源或检查代理设置";
+          setFailedDownloads((prev) => ({ ...prev, [ev.model_id]: reason }));
+          onNotice(null, reason);
         }
       })
       .catch(() => () => {});
@@ -197,11 +247,96 @@ export function LocalWhisperModelManager({
     }
   };
 
+  const handleMirrorChange = async (mirror: ModelMirrorMode) => {
+    if (mirror === currentMirror) return;
+    setSavingNetwork(true);
+    try {
+      await onSaveConfig({
+        ...config,
+        model_mirror: mirror,
+      });
+      const label =
+        mirror === "hf_mirror"
+          ? "HF-Mirror（国内镜像）"
+          : mirror === "custom"
+            ? "自定义镜像"
+            : "Hugging Face 官方源";
+      onNotice(`模型下载源已切换为「${label}」`);
+    } catch (err) {
+      onNotice(null, `保存下载源失败：${parseAppError(err).message}`);
+    } finally {
+      setSavingNetwork(false);
+    }
+  };
+
+  const handleProxyModeChange = async (proxyMode: ProxyMode) => {
+    if (proxyMode === currentProxyMode) return;
+    setSavingNetwork(true);
+    try {
+      await onSaveConfig({
+        ...config,
+        proxy_mode: proxyMode,
+      });
+      const label =
+        proxyMode === "system"
+          ? "跟随系统代理"
+          : proxyMode === "none"
+            ? "直连（不使用代理）"
+            : "自定义代理";
+      onNotice(`下载代理模式已切换为「${label}」`);
+    } catch (err) {
+      onNotice(null, `保存代理模式失败：${parseAppError(err).message}`);
+    } finally {
+      setSavingNetwork(false);
+    }
+  };
+
+  const handleSaveNetworkEndpoints = async () => {
+    const trimmedMirror = customMirrorDraft.trim();
+    const trimmedProxy = customProxyDraft.trim();
+    if (currentMirror === "custom" && !trimmedMirror) {
+      onNotice(null, "请填写自定义镜像前缀地址（例如 https://hf-mirror.com）");
+      return;
+    }
+    if (currentProxyMode === "custom" && !trimmedProxy) {
+      onNotice(
+        null,
+        "请填写自定义代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）",
+      );
+      return;
+    }
+    setSavingNetwork(true);
+    try {
+      await onSaveConfig({
+        ...config,
+        custom_mirror_url: trimmedMirror || null,
+        custom_proxy_url: trimmedProxy || null,
+      });
+      onNotice("已保存模型下载网络配置");
+    } catch (err) {
+      onNotice(null, `保存下载网络配置失败：${parseAppError(err).message}`);
+    } finally {
+      setSavingNetwork(false);
+    }
+  };
+
+  const isCustomNetworkDirty =
+    (currentMirror === "custom" &&
+      customMirrorDraft.trim() !== (config.custom_mirror_url ?? "").trim()) ||
+    (currentProxyMode === "custom" &&
+      customProxyDraft.trim() !== (config.custom_proxy_url ?? "").trim());
+
   const handleStartDownload = async (model: LocalModelInfo) => {
     if (!isTauriRuntime()) {
       onNotice("浏览器预览模式下不执行真实模型下载");
       return;
     }
+    setFailedDownloads((prev) => {
+      if (!(model.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[model.id];
+      return next;
+    });
     setDownloads((prev) => ({
       ...prev,
       [model.id]: {
@@ -221,16 +356,50 @@ export function LocalWhisperModelManager({
         return next;
       });
       const parsed = parseAppError(err);
-      if (!parsed.message.toLowerCase().includes("cancel")) {
+      const isCancelled =
+        parsed.message.toLowerCase().includes("cancel") ||
+        parsed.message.includes("已取消");
+      if (!isCancelled) {
+        setFailedDownloads((prev) => ({ ...prev, [model.id]: parsed.message }));
         onNotice(null, `下载模型失败：${parsed.message}`);
       }
+    }
+  };
+
+  const handleSwitchMirrorAndResume = async (
+    model: LocalModelInfo,
+    targetMirror: ModelMirrorMode,
+  ) => {
+    if (!isTauriRuntime()) return;
+    setSwitchingMirrorModelId(model.id);
+    try {
+      const wasDownloading = Boolean(downloads[model.id]);
+      if (targetMirror !== currentMirror) {
+        await onSaveConfig({
+          ...config,
+          model_mirror: targetMirror,
+        });
+      }
+      if (wasDownloading) {
+        await ipc.asrCancelDownload(model.id, true);
+        // Wait briefly for backend ActiveDownloadGuard to release before resuming `.part`.
+        await new Promise((resolve) => window.setTimeout(resolve, 260));
+      }
+      const targetLabel =
+        targetMirror === "hf_mirror" ? "HF-Mirror 国内镜像" : "Hugging Face 官方源";
+      onNotice(`已切换至${targetLabel}并尝试断点续传…`);
+      void handleStartDownload(model);
+    } catch (err) {
+      onNotice(null, `切换下载源续传失败：${parseAppError(err).message}`);
+    } finally {
+      setSwitchingMirrorModelId(null);
     }
   };
 
   const handleCancelDownload = async (modelId: string) => {
     if (!isTauriRuntime()) return;
     try {
-      await ipc.asrCancelDownload(modelId);
+      await ipc.asrCancelDownload(modelId, false);
     } catch (err) {
       onNotice(null, `取消下载失败：${parseAppError(err).message}`);
     }
@@ -405,6 +574,123 @@ export function LocalWhisperModelManager({
         </div>
       )}
 
+      {/* Download Mirror & Proxy Compact Control Bar (Synced across Onboarding & Settings) */}
+      <div className="flex flex-col gap-2.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+              <Globe className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+              下载源
+            </span>
+            <div
+              role="group"
+              aria-label="模型下载镜像源"
+              className="inline-flex items-center rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
+            >
+              {MIRROR_OPTIONS.map((opt) => {
+                const active = currentMirror === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={savingNetwork}
+                    aria-pressed={active}
+                    onClick={() => void handleMirrorChange(opt.value)}
+                    className={`rounded-[6px] px-2 py-1 text-[11.5px] transition-colors duration-[130ms] cursor-pointer ${
+                      active
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+              <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+              代理
+            </span>
+            <div
+              role="group"
+              aria-label="模型下载代理设置"
+              className="inline-flex items-center rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
+            >
+              {PROXY_OPTIONS.map((opt) => {
+                const active = currentProxyMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={savingNetwork}
+                    aria-pressed={active}
+                    onClick={() => void handleProxyModeChange(opt.value)}
+                    className={`rounded-[6px] px-2 py-1 text-[11.5px] transition-colors duration-[130ms] cursor-pointer ${
+                      active
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {(currentMirror === "custom" || currentProxyMode === "custom") && (
+          <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] pt-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {currentMirror === "custom" && (
+                <Input
+                  aria-label="自定义镜像前缀地址"
+                  placeholder="自定义镜像前缀，如 https://hf-mirror.com"
+                  value={customMirrorDraft}
+                  onChange={(e) => setCustomMirrorDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      void handleSaveNetworkEndpoints();
+                    }
+                  }}
+                />
+              )}
+              {currentProxyMode === "custom" && (
+                <Input
+                  aria-label="自定义代理地址"
+                  placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
+                  value={customProxyDraft}
+                  onChange={(e) => setCustomProxyDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      void handleSaveNetworkEndpoints();
+                    }
+                  }}
+                />
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-muted)]">
+                支持 HTTP / HTTPS / SOCKS5 代理；切换下载源后再次点击下载自动断点续传
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={savingNetwork}
+                disabled={!isCustomNetworkDirty}
+                leftIcon={<Save className="h-3 w-3" strokeWidth={1.5} />}
+                onClick={() => void handleSaveNetworkEndpoints()}
+              >
+                应用网络设置
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Model List — Flat Hairline Rows */}
       <div className="overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2">
@@ -512,14 +798,38 @@ export function LocalWhisperModelManager({
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isDownloading ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        leftIcon={<X className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                        onClick={() => void handleCancelDownload(model.id)}
-                      >
-                        取消
-                      </Button>
+                      <>
+                        {currentMirror !== "custom" && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={switchingMirrorModelId === model.id}
+                            leftIcon={
+                              <RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            }
+                            onClick={() =>
+                              void handleSwitchMirrorAndResume(
+                                model,
+                                currentMirror === "hf_mirror"
+                                  ? "official"
+                                  : "hf_mirror",
+                              )
+                            }
+                          >
+                            {currentMirror === "hf_mirror"
+                              ? "切官方续传"
+                              : "切镜像续传"}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          leftIcon={<X className="h-3.5 w-3.5" strokeWidth={1.5} />}
+                          onClick={() => void handleCancelDownload(model.id)}
+                        >
+                          取消
+                        </Button>
+                      </>
                     ) : model.downloaded ? (
                       <>
                         {!isSelected && (
@@ -583,6 +893,35 @@ export function LocalWhisperModelManager({
                         className="h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-200"
                         style={{ width: `${Math.max(4, pct)}%` }}
                       />
+                    </div>
+                  </div>
+                )}
+
+                {!isDownloading && !model.downloaded && failedDownloads[model.id] && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-danger)_28%,transparent)] bg-[color-mix(in_srgb,var(--status-danger)_6%,transparent)] px-2.5 py-1.5 text-[11.5px]">
+                    <span className="min-w-0 flex-1 truncate text-[var(--status-danger)]">
+                      下载受阻：{failedDownloads[model.id]}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {currentMirror !== "hf_mirror" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          loading={switchingMirrorModelId === model.id}
+                          onClick={() =>
+                            void handleSwitchMirrorAndResume(model, "hf_mirror")
+                          }
+                        >
+                          切换 HF-Mirror 续传
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void handleStartDownload(model)}
+                      >
+                        重试续传
+                      </Button>
                     </div>
                   </div>
                 )}

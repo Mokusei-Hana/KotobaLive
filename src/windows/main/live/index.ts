@@ -16,3 +16,7 @@ export {
   ProcessLoopbackFallbackDialog,
   type ProcessLoopbackFallbackDialogProps,
 } from "./ProcessLoopbackFallbackDialog";
+export {
+  TargetWindowPreview,
+  type TargetWindowPreviewProps,
+} from "./TargetWindowPreview";

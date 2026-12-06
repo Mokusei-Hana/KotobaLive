@@ -115,9 +115,9 @@ pub struct VadSettings {
 impl Default for VadSettings {
     fn default() -> Self {
         Self {
-            threshold: 0.5,
-            min_speech_ms: 250,
-            min_silence_ms: 450,
+            threshold: 0.42,
+            min_speech_ms: 160,
+            min_silence_ms: 600,
             max_speech_ms: 15_000,
         }
     }
@@ -582,6 +582,32 @@ impl Default for StorageSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelMirrorMode {
+    #[default]
+    Official,
+    HfMirror,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    #[default]
+    System,
+    None,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelDownloadNetworkConfig {
+    pub model_mirror: ModelMirrorMode,
+    pub custom_mirror_url: Option<String>,
+    pub proxy_mode: ProxyMode,
+    pub custom_proxy_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -599,6 +625,25 @@ pub struct AppConfig {
     pub active_scene_preset_id: String,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub model_mirror: ModelMirrorMode,
+    #[serde(default)]
+    pub custom_mirror_url: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
+    pub custom_proxy_url: Option<String>,
+}
+
+impl AppConfig {
+    pub fn download_network_config(&self) -> ModelDownloadNetworkConfig {
+        ModelDownloadNetworkConfig {
+            model_mirror: self.model_mirror,
+            custom_mirror_url: self.custom_mirror_url.clone(),
+            proxy_mode: self.proxy_mode,
+            custom_proxy_url: self.custom_proxy_url.clone(),
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -614,6 +659,10 @@ impl Default for AppConfig {
             scene_presets: default_scene_presets(),
             active_scene_preset_id: default_active_scene_preset_id(),
             minimize_to_tray: true,
+            model_mirror: ModelMirrorMode::default(),
+            custom_mirror_url: None,
+            proxy_mode: ProxyMode::default(),
+            custom_proxy_url: None,
         }
     }
 }
@@ -818,5 +867,35 @@ mod tests {
         );
         assert_eq!(parsed.asr.openai_compat.model, "whisper-large-v3-turbo");
         assert_eq!(parsed.asr.openai_compat.timeout_ms, 12_000);
+        assert_eq!(parsed.model_mirror, ModelMirrorMode::Official);
+        assert_eq!(parsed.custom_mirror_url, None);
+        assert_eq!(parsed.proxy_mode, ProxyMode::System);
+        assert_eq!(parsed.custom_proxy_url, None);
+    }
+
+    #[test]
+    fn model_download_network_settings_roundtrip_and_default_compat() {
+        let dir = tempdir().expect("create temp dir");
+        let cfg_path = dir.path().join("config.json");
+
+        let legacy_json = r#"{"theme": "light"}"#;
+        fs::write(&cfg_path, legacy_json).expect("write legacy config");
+
+        let store = ConfigStore::load_or_init(cfg_path.clone()).expect("load legacy");
+        let mut cfg = store.get().expect("read config");
+        assert_eq!(cfg.model_mirror, ModelMirrorMode::Official);
+        assert_eq!(cfg.proxy_mode, ProxyMode::System);
+        assert!(cfg.custom_mirror_url.is_none());
+        assert!(cfg.custom_proxy_url.is_none());
+
+        cfg.model_mirror = ModelMirrorMode::Custom;
+        cfg.custom_mirror_url = Some("https://mirror.example.com".to_string());
+        cfg.proxy_mode = ProxyMode::Custom;
+        cfg.custom_proxy_url = Some("socks5://127.0.0.1:10808".to_string());
+        store.update(cfg.clone()).expect("persist");
+
+        let reloaded = ConfigStore::load_or_init(cfg_path).expect("reload");
+        let loaded = reloaded.get().expect("get reloaded");
+        assert_eq!(loaded, cfg);
     }
 }

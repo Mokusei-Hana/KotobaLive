@@ -5,6 +5,12 @@
    ========================================================================== */
 
 @theme {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
+    "Microsoft YaHei UI", "Yu Gothic UI", "Noto Sans JP", "Hiragino Sans",
+    system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular,
+    Consolas, "Microsoft YaHei UI", monospace;
+
   --color-window: var(--bg-window);
   --color-surface: var(--bg-surface);
   --color-subtle: var(--bg-subtle);
@@ -36,12 +42,14 @@
 }
 
 :root {
-  --font-sans: "Inter", "Segoe UI Variable Text", "Hiragino Sans", "Yu Gothic UI",
-    "Meiryo", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-  --font-jp: "Hiragino Sans", "Yu Gothic UI", "BIZ UDPGothic", "Meiryo",
-    "Microsoft YaHei UI", sans-serif;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
+    "Microsoft YaHei UI", "Yu Gothic UI", "Noto Sans JP", "Hiragino Sans",
+    system-ui, -apple-system, sans-serif;
+  --font-jp: "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
+    "Yu Gothic UI", "Noto Sans JP", "Hiragino Sans", "BIZ UDPGothic", "Meiryo",
+    "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular,
-    Consolas, monospace;
+    Consolas, "Microsoft YaHei UI", monospace;
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-fast: 130ms;
@@ -124,12 +132,36 @@
   color-scheme: dark;
 }
 
-html,
-body {
-  font-family: var(--font-sans);
-  color: var(--text-primary);
-  background-color: var(--bg-window);
-  -webkit-font-smoothing: antialiased;
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    background-color: var(--bg-window);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  optgroup,
+  option {
+    font-family: inherit;
+  }
+
+  time,
+  input[type="number"] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-mono);
+  }
 }
 
 html.overlay-window,
@@ -152,7 +184,7 @@ html.overlay-window body {
 }
 
 .kl-font-jp {
-  font-family: var(--font-jp);
+  font-family: var(--kl-font-jp-override, var(--font-jp));
 }
 
 .kl-font-mono {

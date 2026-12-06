@@ -36,7 +36,7 @@ const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(15);
 const CLOSE_STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(600);
 const SILENCE_PEAK_THRESHOLD: f32 = 1e-4;
-const PRE_ROLL_CHUNKS: usize = 5; // ~160ms at 32ms/chunk
+const PRE_ROLL_CHUNKS: usize = 10; // ~320ms at 32ms/chunk to prevent clipping initial syllables
 
 const KEEPALIVE_FRAME: &str = r#"{"type":"KeepAlive"}"#;
 const CLOSE_STREAM_FRAME: &str = r#"{"type":"CloseStream"}"#;

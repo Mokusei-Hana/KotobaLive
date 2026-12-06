@@ -43,9 +43,9 @@ export const DEFAULT_SHORTCUTS: ShortcutSettings = {
 };
 
 export const DEFAULT_VAD_SETTINGS: VadSettings = {
-  threshold: 0.5,
-  min_speech_ms: 250,
-  min_silence_ms: 450,
+  threshold: 0.42,
+  min_speech_ms: 160,
+  min_silence_ms: 600,
   max_speech_ms: 15000,
 };
 

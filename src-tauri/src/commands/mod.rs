@@ -339,6 +339,20 @@ pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRunt
 }
 
 #[tauri::command]
+pub async fn preview_capture_window(
+    pid: u32,
+    max_width: Option<u32>,
+) -> AppResult<tauri::ipc::Response> {
+    let width = max_width.unwrap_or(480);
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        crate::preview::capture_process_window_preview(pid, width)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?;
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+#[tauri::command]
 pub async fn asr_list_local_models(state: State<'_, AppState>) -> AppResult<Vec<LocalModelInfo>> {
     let asr = state.asr.clone();
     tauri::async_runtime::spawn_blocking(move || asr.list_local_models())
@@ -355,8 +369,14 @@ pub async fn asr_download_model(
 }
 
 #[tauri::command]
-pub async fn asr_cancel_download(state: State<'_, AppState>, model_id: String) -> AppResult<bool> {
-    state.asr.cancel_download(&model_id)
+pub async fn asr_cancel_download(
+    state: State<'_, AppState>,
+    model_id: String,
+    keep_partial: Option<bool>,
+) -> AppResult<bool> {
+    state
+        .asr
+        .cancel_download_with_options(&model_id, keep_partial.unwrap_or(false))
 }
 
 #[tauri::command]

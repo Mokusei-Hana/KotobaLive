@@ -10,11 +10,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::config::{ModelDownloadNetworkConfig, ModelMirrorMode, ProxyMode};
 use crate::error::{AppError, AppResult};
 
 const PROGRESS_THROTTLE_MS: u64 = 150;
 const PROGRESS_THROTTLE_BYTES: u64 = 256 * 1024;
 const CUSTOM_MODELS_MANIFEST: &str = "custom_models.json";
+const HF_OFFICIAL_ORIGIN: &str = "https://huggingface.co";
+const HF_MIRROR_ORIGIN: &str = "https://hf-mirror.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalModelInfo {
@@ -77,7 +80,7 @@ struct CustomModelRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownloadPhase {
     Running,
-    Cancelled,
+    Cancelled { remove_part: bool },
     Finalized,
 }
 
@@ -98,14 +101,14 @@ impl CancelSignal {
 
     /// Transitions `Running -> Cancelled` atomically. Returns `false` if already finalized
     /// or already cancelled so `cancel_download` can never return `true` for a completed file.
-    fn cancel(&self) -> bool {
+    fn cancel(&self, remove_part: bool) -> bool {
         let Ok(mut guard) = self.phase.lock() else {
             return false;
         };
         if *guard != DownloadPhase::Running {
             return false;
         }
-        *guard = DownloadPhase::Cancelled;
+        *guard = DownloadPhase::Cancelled { remove_part };
         let _ = self.tx.send(true);
         true
     }
@@ -113,7 +116,14 @@ impl CancelSignal {
     fn is_cancelled(&self) -> bool {
         self.phase
             .lock()
-            .map(|p| *p == DownloadPhase::Cancelled)
+            .map(|p| matches!(*p, DownloadPhase::Cancelled { .. }))
+            .unwrap_or(true)
+    }
+
+    fn should_remove_part_on_cancel(&self) -> bool {
+        self.phase
+            .lock()
+            .map(|p| matches!(*p, DownloadPhase::Cancelled { remove_part: true }))
             .unwrap_or(true)
     }
 
@@ -128,7 +138,7 @@ impl CancelSignal {
             .phase
             .lock()
             .map_err(|_| DownloadAttemptError::Failed("download state lock poisoned".to_string()))?;
-        if *guard == DownloadPhase::Cancelled {
+        if matches!(*guard, DownloadPhase::Cancelled { .. }) {
             return Err(DownloadAttemptError::Cancelled);
         }
         if final_path.exists() {
@@ -441,17 +451,38 @@ impl ModelManager {
     where
         F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
     {
+        self.download_model_with_network(
+            model_id,
+            &ModelDownloadNetworkConfig::default(),
+            on_progress,
+        )
+        .await
+    }
+
+    pub async fn download_model_with_network<F>(
+        &self,
+        model_id: &str,
+        network: &ModelDownloadNetworkConfig,
+        on_progress: F,
+    ) -> AppResult<LocalModelInfo>
+    where
+        F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
+    {
         let spec = preset_model_catalog()
             .iter()
             .find(|m| m.id == model_id)
             .ok_or_else(|| AppError::NotFound(format!("unknown preset model '{model_id}'")))?;
 
-        let urls = [spec.download_url, spec.mirror_url];
-        self.download_from_urls(
+        let resolved_urls = resolve_model_download_urls(spec, network)?;
+        let url_refs: Vec<&str> = resolved_urls.iter().map(String::as_str).collect();
+        let client = build_download_client(network)?;
+
+        self.download_from_urls_with_client(
+            &client,
             spec.id,
             spec.file_name,
             spec.expected_size_bytes,
-            &urls,
+            &url_refs,
             on_progress,
         )
         .await?;
@@ -464,6 +495,29 @@ impl ModelManager {
 
     pub async fn download_from_urls<F>(
         &self,
+        model_id: &str,
+        file_name: &str,
+        expected_size_bytes: u64,
+        urls: &[&str],
+        on_progress: F,
+    ) -> AppResult<PathBuf>
+    where
+        F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
+    {
+        self.download_from_urls_with_client(
+            &self.client,
+            model_id,
+            file_name,
+            expected_size_bytes,
+            urls,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn download_from_urls_with_client<F>(
+        &self,
+        client: &reqwest::Client,
         model_id: &str,
         file_name: &str,
         expected_size_bytes: u64,
@@ -518,10 +572,13 @@ impl ModelManager {
 
         for (idx, &url) in urls.iter().enumerate() {
             if cancel_signal.is_cancelled() {
-                let _ = fs::remove_file(&part_path);
+                if cancel_signal.should_remove_part_on_cancel() {
+                    let _ = fs::remove_file(&part_path);
+                }
+                let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                 on_progress(ModelDownloadProgressEvent {
                     model_id: model_id.to_string(),
-                    downloaded_bytes: 0,
+                    downloaded_bytes: remaining_bytes,
                     total_bytes: expected_size_bytes,
                     status: ModelDownloadStatus::Cancelled,
                     error: None,
@@ -531,6 +588,7 @@ impl ModelManager {
 
             let attempt = self
                 .stream_single_url(
+                    client,
                     model_id,
                     url,
                     &part_path,
@@ -543,14 +601,17 @@ impl ModelManager {
 
             match attempt {
                 Ok(path) => {
-                    info!(model_id, path = %path.display(), "Model download completed");
+                    info!(model_id, url, path = %path.display(), "Model download completed");
                     return Ok(path);
                 }
                 Err(DownloadAttemptError::Cancelled) => {
-                    let _ = fs::remove_file(&part_path);
+                    if cancel_signal.should_remove_part_on_cancel() {
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                     on_progress(ModelDownloadProgressEvent {
                         model_id: model_id.to_string(),
-                        downloaded_bytes: 0,
+                        downloaded_bytes: remaining_bytes,
                         total_bytes: expected_size_bytes,
                         status: ModelDownloadStatus::Cancelled,
                         error: None,
@@ -588,6 +649,7 @@ impl ModelManager {
     #[allow(clippy::too_many_arguments)]
     async fn stream_single_url<F>(
         &self,
+        client: &reqwest::Client,
         model_id: &str,
         url: &str,
         part_path: &Path,
@@ -624,7 +686,7 @@ impl ModelManager {
                 existing_bytes
             };
 
-            let mut req = self.client.get(url);
+            let mut req = client.get(url);
             if resume_offset > 0 {
                 req = req.header(RANGE, format!("bytes={resume_offset}-"));
             }
@@ -786,6 +848,14 @@ impl ModelManager {
     }
 
     pub fn cancel_download(&self, model_id: &str) -> AppResult<bool> {
+        self.cancel_download_with_options(model_id, false)
+    }
+
+    pub fn cancel_download_with_options(
+        &self,
+        model_id: &str,
+        keep_partial: bool,
+    ) -> AppResult<bool> {
         let signal = {
             let active = self
                 .active_downloads
@@ -794,8 +864,11 @@ impl ModelManager {
             active.get(model_id).cloned()
         };
         if let Some(signal) = signal {
-            if signal.cancel() {
-                info!(model_id, "Signalled model download cancellation");
+            if signal.cancel(!keep_partial) {
+                info!(
+                    model_id,
+                    keep_partial, "Signalled model download cancellation"
+                );
                 return Ok(true);
             }
         }
@@ -965,6 +1038,102 @@ impl ModelManager {
 enum DownloadAttemptError {
     Cancelled,
     Failed(String),
+}
+
+pub fn rewrite_hf_url(official_url: &str, mirror_base: &str) -> AppResult<String> {
+    let trimmed_base = mirror_base.trim().trim_end_matches('/');
+    if trimmed_base.is_empty() {
+        return Err(AppError::InvalidInput("自定义镜像地址不能为空".to_string()));
+    }
+    let parsed = url::Url::parse(trimmed_base).map_err(|err| {
+        AppError::InvalidInput(format!("自定义镜像地址无效（{trimmed_base}）: {err}"))
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput(
+            "自定义镜像地址必须以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+
+    let suffix = official_url
+        .strip_prefix(HF_OFFICIAL_ORIGIN)
+        .or_else(|| official_url.strip_prefix(HF_MIRROR_ORIGIN))
+        .unwrap_or(official_url);
+    if suffix.starts_with('/') {
+        Ok(format!("{trimmed_base}{suffix}"))
+    } else {
+        Ok(format!("{trimmed_base}/{suffix}"))
+    }
+}
+
+pub fn resolve_model_download_urls(
+    spec: &PresetModelSpec,
+    network: &ModelDownloadNetworkConfig,
+) -> AppResult<Vec<String>> {
+    match network.model_mirror {
+        ModelMirrorMode::Official => Ok(vec![
+            spec.download_url.to_string(),
+            spec.mirror_url.to_string(),
+        ]),
+        ModelMirrorMode::HfMirror => Ok(vec![
+            spec.mirror_url.to_string(),
+            spec.download_url.to_string(),
+        ]),
+        ModelMirrorMode::Custom => {
+            let custom_base = network
+                .custom_mirror_url
+                .as_deref()
+                .unwrap_or("")
+                .trim();
+            let rewritten = rewrite_hf_url(spec.download_url, custom_base)?;
+            Ok(vec![rewritten])
+        }
+    }
+}
+
+pub fn normalize_proxy_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("自定义代理地址不能为空".to_string()));
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|err| AppError::InvalidInput(format!("代理地址格式无效（{trimmed}）: {err}")))?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => Ok(candidate),
+        scheme => Err(AppError::InvalidInput(format!(
+            "不支持的代理协议 '{scheme}'，请使用 http://、https://、socks5:// 或 socks5h://"
+        ))),
+    }
+}
+
+pub fn build_download_client(network: &ModelDownloadNetworkConfig) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .user_agent(format!("KotobaLive/{}", env!("CARGO_PKG_VERSION")));
+
+    match network.proxy_mode {
+        ProxyMode::System => {
+            // reqwest's `system-proxy` feature automatically reads env vars & Windows WinINET proxy.
+        }
+        ProxyMode::None => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            let proxy_url = normalize_proxy_url(network.custom_proxy_url.as_deref().unwrap_or(""))?;
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| AppError::InvalidInput(format!("无效代理配置: {err}")))?;
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|err| AppError::Asr(format!("failed to create HTTP client: {err}")))
 }
 
 fn sanitize_slug(input: &str) -> String {
@@ -1214,5 +1383,77 @@ mod tests {
         drop(rt);
         server2.join().unwrap();
         assert_eq!(fs::metadata(&ok_path).unwrap().len(), 256);
+    }
+
+    #[test]
+    fn resolves_mirror_urls_and_validates_proxy_settings() {
+        let spec = &preset_model_catalog()[0];
+
+        let official_urls = resolve_model_download_urls(
+            spec,
+            &ModelDownloadNetworkConfig {
+                model_mirror: ModelMirrorMode::Official,
+                ..Default::default()
+            },
+        )
+        .expect("official urls");
+        assert_eq!(official_urls, vec![spec.download_url, spec.mirror_url]);
+
+        let mirror_urls = resolve_model_download_urls(
+            spec,
+            &ModelDownloadNetworkConfig {
+                model_mirror: ModelMirrorMode::HfMirror,
+                ..Default::default()
+            },
+        )
+        .expect("hf_mirror urls");
+        assert_eq!(mirror_urls, vec![spec.mirror_url, spec.download_url]);
+
+        let custom_urls = resolve_model_download_urls(
+            spec,
+            &ModelDownloadNetworkConfig {
+                model_mirror: ModelMirrorMode::Custom,
+                custom_mirror_url: Some("https://mirror.example.org/hf/".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("custom urls");
+        assert_eq!(
+            custom_urls,
+            vec![
+                "https://mirror.example.org/hf/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin"
+            ]
+        );
+
+        assert!(resolve_model_download_urls(
+            spec,
+            &ModelDownloadNetworkConfig {
+                model_mirror: ModelMirrorMode::Custom,
+                custom_mirror_url: Some("ftp://bad.example.com".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:10808").unwrap(),
+            "socks5://127.0.0.1:10808"
+        );
+        assert!(normalize_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(build_download_client(&ModelDownloadNetworkConfig {
+            proxy_mode: ProxyMode::None,
+            ..Default::default()
+        })
+        .is_ok());
+        assert!(build_download_client(&ModelDownloadNetworkConfig {
+            proxy_mode: ProxyMode::Custom,
+            custom_proxy_url: Some("socks5h://127.0.0.1:10808".to_string()),
+            ..Default::default()
+        })
+        .is_ok());
     }
 }

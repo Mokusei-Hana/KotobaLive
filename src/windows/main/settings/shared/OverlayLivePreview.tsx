@@ -50,11 +50,12 @@ export function OverlayLivePreview({
       (overlay.show_furigana ? effectiveRubySize + 5 : 4),
   );
 
-  const resolvedFontFamily = overlay.font_family?.trim()
-    ? `${overlay.font_family.trim()}, var(--font-jp)`
+  const customFontFamily = overlay.font_family?.trim() || "";
+  const resolvedFontFamily = customFontFamily
+    ? `${customFontFamily}, var(--font-jp)`
     : undefined;
-  const resolvedTranslationFamily = overlay.font_family?.trim()
-    ? `${overlay.font_family.trim()}, var(--font-sans)`
+  const resolvedTranslationFamily = customFontFamily
+    ? `${customFontFamily}, var(--font-sans)`
     : undefined;
 
   const stageStyle: CSSProperties =
@@ -160,6 +161,9 @@ export function OverlayLivePreview({
                       color: overlay.original_color ?? "#F6F8FD",
                       fontFamily: resolvedFontFamily,
                       minHeight: `${originalLineMinHeight}px`,
+                      ...(resolvedFontFamily
+                        ? { ["--kl-font-jp-override" as string]: resolvedFontFamily }
+                        : {}),
                     }}
                     className="kl-overlay-ruby kl-overlay-text-shadow flex items-baseline break-words font-medium"
                   >
