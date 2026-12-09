@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { BookOpen, History, Layers } from "lucide-react";
 import { SegmentedTabs } from "@/design-system";
-import { type AppConfig, type VocabStats, ipc } from "@/lib/ipc";
+import type { AppConfig } from "@/lib/ipc";
+import { useAppStore } from "@/stores/appStore";
 import { FlashcardReviewView } from "./FlashcardReviewView";
 import { HistoryView } from "./HistoryView";
 import { VocabView } from "./VocabView";
-import { isTauriRuntime, useAudioClipPlayer } from "./reviewUtils";
+import { useAudioClipPlayer } from "./reviewUtils";
 
 export type ReviewSubTab = "history" | "vocab" | "flashcards";
 
@@ -30,38 +31,34 @@ export function ReviewCenterView({
   onPickSavePath,
 }: ReviewCenterViewProps) {
   const [subTab, setSubTab] = useState<ReviewSubTab>("history");
-  const [vocabStats, setVocabStats] = useState<VocabStats | null>(null);
+  const vocabStats = useAppStore((s) => s.vocabStats);
+  const applyVocabStats = useAppStore((s) => s.applyVocabStats);
+  const refreshVocabStatsStore = useAppStore((s) => s.refreshVocabStats);
+  const invalidateVocabStats = useAppStore((s) => s.invalidateVocabStats);
   const audioPlayer = useAudioClipPlayer(onNotice);
-
-  const applyVocabStats = useCallback(
-    (stats: VocabStats) => {
-      setVocabStats(stats);
-      onDueReviewCountChange?.(stats.due_count);
-    },
-    [onDueReviewCountChange],
-  );
+  const { stop: stopAudio } = audioPlayer;
 
   const refreshVocabStats = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const stats = await ipc.vocabGetStats();
-      applyVocabStats(stats);
-    } catch {
-      // Non-blocking stats refresh; ignore transient startup errors.
-    }
-  }, [applyVocabStats]);
+    await refreshVocabStatsStore();
+  }, [refreshVocabStatsStore]);
 
   useEffect(() => {
     void refreshVocabStats();
   }, [refreshVocabStats]);
 
+  useEffect(() => {
+    if (vocabStats) {
+      onDueReviewCountChange?.(vocabStats.due_count);
+    }
+  }, [onDueReviewCountChange, vocabStats]);
+
   const handleTabChange = useCallback(
     (nextTab: ReviewSubTab) => {
       if (nextTab === subTab) return;
-      void audioPlayer.stop();
+      void stopAudio();
       setSubTab(nextTab);
     },
-    [audioPlayer, subTab],
+    [stopAudio, subTab],
   );
 
   const dueCount = vocabStats?.due_count ?? 0;
@@ -132,6 +129,7 @@ export function ReviewCenterView({
         <FlashcardReviewView
           audioPlayer={audioPlayer}
           onStatsUpdated={applyVocabStats}
+          onStatsInvalidated={invalidateVocabStats}
           onSwitchTab={(tab) => handleTabChange(tab)}
           onNotice={onNotice}
         />

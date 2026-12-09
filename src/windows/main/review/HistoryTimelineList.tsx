@@ -144,6 +144,7 @@ export function HistoryTimelineList({
 }: HistoryTimelineListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const consumedJumpSeqRef = useRef<number | null>(null);
   const [measureVersion, setMeasureVersion] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(480);
@@ -201,13 +202,15 @@ export function HistoryTimelineList({
     };
   }, [measureVersion, utterances]);
 
-  // Jump-to-utterance handler for search hit navigation.
+  // Jump-to-utterance handler for search hit navigation (consume each request once).
   useEffect(() => {
     if (!jumpRequest) return;
+    if (consumedJumpSeqRef.current === jumpRequest.seq) return;
     const idx = utterances.findIndex((u) => u.id === jumpRequest.utteranceId);
     if (idx === -1) return;
     const el = scrollRef.current;
     if (!el) return;
+    consumedJumpSeqRef.current = jumpRequest.seq;
     const rowTop = layout.offsets[idx] ?? 0;
     const targetScrollTop = Math.max(0, rowTop - Math.floor(viewportHeight * 0.25));
     el.scrollTo({ top: targetScrollTop, behavior: "smooth" });

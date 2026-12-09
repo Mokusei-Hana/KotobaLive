@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Plug, Send } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle2, Plug, RotateCw, Send } from "lucide-react";
 import {
   Badge,
   Button,
@@ -12,6 +12,7 @@ import {
 import {
   type AnkiConnectInfo,
   type AnkiFieldMapping,
+  type AnkiPushItemResult,
   type AnkiPushResult,
   ipc,
   parseAppError,
@@ -48,6 +49,46 @@ const MAPPING_SLOTS: ReadonlyArray<{
   { key: "audio", label: "原句音频 [sound]" },
 ];
 
+function mergeRetryPushResults(
+  previous: AnkiPushResult,
+  retry: AnkiPushResult,
+): AnkiPushResult {
+  const retryById = new Map<string, AnkiPushItemResult>();
+  for (const r of retry.results) {
+    retryById.set(r.vocab_id, r);
+  }
+  const seen = new Set<string>();
+  const mergedResults: AnkiPushItemResult[] = [];
+  for (const prevItem of previous.results) {
+    seen.add(prevItem.vocab_id);
+    mergedResults.push(retryById.get(prevItem.vocab_id) ?? prevItem);
+  }
+  for (const retryItem of retry.results) {
+    if (!seen.has(retryItem.vocab_id)) {
+      mergedResults.push(retryItem);
+    }
+  }
+
+  let pushed_count = 0;
+  let skipped_count = 0;
+  let failed_count = 0;
+  for (const r of mergedResults) {
+    if (r.error) {
+      failed_count += 1;
+    } else if (r.skipped) {
+      skipped_count += 1;
+    } else {
+      pushed_count += 1;
+    }
+  }
+  return {
+    pushed_count,
+    skipped_count,
+    failed_count,
+    results: mergedResults,
+  };
+}
+
 export function AnkiConnectDialog({
   open,
   targetVocabIds,
@@ -67,10 +108,31 @@ export function AnkiConnectDialog({
   const [connError, setConnError] = useState<string | null>(null);
   const [pushResult, setPushResult] = useState<AnkiPushResult | null>(null);
 
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const connSeqRef = useRef(0);
+  const fieldsSeqRef = useRef(0);
+  const pushInstanceSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      connSeqRef.current += 1;
+      fieldsSeqRef.current += 1;
+      pushInstanceSeqRef.current += 1;
+    };
+  }, []);
+
   const updateSettings = useCallback(
     (updater: (prev: StoredAnkiSettings) => StoredAnkiSettings) => {
       setSettings((prev) => {
         const next = updater(prev);
+        settingsRef.current = next;
         saveAnkiSettings(next);
         return next;
       });
@@ -79,24 +141,57 @@ export function AnkiConnectDialog({
   );
 
   const fetchModelFields = useCallback(
-    async (endpoint: string, modelName: string) => {
+    async (endpoint: string, modelName: string, expectedConnSeq?: number) => {
+      const seq = ++fieldsSeqRef.current;
       if (!modelName.trim() || !isTauriRuntime()) {
         setModelFields([]);
+        setLoadingFields(false);
         return;
       }
       setLoadingFields(true);
       try {
         const fields = await ipc.ankiGetModelFields(modelName, endpoint);
+        if (
+          !mountedRef.current ||
+          !openRef.current ||
+          fieldsSeqRef.current !== seq ||
+          (expectedConnSeq !== undefined && connSeqRef.current !== expectedConnSeq)
+        ) {
+          return;
+        }
         setModelFields(fields);
-        updateSettings((prev) => ({
-          ...prev,
-          fieldMapping: inferAnkiFieldMapping(fields, prev.fieldMapping),
-        }));
+        updateSettings((prev) => {
+          if (prev.modelName !== modelName) return prev;
+          const existing = prev.modelMappings?.[modelName];
+          const nextMapping = inferAnkiFieldMapping(
+            fields,
+            existing ?? prev.fieldMapping,
+            existing !== undefined,
+          );
+          return {
+            ...prev,
+            fieldMapping: nextMapping,
+            modelMappings: {
+              ...(prev.modelMappings ?? {}),
+              [modelName]: nextMapping,
+            },
+          };
+        });
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          !openRef.current ||
+          fieldsSeqRef.current !== seq ||
+          (expectedConnSeq !== undefined && connSeqRef.current !== expectedConnSeq)
+        ) {
+          return;
+        }
         setModelFields([]);
         setConnError(parseAppError(err).message);
       } finally {
-        setLoadingFields(false);
+        if (mountedRef.current && fieldsSeqRef.current === seq) {
+          setLoadingFields(false);
+        }
       }
     },
     [updateSettings],
@@ -107,20 +202,32 @@ export function AnkiConnectDialog({
       setConnError("浏览器预览模式无法直连本机 AnkiConnect。");
       return;
     }
+    const seq = ++connSeqRef.current;
+    fieldsSeqRef.current += 1;
+    setLoadingFields(false);
     setTesting(true);
     setConnError(null);
     setPushResult(null);
+    const endpointToTest = settingsRef.current.endpoint;
     try {
-      const info = await ipc.ankiTestConnection(settings.endpoint);
+      const info = await ipc.ankiTestConnection(endpointToTest);
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        connSeqRef.current !== seq
+      ) {
+        return;
+      }
       setConnInfo(info);
 
+      const latest = settingsRef.current;
       const nextDeck =
-        settings.deckName && info.decks.includes(settings.deckName)
-          ? settings.deckName
+        latest.deckName && info.decks.includes(latest.deckName)
+          ? latest.deckName
           : (info.decks[0] ?? "");
       const nextModel =
-        settings.modelName && info.models.includes(settings.modelName)
-          ? settings.modelName
+        latest.modelName && info.models.includes(latest.modelName)
+          ? latest.modelName
           : (info.models[0] ?? "");
 
       updateSettings((prev) => ({
@@ -128,34 +235,62 @@ export function AnkiConnectDialog({
         endpoint: info.endpoint,
         deckName: nextDeck,
         modelName: nextModel,
+        fieldMapping:
+          (nextModel ? prev.modelMappings?.[nextModel] : undefined) ??
+          prev.fieldMapping,
       }));
 
       if (nextModel) {
-        await fetchModelFields(info.endpoint, nextModel);
+        await fetchModelFields(info.endpoint, nextModel, seq);
+      } else {
+        setModelFields([]);
       }
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        connSeqRef.current !== seq
+      ) {
+        return;
+      }
       setConnInfo(null);
+      setModelFields([]);
       setConnError(parseAppError(err).message);
     } finally {
-      setTesting(false);
+      if (mountedRef.current && connSeqRef.current === seq) {
+        setTesting(false);
+      }
     }
-  }, [
-    fetchModelFields,
-    settings.deckName,
-    settings.endpoint,
-    settings.modelName,
-    updateSettings,
-  ]);
+  }, [fetchModelFields, updateSettings]);
 
   useEffect(() => {
-    if (!open) return;
+    pushInstanceSeqRef.current += 1;
+    if (!open) {
+      connSeqRef.current += 1;
+      fieldsSeqRef.current += 1;
+      setTesting(false);
+      setLoadingFields(false);
+      return;
+    }
     setPushResult(null);
     setConnError(null);
-    if (isTauriRuntime() && !connInfo) {
-      void handleTestConnection();
+    if (isTauriRuntime()) {
+      if (!connInfo) {
+        void handleTestConnection();
+      } else if (settingsRef.current.modelName && modelFields.length === 0) {
+        void fetchModelFields(
+          settingsRef.current.endpoint,
+          settingsRef.current.modelName,
+        );
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // Clear previous push summary if target batch changes.
+  useEffect(() => {
+    setPushResult(null);
+  }, [targetVocabIds]);
 
   const deckOptions = useMemo(() => {
     const names = connInfo?.decks ?? [];
@@ -185,67 +320,128 @@ export function AnkiConnectDialog({
     ];
   }, [modelFields]);
 
-  const handleModelChange = (nextModel: string) => {
-    updateSettings((prev) => ({ ...prev, modelName: nextModel }));
-    void fetchModelFields(settings.endpoint, nextModel);
-  };
-
-  const handleSlotChange = (key: keyof AnkiFieldMapping, value: string) => {
+  const handleEndpointChange = (nextEndpoint: string) => {
+    connSeqRef.current += 1;
+    fieldsSeqRef.current += 1;
+    setTesting(false);
+    setLoadingFields(false);
+    setConnInfo(null);
+    setModelFields([]);
+    setConnError(null);
+    setPushResult(null);
     updateSettings((prev) => ({
       ...prev,
-      fieldMapping: {
-        ...prev.fieldMapping,
-        [key]: value || null,
-      },
+      endpoint: nextEndpoint,
     }));
   };
 
-  const handlePush = async () => {
+  const handleModelChange = (nextModel: string) => {
+    fieldsSeqRef.current += 1;
+    setModelFields([]);
+    setConnError(null);
+    setPushResult(null);
+    updateSettings((prev) => ({
+      ...prev,
+      modelName: nextModel,
+      fieldMapping: prev.modelMappings?.[nextModel] ?? prev.fieldMapping,
+    }));
+    void fetchModelFields(settingsRef.current.endpoint, nextModel);
+  };
+
+  const handleSlotChange = (key: keyof AnkiFieldMapping, value: string) => {
+    updateSettings((prev) => {
+      const nextMapping: AnkiFieldMapping = {
+        ...prev.fieldMapping,
+        [key]: value || null,
+      };
+      const nextModelMappings = prev.modelName
+        ? { ...(prev.modelMappings ?? {}), [prev.modelName]: nextMapping }
+        : prev.modelMappings;
+      return {
+        ...prev,
+        fieldMapping: nextMapping,
+        modelMappings: nextModelMappings,
+      };
+    });
+  };
+
+  const failedItems = useMemo(
+    () => (pushResult?.results ?? []).filter((r) => Boolean(r.error)),
+    [pushResult],
+  );
+
+  // Only retry failed items that did NOT already create a note in Anki.
+  const retryFailedIds = useMemo(
+    () =>
+      failedItems
+        .filter((r) => r.anki_note_id === null)
+        .map((r) => r.vocab_id),
+    [failedItems],
+  );
+
+  const hasPartialFailure =
+    pushResult !== null &&
+    retryFailedIds.length > 0 &&
+    (pushResult.pushed_count > 0 || pushResult.skipped_count > 0);
+
+  const handlePush = async (idsToPush: string[], isRetry: boolean) => {
+    if (pushing || testing || loadingFields) return;
     if (!isTauriRuntime()) {
       onNotice(null, "浏览器预览模式无法推送至 Anki。");
       return;
     }
-    if (targetVocabIds.length === 0) {
+    if (idsToPush.length === 0) {
       onNotice(null, "当前没有可推送的生词条目。");
       return;
     }
-    if (!settings.deckName.trim() || !settings.modelName.trim()) {
+    const current = settingsRef.current;
+    if (!current.deckName.trim() || !current.modelName.trim()) {
       setConnError("请先测试连接并选择目标牌组与笔记模板。");
       return;
     }
 
+    const instanceSeq = pushInstanceSeqRef.current;
+    const prevResult = isRetry ? pushResult : null;
     setPushing(true);
     setConnError(null);
-    setPushResult(null);
+    if (!isRetry) {
+      setPushResult(null);
+    }
     try {
-      const result = await ipc.ankiPushVocab(targetVocabIds, {
-        endpoint: settings.endpoint.trim() || "http://127.0.0.1:8765",
-        deck_name: settings.deckName.trim(),
-        model_name: settings.modelName.trim(),
-        field_mapping: settings.fieldMapping,
-        extra_tags: parseTagsInput(settings.extraTags),
-        include_audio: settings.includeAudio,
-        allow_duplicate: settings.allowDuplicate,
+      const result = await ipc.ankiPushVocab(idsToPush, {
+        endpoint: current.endpoint.trim() || "http://127.0.0.1:8765",
+        deck_name: current.deckName.trim(),
+        model_name: current.modelName.trim(),
+        field_mapping: current.fieldMapping,
+        extra_tags: parseTagsInput(current.extraTags),
+        include_audio: current.includeAudio,
+        allow_duplicate: current.allowDuplicate,
       });
-      setPushResult(result);
+      const finalResult = prevResult
+        ? mergeRetryPushResults(prevResult, result)
+        : result;
+      if (mountedRef.current && pushInstanceSeqRef.current === instanceSeq) {
+        setPushResult(finalResult);
+      }
       await onPushed();
       onNotice(
-        `Anki 推送完成：成功 ${result.pushed_count} · 跳过 ${result.skipped_count} · 失败 ${result.failed_count}`,
-        result.failed_count > 0 && result.pushed_count === 0
+        `Anki 推送完成：成功 ${finalResult.pushed_count} · 跳过 ${finalResult.skipped_count} · 失败 ${finalResult.failed_count}`,
+        finalResult.failed_count > 0 && finalResult.pushed_count === 0
           ? "部分生词推送失败，请在弹窗查看详情。"
           : null,
       );
     } catch (err) {
-      setConnError(parseAppError(err).message);
+      if (mountedRef.current && pushInstanceSeqRef.current === instanceSeq) {
+        setConnError(parseAppError(err).message);
+      }
     } finally {
-      setPushing(false);
+      if (mountedRef.current && pushInstanceSeqRef.current === instanceSeq) {
+        setPushing(false);
+      }
     }
   };
 
-  const failedItems = useMemo(
-    () => (pushResult?.results ?? []).filter((r) => r.error),
-    [pushResult],
-  );
+  const busyConnection = testing || loadingFields;
 
   return (
     <Dialog
@@ -258,16 +454,31 @@ export function AnkiConnectDialog({
           <Button variant="ghost" size="sm" onClick={onClose} disabled={pushing}>
             关闭
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            loading={pushing}
-            disabled={targetVocabIds.length === 0}
-            leftIcon={<Send className="h-3.5 w-3.5" strokeWidth={1.5} />}
-            onClick={() => void handlePush()}
-          >
-            推送 {targetVocabIds.length} 条生词
-          </Button>
+          {retryFailedIds.length > 0 ? (
+            <Button
+              variant="primary"
+              size="sm"
+              loading={pushing}
+              disabled={busyConnection || pushing}
+              leftIcon={<RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              onClick={() => void handlePush(retryFailedIds, true)}
+            >
+              {hasPartialFailure
+                ? `仅重试失败项 (${retryFailedIds.length})`
+                : `重试失败项 (${retryFailedIds.length})`}
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              loading={pushing}
+              disabled={targetVocabIds.length === 0 || busyConnection || pushing}
+              leftIcon={<Send className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              onClick={() => void handlePush(targetVocabIds, false)}
+            >
+              推送 {targetVocabIds.length} 条生词
+            </Button>
+          )}
         </>
       }
     >
@@ -279,12 +490,8 @@ export function AnkiConnectDialog({
               <Input
                 label="AnkiConnect 地址"
                 value={settings.endpoint}
-                onChange={(e) =>
-                  updateSettings((prev) => ({
-                    ...prev,
-                    endpoint: e.target.value,
-                  }))
-                }
+                disabled={pushing}
+                onChange={(e) => handleEndpointChange(e.target.value)}
                 placeholder="http://127.0.0.1:8765"
                 className="kl-font-mono !text-xs"
               />
@@ -293,6 +500,7 @@ export function AnkiConnectDialog({
               variant="secondary"
               size="md"
               loading={testing}
+              disabled={pushing}
               leftIcon={<Plug className="h-3.5 w-3.5" strokeWidth={1.5} />}
               onClick={() => void handleTestConnection()}
             >
@@ -323,17 +531,20 @@ export function AnkiConnectDialog({
             <Select
               label="目标牌组"
               value={settings.deckName}
+              disabled={pushing}
               options={deckOptions}
-              onChange={(e) =>
+              onChange={(e) => {
+                setPushResult(null);
                 updateSettings((prev) => ({
                   ...prev,
                   deckName: e.target.value,
-                }))
-              }
+                }));
+              }}
             />
             <Select
               label="笔记模板"
               value={settings.modelName}
+              disabled={pushing}
               options={modelOptions}
               onChange={(e) => handleModelChange(e.target.value)}
             />
@@ -360,6 +571,7 @@ export function AnkiConnectDialog({
                   <Select
                     key={slot.key}
                     label={slot.label}
+                    disabled={pushing}
                     value={settings.fieldMapping[slot.key] ?? ""}
                     options={fieldSelectOptions}
                     onChange={(e) => handleSlotChange(slot.key, e.target.value)}
@@ -372,6 +584,7 @@ export function AnkiConnectDialog({
                   <Input
                     key={slot.key}
                     label={slot.label}
+                    disabled={pushing}
                     value={settings.fieldMapping[slot.key] ?? ""}
                     placeholder="模板字段名（可留空）"
                     onChange={(e) => handleSlotChange(slot.key, e.target.value)}
@@ -385,6 +598,7 @@ export function AnkiConnectDialog({
           <Input
             label="附加标签（空格或逗号分隔）"
             value={settings.extraTags}
+            disabled={pushing}
             onChange={(e) =>
               updateSettings((prev) => ({ ...prev, extraTags: e.target.value }))
             }
@@ -394,6 +608,7 @@ export function AnkiConnectDialog({
           <div className="flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5">
             <Switch
               checked={settings.includeAudio}
+              disabled={pushing}
               onChange={(checked) =>
                 updateSettings((prev) => ({ ...prev, includeAudio: checked }))
               }
@@ -403,6 +618,7 @@ export function AnkiConnectDialog({
             <div className="h-px bg-[var(--border-subtle)]" />
             <Switch
               checked={settings.allowDuplicate}
+              disabled={pushing}
               onChange={(checked) =>
                 updateSettings((prev) => ({ ...prev, allowDuplicate: checked }))
               }

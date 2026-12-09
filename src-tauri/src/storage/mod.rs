@@ -335,6 +335,10 @@ impl StorageService {
         repository::list_sessions(&self.db, limit, offset)
     }
 
+    pub fn get_session(&self, session_id: &str) -> AppResult<Option<SessionSummary>> {
+        repository::get_session(&self.db, session_id)
+    }
+
     pub fn get_session_utterances(
         &self,
         session_id: &str,

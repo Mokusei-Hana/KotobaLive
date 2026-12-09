@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   BookOpen,
@@ -69,6 +69,8 @@ export interface VocabViewProps {
   }) => Promise<string | null>;
 }
 
+const VOCAB_PAGE_SIZE = 100;
+
 const MASTERY_FILTER_OPTIONS: { value: MasteryFilterValue; label: string }[] = [
   { value: "all", label: "全部状态" },
   { value: "due", label: "今日待复习" },
@@ -91,6 +93,19 @@ function itemToDraft(item: VocabItem): VocabEditorDraft {
   };
 }
 
+function draftsEqual(a: VocabEditorDraft, b: VocabEditorDraft): boolean {
+  return (
+    a.lemma === b.lemma &&
+    a.reading === b.reading &&
+    a.pos === b.pos &&
+    a.meaning_summary === b.meaning_summary &&
+    a.ai_note === b.ai_note &&
+    a.example_sentence_ja === b.example_sentence_ja &&
+    a.example_translation === b.example_translation &&
+    a.tagsText === b.tagsText
+  );
+}
+
 export function VocabView({
   stats,
   appDataDir,
@@ -102,6 +117,8 @@ export function VocabView({
   const [items, setItems] = useState<VocabItem[]>([]);
   const [knownTags, setKnownTags] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
 
   // Filters
   const [query, setQuery] = useState("");
@@ -122,15 +139,43 @@ export function VocabView({
   const [deleteTarget, setDeleteTarget] = useState<VocabItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [ankiOpen, setAnkiOpen] = useState(false);
+  const [ankiModalTargetIds, setAnkiModalTargetIds] = useState<string[]>([]);
+  const [ankiModalDescription, setAnkiModalDescription] = useState("");
+  const [loadingAnkiIds, setLoadingAnkiIds] = useState(false);
   const [tsvOpen, setTsvOpen] = useState(false);
+
+  const mountedRef = useRef(true);
+  const listSeqRef = useRef(0);
+  const ankiPrepSeqRef = useRef(0);
+  const loadedOffsetRef = useRef(0);
+  const loadingRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const itemsRef = useRef<VocabItem[]>(items);
+  itemsRef.current = items;
+
+  const draftItemIdRef = useRef<string | null>(null);
+  const draftRevisionRef = useRef(0);
+  const draftRef = useRef<VocabEditorDraft | null>(draft);
+  draftRef.current = draft;
+  const syncedDraftRef = useRef<VocabEditorDraft | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listSeqRef.current += 1;
+      ankiPrepSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 200);
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const activeFilter: VocabListFilter = useMemo(() => {
-    const filter: VocabListFilter = { limit: 500, offset: 0 };
+  // Pure filter without pagination fields (passed cleanly to TSV export & Anki ID lookup).
+  const baseFilter: VocabListFilter = useMemo(() => {
+    const filter: VocabListFilter = {};
     if (debouncedQuery) filter.query = debouncedQuery;
     if (tagFilter) filter.tag = tagFilter;
     if (masteryFilter === "due") {
@@ -145,75 +190,170 @@ export function VocabView({
     debouncedQuery || tagFilter || masteryFilter !== "all",
   );
 
-  const loadVocabList = useCallback(async () => {
-    if (!isTauriRuntime()) return;
-    setLoading(true);
-    try {
-      const list = await ipc.vocabList(activeFilter);
-      setItems(list);
-      setKnownTags((prev) => {
-        const merged = new Set(prev);
-        for (const item of list) {
-          for (const t of item.tags) {
-            if (t.trim()) merged.add(t.trim());
+  const loadVocabList = useCallback(
+    async (mode: "reset" | "refresh" | "append" = "reset") => {
+      if (!isTauriRuntime()) return;
+
+      if (mode === "append") {
+        if (loadingRef.current || loadingMoreRef.current || !hasMore) return;
+        const seq = listSeqRef.current;
+        const offset = loadedOffsetRef.current;
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+        try {
+          const page = await ipc.vocabList({
+            ...baseFilter,
+            limit: VOCAB_PAGE_SIZE,
+            offset,
+          });
+          if (
+            !mountedRef.current ||
+            listSeqRef.current !== seq ||
+            offset !== loadedOffsetRef.current
+          ) {
+            return;
+          }
+          loadedOffsetRef.current = offset + page.length;
+          setHasMore(page.length >= VOCAB_PAGE_SIZE);
+          setItems((prev) => {
+            const seen = new Set(prev.map((i) => i.id));
+            const deduped = page.filter((i) => !seen.has(i.id));
+            return [...prev, ...deduped];
+          });
+        } catch (err) {
+          if (!mountedRef.current || listSeqRef.current !== seq) return;
+          onNotice(null, `加载更多生词失败：${parseAppError(err).message}`);
+        } finally {
+          if (mountedRef.current && listSeqRef.current === seq) {
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
           }
         }
-        return Array.from(merged).sort((a, b) => a.localeCompare(b));
-      });
-      setSelectedId((curr) => {
-        if (curr && list.some((i) => i.id === curr)) return curr;
-        return list[0]?.id ?? null;
-      });
-      // Keep only still-visible checked IDs
-      setCheckedIds((prev) => {
-        if (prev.size === 0) return prev;
-        const visibleIds = new Set(list.map((i) => i.id));
-        const next = new Set<string>();
-        prev.forEach((id) => {
-          if (visibleIds.has(id)) next.add(id);
-        });
-        return next;
-      });
-    } catch (err) {
-      onNotice(null, `加载生词本失败：${parseAppError(err).message}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeFilter, onNotice]);
+        return;
+      }
 
+      const seq = ++listSeqRef.current;
+      loadingRef.current = true;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+      setLoading(true);
+      const limit =
+        mode === "refresh"
+          ? Math.min(5000, Math.max(VOCAB_PAGE_SIZE, loadedOffsetRef.current))
+          : VOCAB_PAGE_SIZE;
+
+      try {
+        const [list, allTags] = await Promise.all([
+          ipc.vocabList({ ...baseFilter, limit, offset: 0 }),
+          ipc.vocabListTags().catch(() => null),
+        ]);
+        if (!mountedRef.current || listSeqRef.current !== seq) return;
+        loadedOffsetRef.current = list.length;
+        setHasMore(list.length >= limit);
+        setItems(list);
+        if (allTags !== null) {
+          setKnownTags(allTags);
+        } else {
+          setKnownTags((prev) => {
+            const merged = new Set(prev);
+            for (const item of list) {
+              for (const t of item.tags) {
+                if (t.trim()) merged.add(t.trim());
+              }
+            }
+            return Array.from(merged).sort((a, b) => a.localeCompare(b));
+          });
+        }
+        setSelectedId((curr) => {
+          if (curr && list.some((i) => i.id === curr)) return curr;
+          return list[0]?.id ?? null;
+        });
+        // Keep only still-visible checked IDs
+        setCheckedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const visibleIds = new Set(list.map((i) => i.id));
+          const next = new Set<string>();
+          prev.forEach((id) => {
+            if (visibleIds.has(id)) next.add(id);
+          });
+          return next;
+        });
+      } catch (err) {
+        if (!mountedRef.current || listSeqRef.current !== seq) return;
+        onNotice(null, `加载生词本失败：${parseAppError(err).message}`);
+      } finally {
+        if (mountedRef.current && listSeqRef.current === seq) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
+      }
+    },
+    [baseFilter, hasMore, onNotice],
+  );
+
+  // Trigger fresh page load only when filter changes (not when `hasMore` toggles),
+  // and invalidate any in-flight Anki target ID lookup from the previous filter.
   useEffect(() => {
-    void loadVocabList();
-  }, [loadVocabList]);
+    ankiPrepSeqRef.current += 1;
+    setLoadingAnkiIds(false);
+    void loadVocabList("reset");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [baseFilter]);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.id === selectedId) ?? null,
     [items, selectedId],
   );
 
+  const updateDraft = useCallback(
+    (updater: (prev: VocabEditorDraft) => VocabEditorDraft) => {
+      draftRevisionRef.current += 1;
+      setDraft((prev) => {
+        const next = prev ? updater(prev) : prev;
+        draftRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  // Rebuild draft strictly on selectedId switch or clean sync; preserve dirty draft
+  // across background refreshes (e.g. Anki push) and in-flight edits during save.
   useEffect(() => {
-    if (selectedItem) {
-      setDraft(itemToDraft(selectedItem));
-    } else {
+    if (!selectedItem) {
+      draftItemIdRef.current = null;
+      syncedDraftRef.current = null;
+      draftRef.current = null;
       setDraft(null);
+      return;
+    }
+    const nextFromItem = itemToDraft(selectedItem);
+    if (draftItemIdRef.current !== selectedItem.id) {
+      draftItemIdRef.current = selectedItem.id;
+      syncedDraftRef.current = nextFromItem;
+      draftRevisionRef.current += 1;
+      draftRef.current = nextFromItem;
+      setDraft(nextFromItem);
+      return;
+    }
+    const currentlyDirty =
+      draftRef.current !== null &&
+      syncedDraftRef.current !== null &&
+      !draftsEqual(draftRef.current, syncedDraftRef.current);
+    syncedDraftRef.current = nextFromItem;
+    if (!currentlyDirty) {
+      draftRef.current = nextFromItem;
+      setDraft(nextFromItem);
     }
   }, [selectedItem]);
 
   const isDirty = useMemo(() => {
     if (!selectedItem || !draft) return false;
-    return (
-      draft.lemma !== selectedItem.lemma ||
-      draft.reading !== selectedItem.reading ||
-      draft.pos !== selectedItem.pos ||
-      draft.meaning_summary !== selectedItem.meaning_summary ||
-      draft.ai_note !== (selectedItem.ai_note ?? "") ||
-      draft.example_sentence_ja !== selectedItem.example_sentence_ja ||
-      draft.example_translation !== (selectedItem.example_translation ?? "") ||
-      draft.tagsText !== selectedItem.tags.join(" ")
-    );
+    return !draftsEqual(draft, itemToDraft(selectedItem));
   }, [draft, selectedItem]);
 
   const handleSaveEdit = async () => {
-    if (!selectedItem || !draft) return;
+    if (!selectedItem || !draft || saving) return;
     if (!draft.lemma.trim()) {
       onNotice(null, "词典原型不能为空。");
       return;
@@ -222,31 +362,62 @@ export function VocabView({
       onNotice(null, "浏览器预览模式无法保存修改。");
       return;
     }
+
+    const targetId = selectedItem.id;
+    const submittedRevision = draftRevisionRef.current;
+    const submittedDraft = draft;
+    listSeqRef.current += 1;
+    loadingRef.current = false;
+    loadingMoreRef.current = false;
+    setLoading(false);
+    setLoadingMore(false);
     setSaving(true);
     try {
-      const updated = await ipc.vocabUpdate(selectedItem.id, {
-        lemma: draft.lemma.trim(),
-        reading: draft.reading.trim(),
-        pos: draft.pos.trim(),
-        meaning_summary: draft.meaning_summary.trim(),
-        ai_note: draft.ai_note.trim(),
-        example_sentence_ja: draft.example_sentence_ja.trim(),
-        example_translation: draft.example_translation.trim(),
-        tags: parseTagsInput(draft.tagsText),
+      const updated = await ipc.vocabUpdate(targetId, {
+        lemma: submittedDraft.lemma.trim(),
+        reading: submittedDraft.reading.trim(),
+        pos: submittedDraft.pos.trim(),
+        meaning_summary: submittedDraft.meaning_summary.trim(),
+        ai_note: submittedDraft.ai_note.trim(),
+        example_sentence_ja: submittedDraft.example_sentence_ja.trim(),
+        example_translation: submittedDraft.example_translation.trim(),
+        tags: parseTagsInput(submittedDraft.tagsText),
       });
+      if (!mountedRef.current) return;
+      listSeqRef.current += 1;
+      const savedDraft = itemToDraft(updated);
+      if (draftItemIdRef.current === updated.id) {
+        syncedDraftRef.current = savedDraft;
+        if (draftRevisionRef.current === submittedRevision) {
+          draftRef.current = savedDraft;
+          setDraft(savedDraft);
+        }
+      }
       setItems((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item)),
       );
-      setKnownTags((prev) => {
-        const merged = new Set([...prev, ...updated.tags]);
-        return Array.from(merged).sort((a, b) => a.localeCompare(b));
-      });
+      void ipc
+        .vocabListTags()
+        .then((allTags) => {
+          if (mountedRef.current) setKnownTags(allTags);
+        })
+        .catch(() => {
+          if (!mountedRef.current) return;
+          setKnownTags((prev) => {
+            const merged = new Set([...prev, ...updated.tags]);
+            return Array.from(merged).sort((a, b) => a.localeCompare(b));
+          });
+        });
       await onVocabMutated();
       onNotice(`已保存「${updated.lemma}」`, null);
     } catch (err) {
-      onNotice(null, `保存生词失败：${parseAppError(err).message}`);
+      if (mountedRef.current) {
+        onNotice(null, `保存生词失败：${parseAppError(err).message}`);
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -257,30 +428,46 @@ export function VocabView({
       setDeleteTarget(null);
       return;
     }
+    listSeqRef.current += 1;
+    loadingRef.current = false;
+    loadingMoreRef.current = false;
+    setLoading(false);
+    setLoadingMore(false);
     setDeleting(true);
     try {
       await audioPlayer.stop();
       await ipc.vocabDelete(id);
-      setItems((prev) => {
-        const next = prev.filter((item) => item.id !== id);
-        if (selectedId === id) {
-          setSelectedId(next[0]?.id ?? null);
-          setNarrowPane("list");
-        }
-        return next;
-      });
+      if (!mountedRef.current) return;
+      listSeqRef.current += 1;
+      loadedOffsetRef.current = Math.max(0, loadedOffsetRef.current - 1);
+      const remaining = itemsRef.current.filter((item) => item.id !== id);
+      setItems(remaining);
+      if (selectedId === id) {
+        setSelectedId(remaining[0]?.id ?? null);
+        setNarrowPane("list");
+      }
       setCheckedIds((prev) => {
         const next = new Set(prev);
         next.delete(id);
         return next;
       });
       setDeleteTarget(null);
+      void ipc
+        .vocabListTags()
+        .then((allTags) => {
+          if (mountedRef.current) setKnownTags(allTags);
+        })
+        .catch(() => {});
       await onVocabMutated();
       onNotice("已删除该生词", null);
     } catch (err) {
-      onNotice(null, `删除生词失败：${parseAppError(err).message}`);
+      if (mountedRef.current) {
+        onNotice(null, `删除生词失败：${parseAppError(err).message}`);
+      }
     } finally {
-      setDeleting(false);
+      if (mountedRef.current) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -305,17 +492,40 @@ export function VocabView({
     }
   };
 
-  const ankiTargetIds = useMemo(() => {
-    if (checkedIds.size > 0) return Array.from(checkedIds);
-    return items.map((i) => i.id);
-  }, [checkedIds, items]);
-
-  const ankiTargetDescription =
-    checkedIds.size > 0
-      ? "将推送已勾选的生词条目"
-      : hasActiveFilter
-        ? "未单独勾选，将推送当前筛选列表中的全部生词"
-        : "未单独勾选，将推送当前列表中的全部生词";
+  const handleOpenAnki = useCallback(async () => {
+    if (checkedIds.size > 0) {
+      setAnkiModalTargetIds(Array.from(checkedIds));
+      setAnkiModalDescription("将推送已勾选的生词条目");
+      setAnkiOpen(true);
+      return;
+    }
+    const desc = hasActiveFilter
+      ? "未单独勾选，将推送当前筛选条件的全部匹配生词"
+      : "未单独勾选，将推送生词本中的全部生词";
+    if (!isTauriRuntime() || !hasMore) {
+      setAnkiModalTargetIds(items.map((i) => i.id));
+      setAnkiModalDescription(desc);
+      setAnkiOpen(true);
+      return;
+    }
+    const prepSeq = ++ankiPrepSeqRef.current;
+    setLoadingAnkiIds(true);
+    try {
+      const allIds = await ipc.vocabListIds(baseFilter);
+      if (!mountedRef.current || ankiPrepSeqRef.current !== prepSeq) return;
+      setAnkiModalTargetIds(allIds);
+      setAnkiModalDescription(desc);
+      setAnkiOpen(true);
+    } catch (err) {
+      if (mountedRef.current && ankiPrepSeqRef.current === prepSeq) {
+        onNotice(null, `获取待推送生词列表失败：${parseAppError(err).message}`);
+      }
+    } finally {
+      if (mountedRef.current && ankiPrepSeqRef.current === prepSeq) {
+        setLoadingAnkiIds(false);
+      }
+    }
+  }, [baseFilter, checkedIds, hasActiveFilter, hasMore, items, onNotice]);
 
   const tagSelectOptions = useMemo(
     () => [
@@ -384,9 +594,10 @@ export function VocabView({
           <Button
             size="sm"
             variant="secondary"
+            loading={loadingAnkiIds}
             leftIcon={<Send className="h-3.5 w-3.5" strokeWidth={1.5} />}
-            onClick={() => setAnkiOpen(true)}
-            disabled={items.length === 0}
+            onClick={() => void handleOpenAnki()}
+            disabled={items.length === 0 || loadingAnkiIds}
           >
             {checkedIds.size > 0 ? `推送 Anki (${checkedIds.size})` : "推送 Anki"}
           </Button>
@@ -472,7 +683,9 @@ export function VocabView({
                 <span className="kl-tabular">
                   {checkedIds.size > 0
                     ? `已选 ${checkedIds.size} / ${items.length}`
-                    : `共 ${items.length} 条`}
+                    : hasMore
+                      ? `已加载 ${items.length} 条`
+                      : `共 ${items.length} 条`}
                 </span>
               </button>
 
@@ -503,6 +716,7 @@ export function VocabView({
                       setNarrowPane("detail");
                     }}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         setSelectedId(item.id);
@@ -597,6 +811,20 @@ export function VocabView({
                   </div>
                 );
               })}
+
+              {hasMore && (
+                <div className="p-2.5 text-center">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={loadingMore}
+                    disabled={loading || loadingMore}
+                    onClick={() => void loadVocabList("append")}
+                  >
+                    加载更多生词
+                  </Button>
+                </div>
+              )}
             </ScrollArea>
           </aside>
 
@@ -692,9 +920,7 @@ export function VocabView({
                         label="词典原型 (lemma)"
                         value={draft.lemma}
                         onChange={(e) =>
-                          setDraft((d) =>
-                            d ? { ...d, lemma: e.target.value } : d,
-                          )
+                          updateDraft((d) => ({ ...d, lemma: e.target.value }))
                         }
                         className="kl-font-jp"
                       />
@@ -702,9 +928,7 @@ export function VocabView({
                         label="平假名读音"
                         value={draft.reading}
                         onChange={(e) =>
-                          setDraft((d) =>
-                            d ? { ...d, reading: e.target.value } : d,
-                          )
+                          updateDraft((d) => ({ ...d, reading: e.target.value }))
                         }
                         className="kl-font-jp"
                       />
@@ -712,9 +936,7 @@ export function VocabView({
                         label="词性"
                         value={draft.pos}
                         onChange={(e) =>
-                          setDraft((d) =>
-                            d ? { ...d, pos: e.target.value } : d,
-                          )
+                          updateDraft((d) => ({ ...d, pos: e.target.value }))
                         }
                       />
                     </div>
@@ -723,9 +945,10 @@ export function VocabView({
                       label="释义摘要"
                       value={draft.meaning_summary}
                       onChange={(e) =>
-                        setDraft((d) =>
-                          d ? { ...d, meaning_summary: e.target.value } : d,
-                        )
+                        updateDraft((d) => ({
+                          ...d,
+                          meaning_summary: e.target.value,
+                        }))
                       }
                       placeholder="简明中文释义"
                     />
@@ -738,9 +961,7 @@ export function VocabView({
                         rows={4}
                         value={draft.ai_note}
                         onChange={(e) =>
-                          setDraft((d) =>
-                            d ? { ...d, ai_note: e.target.value } : d,
-                          )
+                          updateDraft((d) => ({ ...d, ai_note: e.target.value }))
                         }
                         placeholder="记录语境用法、语气细微差别或助记笔记…"
                         className="w-full resize-y rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[border-color,box-shadow] duration-[130ms] hover:border-[var(--border-strong)] focus:border-[var(--accent-border)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)]"
@@ -755,11 +976,10 @@ export function VocabView({
                         rows={2}
                         value={draft.example_sentence_ja}
                         onChange={(e) =>
-                          setDraft((d) =>
-                            d
-                              ? { ...d, example_sentence_ja: e.target.value }
-                              : d,
-                          )
+                          updateDraft((d) => ({
+                            ...d,
+                            example_sentence_ja: e.target.value,
+                          }))
                         }
                         className="kl-font-jp w-full resize-y rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-[border-color,box-shadow] duration-[130ms] hover:border-[var(--border-strong)] focus:border-[var(--accent-border)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)]"
                       />
@@ -769,11 +989,10 @@ export function VocabView({
                       label="例句中文译文"
                       value={draft.example_translation}
                       onChange={(e) =>
-                        setDraft((d) =>
-                          d
-                            ? { ...d, example_translation: e.target.value }
-                            : d,
-                        )
+                        updateDraft((d) => ({
+                          ...d,
+                          example_translation: e.target.value,
+                        }))
                       }
                       placeholder="对应的中文译文"
                     />
@@ -782,9 +1001,7 @@ export function VocabView({
                       label="标签（空格或逗号分隔）"
                       value={draft.tagsText}
                       onChange={(e) =>
-                        setDraft((d) =>
-                          d ? { ...d, tagsText: e.target.value } : d,
-                        )
+                        updateDraft((d) => ({ ...d, tagsText: e.target.value }))
                       }
                       placeholder="例如 直播口语 应援梗 N2"
                     />
@@ -803,7 +1020,13 @@ export function VocabView({
                       leftIcon={
                         <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
                       }
-                      onClick={() => setDraft(itemToDraft(selectedItem))}
+                      onClick={() => {
+                        const resetDraft = itemToDraft(selectedItem);
+                        draftRevisionRef.current += 1;
+                        syncedDraftRef.current = resetDraft;
+                        draftRef.current = resetDraft;
+                        setDraft(resetDraft);
+                      }}
                     >
                       撤销
                     </Button>
@@ -875,11 +1098,11 @@ export function VocabView({
       {/* AnkiConnect Push Dialog */}
       <AnkiConnectDialog
         open={ankiOpen}
-        targetVocabIds={ankiTargetIds}
-        targetDescription={ankiTargetDescription}
+        targetVocabIds={ankiModalTargetIds}
+        targetDescription={ankiModalDescription}
         onClose={() => setAnkiOpen(false)}
         onPushed={async () => {
-          await loadVocabList();
+          await loadVocabList("refresh");
           await onVocabMutated();
         }}
         onNotice={onNotice}
@@ -889,7 +1112,7 @@ export function VocabView({
       <VocabExportTsvDialog
         open={tsvOpen}
         appDataDir={appDataDir}
-        activeFilter={activeFilter}
+        activeFilter={baseFilter}
         hasActiveFilter={hasActiveFilter}
         onClose={() => setTsvOpen(false)}
         onPickSavePath={onPickSavePath}

@@ -7,6 +7,7 @@ import {
   type OverlaySettingsPatch,
   type ScenePreset,
   type ThemeMode,
+  type VocabStats,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
@@ -21,6 +22,7 @@ let configVersion = 0;
 let overlayVisVersion = 0;
 let overlayLockVersion = 0;
 let profileRequestSeq = 0;
+let vocabStatsVersion = 0;
 
 interface AppStoreState {
   health: AppHealthInfo | null;
@@ -32,12 +34,16 @@ interface AppStoreState {
   profiles: GlossaryProfile[];
   selectedProfileId: string | null;
   entries: GlossaryEntry[];
+  vocabStats: VocabStats | null;
   statusMessage: string | null;
   errorMessage: string | null;
   bootstrap: () => Promise<void>;
   applyRemoteConfig: (config: AppConfig) => void;
   applyRemoteOverlayVisible: (visible: boolean) => void;
   applyRemoteOverlayLocked: (locked: boolean) => void;
+  refreshVocabStats: () => Promise<VocabStats | null>;
+  applyVocabStats: (stats: VocabStats) => void;
+  invalidateVocabStats: () => void;
   refreshProfiles: (preferredProfileId?: string | null) => Promise<void>;
   selectProfile: (profileId: string | null) => Promise<void>;
   setOverlayVisible: (visible: boolean) => Promise<void>;
@@ -73,6 +79,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   profiles: [],
   selectedProfileId: null,
   entries: [],
+  vocabStats: null,
   statusMessage: null,
   errorMessage: null,
 
@@ -106,6 +113,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           }
         : state.config,
     }));
+  },
+
+  applyVocabStats: (stats) => {
+    vocabStatsVersion += 1;
+    set({ vocabStats: stats });
+  },
+
+  invalidateVocabStats: () => {
+    vocabStatsVersion += 1;
+  },
+
+  refreshVocabStats: async () => {
+    if (!isTauriEnv()) return null;
+    const reqVer = ++vocabStatsVersion;
+    try {
+      const stats = await ipc.vocabGetStats();
+      if (reqVer !== vocabStatsVersion) return null;
+      set({ vocabStats: stats });
+      return stats;
+    } catch {
+      return null;
+    }
   },
 
   bootstrap: async () => {

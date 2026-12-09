@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen } from "lucide-react";
 import {
   Button,
@@ -46,8 +46,24 @@ export function HistoryExportDialog({
   const [outputPath, setOutputPath] = useState("");
   const [exporting, setExporting] = useState(false);
   const [picking, setPicking] = useState(false);
+  const openInstanceSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const extension = format === "srt" ? "srt" : "md";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openInstanceSeqRef.current += 1;
+    };
+  }, []);
+
+  const sessionId = session?.id ?? null;
+  useEffect(() => {
+    openInstanceSeqRef.current += 1;
+    setExporting(false);
+  }, [open, sessionId]);
 
   const makeDefaultName = (sess: SessionSummary | null, ext: string) => {
     const stem = sanitizeFileName(sess?.title || "session", "kotobalive_session");
@@ -79,7 +95,7 @@ export function HistoryExportDialog({
   };
 
   const handleExport = async () => {
-    if (!session) return;
+    if (!session || exporting) return;
     const trimmedPath = outputPath.trim();
     if (!trimmedPath) {
       onNotice(null, "请先填写或选择导出文件保存路径。");
@@ -90,6 +106,7 @@ export function HistoryExportDialog({
       return;
     }
 
+    const instanceSeq = openInstanceSeqRef.current;
     setExporting(true);
     try {
       const res = await ipc.historyExportSession(
@@ -103,18 +120,22 @@ export function HistoryExportDialog({
         `已导出 ${res.utterance_count} 条字幕至 ${res.output_path}`,
         null,
       );
-      onClose();
+      if (mountedRef.current && openInstanceSeqRef.current === instanceSeq) {
+        onClose();
+      }
     } catch (err) {
       onNotice(null, `导出会话失败：${parseAppError(err).message}`);
     } finally {
-      setExporting(false);
+      if (mountedRef.current && openInstanceSeqRef.current === instanceSeq) {
+        setExporting(false);
+      }
     }
   };
 
   return (
     <Dialog
       open={open && session !== null}
-      onClose={onClose}
+      onClose={() => !exporting && onClose()}
       title="导出会话字幕"
       description={
         session

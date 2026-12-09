@@ -977,6 +977,8 @@ export const ipc = {
 
   historyListSessions: (limit = 50, offset = 0) =>
     invoke<SessionSummary[]>("history_list_sessions", { limit, offset }),
+  historyGetSession: (sessionId: string) =>
+    invoke<SessionSummary | null>("history_get_session", { sessionId }),
   historyGetSessionUtterances: (sessionId: string, limit = 200, offset = 0) =>
     invoke<UtteranceRecord[]>("history_get_session_utterances", {
       sessionId,
@@ -1020,6 +1022,9 @@ export const ipc = {
     invoke<VocabItem>("vocab_add", { input }),
   vocabList: (filter?: VocabListFilter | null) =>
     invoke<VocabItem[]>("vocab_list", { filter: filter ?? null }),
+  vocabListIds: (filter?: VocabListFilter | null) =>
+    invoke<string[]>("vocab_list_ids", { filter: filter ?? null }),
+  vocabListTags: () => invoke<string[]>("vocab_list_tags"),
   vocabUpdate: (id: string, patch: UpdateVocabInput) =>
     invoke<VocabItem>("vocab_update", { id, patch }),
   vocabDelete: (id: string) => invoke<void>("vocab_delete", { id }),

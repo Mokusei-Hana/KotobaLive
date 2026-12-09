@@ -22,6 +22,7 @@ import {
 import {
   type ReviewQueueItem,
   type ReviewRating,
+  type VocabItem,
   type VocabStats,
   ipc,
   parseAppError,
@@ -35,6 +36,7 @@ import {
 export interface FlashcardReviewViewProps {
   audioPlayer: AudioClipPlayer;
   onStatsUpdated: (stats: VocabStats) => void;
+  onStatsInvalidated?: () => void;
   onSwitchTab: (tab: "history" | "vocab") => void;
   onNotice: (status: string | null, error?: string | null) => void;
 }
@@ -75,7 +77,10 @@ const RATING_CONFIG: ReadonlyArray<{
   },
 ];
 
-function isTypingOrDialogActive(target: EventTarget | null): boolean {
+function shouldIgnoreGlobalShortcut(
+  target: EventTarget | null,
+  cardSurface: HTMLElement | null,
+): boolean {
   if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) {
     return true;
   }
@@ -84,7 +89,38 @@ function isTypingOrDialogActive(target: EventTarget | null): boolean {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
     return true;
   }
-  return target.isContentEditable;
+  if (target.isContentEditable) return true;
+  if (
+    target.closest(
+      'button, a[href], summary, [role="tab"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="listbox"], [role="option"]',
+    )
+  ) {
+    return true;
+  }
+  const roleButton = target.closest('[role="button"]');
+  if (roleButton && roleButton !== cardSurface) {
+    return true;
+  }
+  return false;
+}
+
+function computeStatsAfterReview(
+  prev: VocabStats | null,
+  before: VocabItem,
+  after: VocabItem,
+  nowMs: number,
+): VocabStats | null {
+  if (!prev) return null;
+  const wasMastered = before.state === "review" && before.stability >= 21;
+  const isMastered = after.state === "review" && after.stability >= 21;
+  const masteredDelta = (isMastered ? 1 : 0) - (wasMastered ? 1 : 0);
+  const stillDue = after.due_at <= nowMs;
+  return {
+    ...prev,
+    due_count: stillDue ? prev.due_count : Math.max(0, prev.due_count - 1),
+    reviewed_today: prev.reviewed_today + 1,
+    mastered_count: Math.max(0, prev.mastered_count + masteredDelta),
+  };
 }
 
 function maskTargetInSentence(sentence: string, surface: string, lemma: string): string {
@@ -98,12 +134,14 @@ function maskTargetInSentence(sentence: string, surface: string, lemma: string):
 export function FlashcardReviewView({
   audioPlayer,
   onStatsUpdated,
+  onStatsInvalidated,
   onSwitchTab,
   onNotice,
 }: FlashcardReviewViewProps) {
   const [queue, setQueue] = useState<ReviewQueueItem[]>([]);
   const [stats, setStats] = useState<VocabStats | null>(null);
   const [loading, setLoading] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
   const [flipped, setFlipped] = useState(false);
   const [showFrontExample, setShowFrontExample] = useState(false);
   const [maskWordInFrontExample, setMaskWordInFrontExample] = useState(true);
@@ -112,20 +150,42 @@ export function FlashcardReviewView({
   );
 
   const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const queueSeqRef = useRef(0);
+  const statsRef = useRef<VocabStats | null>(null);
+  const cardSurfaceRef = useRef<HTMLDivElement | null>(null);
+  statsRef.current = stats;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      queueSeqRef.current += 1;
+    };
+  }, []);
 
   const loadQueue = useCallback(async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || submittingRef.current) return;
+    const reqSeq = ++queueSeqRef.current;
     setLoading(true);
     try {
       const res = await ipc.vocabGetReviewQueue(50);
+      if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
       setQueue(res.items);
       setStats(res.stats);
       onStatsUpdated(res.stats);
       setFlipped(false);
+      setShowFrontExample(false);
+      setQueueError(null);
     } catch (err) {
-      onNotice(null, `加载复习队列失败：${parseAppError(err).message}`);
+      if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
+      const msg = `加载复习队列失败：${parseAppError(err).message}`;
+      setQueueError(msg);
+      onNotice(null, msg);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && queueSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
   }, [onNotice, onStatsUpdated]);
 
@@ -134,37 +194,90 @@ export function FlashcardReviewView({
   }, [loadQueue]);
 
   const current = queue[0] ?? null;
+  const { stop: stopAudio } = audioPlayer;
 
   const handleRate = useCallback(
     async (rating: ReviewRating) => {
       if (!current || !flipped || submittingRef.current) return;
       if (!isTauriRuntime()) return;
 
+      const ratedItem = current.item;
+      const reqSeq = ++queueSeqRef.current;
+      setLoading(false);
       submittingRef.current = true;
       setSubmittingRating(rating);
       try {
-        await audioPlayer.stop();
-        await ipc.vocabSubmitReview(current.item.id, rating);
-        const nextQueue = await ipc.vocabGetReviewQueue(50);
-        setQueue(nextQueue.items);
-        setStats(nextQueue.stats);
-        onStatsUpdated(nextQueue.stats);
+        let updatedItem: VocabItem;
+        try {
+          await stopAudio();
+          if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
+          updatedItem = await ipc.vocabSubmitReview(ratedItem.id, rating);
+        } catch (err) {
+          if (mountedRef.current) {
+            onNotice(null, `提交评分失败：${parseAppError(err).message}`);
+          }
+          return;
+        }
+
+        // Review is already persisted: immediately remove rated card & collapse back
+        // so a subsequent queue-fetch failure can never cause duplicate FSRS submissions.
+        const optimisticStats = computeStatsAfterReview(
+          statsRef.current,
+          ratedItem,
+          updatedItem,
+          Date.now(),
+        );
+        if (optimisticStats) {
+          onStatsUpdated(optimisticStats);
+        } else {
+          onStatsInvalidated?.();
+        }
+        if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
+        setQueue((prev) => prev.filter((entry) => entry.item.id !== ratedItem.id));
         setFlipped(false);
-      } catch (err) {
-        onNotice(null, `提交评分失败：${parseAppError(err).message}`);
+        setShowFrontExample(false);
+        if (optimisticStats) {
+          setStats(optimisticStats);
+        }
+
+        try {
+          const nextQueue = await ipc.vocabGetReviewQueue(50);
+          if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
+          setQueue(nextQueue.items);
+          setStats(nextQueue.stats);
+          onStatsUpdated(nextQueue.stats);
+          setQueueError(null);
+        } catch (err) {
+          if (!mountedRef.current || queueSeqRef.current !== reqSeq) return;
+          const msg = `评分已保存，但刷新队列失败：${parseAppError(err).message}`;
+          setQueueError(msg);
+          onNotice(null, msg);
+        }
       } finally {
         submittingRef.current = false;
-        setSubmittingRating(null);
+        if (mountedRef.current) {
+          setSubmittingRating(null);
+        }
       }
     },
-    [audioPlayer, current, flipped, onNotice, onStatsUpdated],
+    [current, flipped, onNotice, onStatsInvalidated, onStatsUpdated, stopAudio],
   );
 
   // Keyboard shortcuts: Space to flip, 1/2/3/4 to rate when flipped.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isTypingOrDialogActive(event.target)) return;
+      if (shouldIgnoreGlobalShortcut(event.target, cardSurfaceRef.current)) {
+        return;
+      }
       if (!current || submittingRef.current) return;
 
       if (event.code === "Space" || event.key === " ") {
@@ -223,23 +336,40 @@ export function FlashcardReviewView({
           title={
             !isTauriRuntime()
               ? "FSRS 闪卡复习（桌面端可用）"
-              : hasReviewed
-                ? "今日待复习已全部完成"
-                : hasVocab
-                  ? "此刻暂无到期复习的生词"
-                  : "还没有可复习的生词"
+              : queueError
+                ? "刷新复习队列失败"
+                : hasReviewed
+                  ? "今日待复习已全部完成"
+                  : hasVocab
+                    ? "此刻暂无到期复习的生词"
+                    : "还没有可复习的生词"
           }
           description={
             !isTauriRuntime()
               ? "启动桌面端后可对收藏的生词进行 FSRS 间隔重复复习。"
-              : hasReviewed
-                ? `今天已静心完成 ${stats?.reviewed_today ?? 0} 次复习，FSRS 已为你安排好下一次遗忘曲线节点。`
-                : hasVocab
-                  ? `词库共有 ${stats?.total ?? 0} 个生词，已掌握 ${stats?.mastered_count ?? 0} 个，稍后到期时再回来复习即可。`
-                  : "观看直播或回顾历史时点击任意日语词即可一键收藏，系统会自动生成 FSRS 闪卡。"
+              : queueError
+                ? queueError
+                : hasReviewed
+                  ? `今天已静心完成 ${stats?.reviewed_today ?? 0} 次复习，FSRS 已为你安排好下一次遗忘曲线节点。`
+                  : hasVocab
+                    ? `词库共有 ${stats?.total ?? 0} 个生词，已掌握 ${stats?.mastered_count ?? 0} 个，稍后到期时再回来复习即可。`
+                    : "观看直播或回顾历史时点击任意日语词即可一键收藏，系统会自动生成 FSRS 闪卡。"
           }
           action={
             <div className="flex flex-wrap items-center justify-center gap-2">
+              {queueError && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={loading}
+                  leftIcon={
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  }
+                  onClick={() => void loadQueue()}
+                >
+                  重新加载队列
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="secondary"
@@ -287,6 +417,7 @@ export function FlashcardReviewView({
             size="sm"
             aria-label="刷新复习队列"
             title="刷新队列"
+            disabled={loading || submittingRating !== null}
             onClick={() => void loadQueue()}
           >
             <RefreshCw
@@ -297,15 +428,35 @@ export function FlashcardReviewView({
         </div>
       </div>
 
+      {queueError && (
+        <div className="flex shrink-0 items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_9%,transparent)] px-3 py-1.5 text-xs text-[var(--status-warn-text)]">
+          <span className="truncate">{queueError}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loading || submittingRating !== null}
+            onClick={() => void loadQueue()}
+          >
+            重新刷新
+          </Button>
+        </div>
+      )}
+
       {/* Minimalist Centered Review Surface (No nested cards) */}
       <div
+        ref={cardSurfaceRef}
         role={!flipped ? "button" : undefined}
         tabIndex={!flipped ? 0 : undefined}
         onClick={() => {
           if (!flipped) setFlipped(true);
         }}
         onKeyDown={(e) => {
-          if (!flipped && e.key === "Enter") {
+          if (e.target !== e.currentTarget) return;
+          if (e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+          if (
+            !flipped &&
+            (e.key === "Enter" || e.key === " " || e.code === "Space")
+          ) {
             e.preventDefault();
             setFlipped(true);
           }

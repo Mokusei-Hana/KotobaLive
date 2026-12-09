@@ -828,6 +828,17 @@ pub async fn history_list_sessions(
 }
 
 #[tauri::command]
+pub async fn history_get_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Option<SessionSummary>> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.get_session(&session_id))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
 pub async fn history_get_session_utterances(
     state: State<'_, AppState>,
     session_id: String,
@@ -967,6 +978,27 @@ pub async fn vocab_list(
 ) -> AppResult<Vec<VocabItem>> {
     let vocab = state.vocab.clone();
     tauri::async_runtime::spawn_blocking(move || vocab.list(filter.unwrap_or_default()))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_list_ids(
+    state: State<'_, AppState>,
+    filter: Option<VocabListFilter>,
+) -> AppResult<Vec<String>> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        vocab.list_matching_ids(filter.unwrap_or_default())
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn vocab_list_tags(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    let vocab = state.vocab.clone();
+    tauri::async_runtime::spawn_blocking(move || vocab.list_tags())
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
 }

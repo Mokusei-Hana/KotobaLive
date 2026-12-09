@@ -231,6 +231,8 @@ export interface StoredAnkiSettings {
   deckName: string;
   modelName: string;
   fieldMapping: AnkiFieldMapping;
+  /** Per-model saved mappings so explicit "不映射" (`null`) survives reload/switch. */
+  modelMappings?: Record<string, AnkiFieldMapping>;
   extraTags: string;
   includeAudio: boolean;
   allowDuplicate: boolean;
@@ -252,6 +254,7 @@ export const DEFAULT_ANKI_SETTINGS: StoredAnkiSettings = {
     example_translation: null,
     audio: null,
   },
+  modelMappings: {},
   extraTags: "KotobaLive",
   includeAudio: true,
   allowDuplicate: false,
@@ -263,6 +266,12 @@ export function loadAnkiSettings(): StoredAnkiSettings {
     const raw = window.localStorage.getItem(ANKI_STORAGE_KEY);
     if (!raw) return DEFAULT_ANKI_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<StoredAnkiSettings>;
+    const rawModelMappings =
+      parsed.modelMappings &&
+      typeof parsed.modelMappings === "object" &&
+      !Array.isArray(parsed.modelMappings)
+        ? parsed.modelMappings
+        : {};
     return {
       ...DEFAULT_ANKI_SETTINGS,
       ...parsed,
@@ -270,6 +279,7 @@ export function loadAnkiSettings(): StoredAnkiSettings {
         ...DEFAULT_ANKI_SETTINGS.fieldMapping,
         ...(parsed.fieldMapping ?? {}),
       },
+      modelMappings: rawModelMappings,
     };
   } catch {
     return DEFAULT_ANKI_SETTINGS;
@@ -287,11 +297,10 @@ export function saveAnkiSettings(settings: StoredAnkiSettings): void {
 
 export function inferAnkiFieldMapping(
   fields: string[],
-  current: AnkiFieldMapping,
+  current?: Partial<AnkiFieldMapping>,
+  preserveExplicitNull = false,
 ): AnkiFieldMapping {
   const validSet = new Set(fields);
-  const keepIfValid = (val?: string | null): string | null =>
-    val && validSet.has(val) ? val : null;
 
   const pickByPattern = (patterns: RegExp[]): string | null => {
     for (const pat of patterns) {
@@ -301,48 +310,62 @@ export function inferAnkiFieldMapping(
     return null;
   };
 
+  const resolveSlot = (
+    val: string | null | undefined,
+    fallback: () => string | null,
+  ): string | null => {
+    if (preserveExplicitNull && val === null) return null;
+    if (typeof val === "string" && validSet.has(val)) return val;
+    if (preserveExplicitNull && typeof val === "string") return null;
+    return fallback();
+  };
+
   return {
-    word:
-      keepIfValid(current.word) ??
-      pickByPattern([
-        /^(word|expression|vocab|kanji|front|单词|词语|词汇)$/i,
-        /(word|expression|front)/i,
-      ]) ??
-      fields[0] ??
-      null,
-    surface: keepIfValid(current.surface),
-    reading:
-      keepIfValid(current.reading) ??
+    word: resolveSlot(
+      current?.word,
+      () =>
+        pickByPattern([
+          /^(word|expression|vocab|kanji|front|单词|词语|词汇)$/i,
+          /(word|expression|front)/i,
+        ]) ??
+        fields[0] ??
+        null,
+    ),
+    surface: resolveSlot(current?.surface, () => null),
+    reading: resolveSlot(current?.reading, () =>
       pickByPattern([/^(reading|furigana|kana|读音|假名)$/i, /(reading|kana)/i]),
-    pos:
-      keepIfValid(current.pos) ??
+    ),
+    pos: resolveSlot(current?.pos, () =>
       pickByPattern([/^(pos|part_of_speech|词性)$/i]),
-    meaning:
-      keepIfValid(current.meaning) ??
-      pickByPattern([
-        /^(meaning|glossary|definition|back|释义|中文|意思)$/i,
-        /(meaning|back|gloss)/i,
-      ]) ??
-      fields[1] ??
-      null,
-    ai_note:
-      keepIfValid(current.ai_note) ??
+    ),
+    meaning: resolveSlot(
+      current?.meaning,
+      () =>
+        pickByPattern([
+          /^(meaning|glossary|definition|back|释义|中文|意思)$/i,
+          /(meaning|back|gloss)/i,
+        ]) ??
+        fields[1] ??
+        null,
+    ),
+    ai_note: resolveSlot(current?.ai_note, () =>
       pickByPattern([/^(note|notes|ai_note|笔记|解析)$/i, /(note|explain)/i]),
-    example_sentence:
-      keepIfValid(current.example_sentence) ??
+    ),
+    example_sentence: resolveSlot(current?.example_sentence, () =>
       pickByPattern([
         /^(sentence|example|example_sentence|例句|原句)$/i,
         /(sentence|example)/i,
       ]),
-    example_translation:
-      keepIfValid(current.example_translation) ??
+    ),
+    example_translation: resolveSlot(current?.example_translation, () =>
       pickByPattern([
         /^(sentence_translation|translation|例句翻译|译文)$/i,
         /(translation|trans)/i,
       ]),
-    audio:
-      keepIfValid(current.audio) ??
+    ),
+    audio: resolveSlot(current?.audio, () =>
       pickByPattern([/^(audio|sound|音频|原声|发音)$/i, /(audio|sound)/i]),
+    ),
   };
 }
 
@@ -374,11 +397,31 @@ export function useAudioClipPlayer(
   const [playingKey, setPlayingKey] = useState<string | null>(null);
   const [loadingKey, setLoadingKey] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const activeKeyRef = useRef<string | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
   const nativeFallbackTimerRef = useRef<number | null>(null);
   const nativeChannelRef = useRef<AudioClipChannel | null>(null);
+  const nativeOpChainRef = useRef<Promise<void>>(Promise.resolve());
   const playSeqRef = useRef(0);
+
+  const disposeLocalAudio = useCallback(
+    (audio: HTMLAudioElement, url: string) => {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.src = "";
+      URL.revokeObjectURL(url);
+      if (audioElRef.current === audio) {
+        audioElRef.current = null;
+      }
+      if (objectUrlRef.current === url) {
+        objectUrlRef.current = null;
+      }
+    },
+    [],
+  );
 
   const cleanupAudioElement = useCallback(() => {
     if (nativeFallbackTimerRef.current !== null) {
@@ -386,53 +429,72 @@ export function useAudioClipPlayer(
       nativeFallbackTimerRef.current = null;
     }
     const audio = audioElRef.current;
+    const url = objectUrlRef.current;
+    audioElRef.current = null;
+    objectUrlRef.current = null;
     if (audio) {
       audio.onended = null;
       audio.onerror = null;
       audio.pause();
       audio.src = "";
-      audioElRef.current = null;
     }
-    if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
-      objectUrlRef.current = null;
+    if (url) {
+      URL.revokeObjectURL(url);
     }
   }, []);
 
+  const sendNativeStop = useCallback(async (channel: AudioClipChannel) => {
+    if (!isTauriRuntime()) return;
+    try {
+      if (channel === "history") {
+        await ipc.historyStopAudioClip();
+      } else {
+        await ipc.vocabStopAudio();
+      }
+    } catch {
+      // Ignore stop errors if playback already ended naturally.
+    }
+  }, []);
+
+  const stopNativeSerialized = useCallback(
+    (channel: AudioClipChannel): Promise<void> => {
+      const op = nativeOpChainRef.current.then(() => sendNativeStop(channel));
+      nativeOpChainRef.current = op.catch(() => {});
+      return op;
+    },
+    [sendNativeStop],
+  );
+
   const stop = useCallback(async () => {
     playSeqRef.current += 1;
+    activeKeyRef.current = null;
     cleanupAudioElement();
     const activeNative = nativeChannelRef.current;
     nativeChannelRef.current = null;
-    setLoadingKey(null);
-    setPlayingKey(null);
-
-    if (activeNative && isTauriRuntime()) {
-      try {
-        if (activeNative === "history") {
-          await ipc.historyStopAudioClip();
-        } else {
-          await ipc.vocabStopAudio();
-        }
-      } catch {
-        // Ignore stop errors if playback already ended naturally.
-      }
+    if (mountedRef.current) {
+      setLoadingKey(null);
+      setPlayingKey(null);
     }
-  }, [cleanupAudioElement]);
+
+    if (activeNative) {
+      await stopNativeSerialized(activeNative);
+    }
+  }, [cleanupAudioElement, stopNativeSerialized]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      playSeqRef.current += 1;
+      activeKeyRef.current = null;
       cleanupAudioElement();
-      if (nativeChannelRef.current && isTauriRuntime()) {
-        const ch = nativeChannelRef.current;
-        nativeChannelRef.current = null;
-        void (ch === "history"
-          ? ipc.historyStopAudioClip()
-          : ipc.vocabStopAudio()
-        ).catch(() => {});
+      const activeNative = nativeChannelRef.current;
+      nativeChannelRef.current = null;
+      if (activeNative) {
+        void stopNativeSerialized(activeNative);
       }
     };
-  }, [cleanupAudioElement]);
+  }, [cleanupAudioElement, stopNativeSerialized]);
 
   const playViaNativeFallback = useCallback(
     async (
@@ -442,30 +504,60 @@ export function useAudioClipPlayer(
       seq: number,
       durationMs?: number,
     ) => {
-      if (channel === "history") {
-        await ipc.historyPlayAudioClip(id);
-      } else {
-        await ipc.vocabPlayAudio(id);
-      }
-      if (playSeqRef.current !== seq) return;
+      if (!mountedRef.current || playSeqRef.current !== seq) return;
+      // Register native channel intent BEFORE issuing play IPC so concurrent stop()/unmount
+      // always sees an active native channel and serializes a stop behind this start.
       nativeChannelRef.current = channel;
-      setLoadingKey(null);
-      setPlayingKey(key);
-      const resetAfterMs = Math.max(1200, (durationMs || 4000) + 350);
-      nativeFallbackTimerRef.current = window.setTimeout(() => {
-        if (playSeqRef.current === seq) {
-          nativeChannelRef.current = null;
-          setPlayingKey(null);
+
+      const startOp = nativeOpChainRef.current.then(async () => {
+        if (!mountedRef.current || playSeqRef.current !== seq) return;
+        try {
+          if (channel === "history") {
+            await ipc.historyPlayAudioClip(id);
+          } else {
+            await ipc.vocabPlayAudio(id);
+          }
+        } catch (err) {
+          if (nativeChannelRef.current === channel && playSeqRef.current === seq) {
+            nativeChannelRef.current = null;
+          }
+          if (mountedRef.current && playSeqRef.current === seq) {
+            throw err;
+          }
+          return;
         }
-      }, resetAfterMs);
+
+        if (!mountedRef.current || playSeqRef.current !== seq) {
+          await sendNativeStop(channel);
+          return;
+        }
+
+        nativeChannelRef.current = channel;
+        setLoadingKey(null);
+        setPlayingKey(key);
+        const resetAfterMs = Math.max(1200, (durationMs || 4000) + 350);
+        if (nativeFallbackTimerRef.current !== null) {
+          window.clearTimeout(nativeFallbackTimerRef.current);
+        }
+        nativeFallbackTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current && playSeqRef.current === seq) {
+            nativeChannelRef.current = null;
+            activeKeyRef.current = null;
+            setPlayingKey(null);
+          }
+        }, resetAfterMs);
+      });
+
+      nativeOpChainRef.current = startOp.catch(() => {});
+      await startOp;
     },
-    [],
+    [sendNativeStop],
   );
 
   const togglePlay = useCallback(
     async (channel: AudioClipChannel, id: string) => {
       const key = `${channel}:${id}`;
-      if (playingKey === key || loadingKey === key) {
+      if (activeKeyRef.current === key) {
         await stop();
         return;
       }
@@ -475,9 +567,19 @@ export function useAudioClipPlayer(
         return;
       }
 
-      await stop();
+      // Allocate seq BEFORE any await so earlier clicks cannot overtake newer clicks.
       const seq = ++playSeqRef.current;
+      cleanupAudioElement();
+      const prevNative = nativeChannelRef.current;
+      nativeChannelRef.current = null;
+      activeKeyRef.current = key;
+      setPlayingKey(null);
       setLoadingKey(key);
+
+      if (prevNative) {
+        await stopNativeSerialized(prevNative);
+        if (!mountedRef.current || playSeqRef.current !== seq) return;
+      }
 
       try {
         const clip: AudioClipData =
@@ -485,43 +587,62 @@ export function useAudioClipPlayer(
             ? await ipc.historyReadAudioClip(id)
             : await ipc.vocabReadAudio(id);
 
-        if (playSeqRef.current !== seq) return;
+        if (!mountedRef.current || playSeqRef.current !== seq) return;
 
+        let localAudio: HTMLAudioElement | null = null;
+        let localUrl: string | null = null;
         try {
           const blob = base64ToBlob(clip.wav_base64, clip.mime_type);
-          const url = URL.createObjectURL(blob);
-          const audio = new Audio(url);
-          audioElRef.current = audio;
-          objectUrlRef.current = url;
+          localUrl = URL.createObjectURL(blob);
+          localAudio = new Audio(localUrl);
+          audioElRef.current = localAudio;
+          objectUrlRef.current = localUrl;
 
-          audio.onended = () => {
-            if (playSeqRef.current === seq) {
-              cleanupAudioElement();
+          const myAudio = localAudio;
+          const myUrl = localUrl;
+          myAudio.onended = () => {
+            disposeLocalAudio(myAudio, myUrl);
+            if (mountedRef.current && playSeqRef.current === seq) {
+              activeKeyRef.current = null;
               setPlayingKey(null);
             }
           };
-          audio.onerror = () => {
-            if (playSeqRef.current === seq) {
-              cleanupAudioElement();
+          myAudio.onerror = () => {
+            disposeLocalAudio(myAudio, myUrl);
+            if (mountedRef.current && playSeqRef.current === seq) {
+              activeKeyRef.current = null;
               setPlayingKey(null);
             }
           };
 
-          await audio.play();
-          if (playSeqRef.current !== seq) {
-            cleanupAudioElement();
+          await myAudio.play();
+          if (!mountedRef.current || playSeqRef.current !== seq) {
+            disposeLocalAudio(myAudio, myUrl);
             return;
           }
           setLoadingKey(null);
           setPlayingKey(key);
         } catch {
+          // Clean up strictly this request's own audio element & Blob URL.
+          if (localAudio && localUrl) {
+            disposeLocalAudio(localAudio, localUrl);
+          } else if (localUrl) {
+            URL.revokeObjectURL(localUrl);
+            if (objectUrlRef.current === localUrl) {
+              objectUrlRef.current = null;
+            }
+          }
+          if (!mountedRef.current || playSeqRef.current !== seq) return;
           // Fall back to Windows native PlaySoundW channel if WebView audio is blocked.
-          cleanupAudioElement();
           await playViaNativeFallback(channel, id, key, seq, clip.duration_ms);
         }
       } catch (err) {
-        if (playSeqRef.current !== seq) return;
+        if (!mountedRef.current || playSeqRef.current !== seq) return;
         cleanupAudioElement();
+        if (nativeChannelRef.current === channel) {
+          nativeChannelRef.current = null;
+        }
+        activeKeyRef.current = null;
         setLoadingKey(null);
         setPlayingKey(null);
         onNotice(null, `音频播放失败：${parseAppError(err).message}`);
@@ -529,11 +650,11 @@ export function useAudioClipPlayer(
     },
     [
       cleanupAudioElement,
-      loadingKey,
+      disposeLocalAudio,
       onNotice,
       playViaNativeFallback,
-      playingKey,
       stop,
+      stopNativeSerialized,
     ],
   );
 

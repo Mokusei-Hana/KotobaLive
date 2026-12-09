@@ -103,6 +103,20 @@ function toAnchorRectLike(rect: DOMRect): AnchorRectLike {
   };
 }
 
+function mergeSessionsSorted(
+  prev: SessionSummary[],
+  incoming: SessionSummary[],
+): SessionSummary[] {
+  const byId = new Map<string, SessionSummary>();
+  for (const sess of prev) {
+    byId.set(sess.id, sess);
+  }
+  for (const sess of incoming) {
+    byId.set(sess.id, sess);
+  }
+  return Array.from(byId.values()).sort((a, b) => b.started_at - a.started_at);
+}
+
 function SearchHitHighlight({
   text,
   query,
@@ -154,6 +168,7 @@ export function HistoryView({
   const [loadingUtterances, setLoadingUtterances] = useState(false);
   const [loadingMoreUtterances, setLoadingMoreUtterances] = useState(false);
   const [hasMoreUtterances, setHasMoreUtterances] = useState(false);
+  const [utterancesError, setUtterancesError] = useState<string | null>(null);
   const [showFurigana, setShowFurigana] = useState(config.overlay.show_furigana);
 
   // Search state
@@ -171,9 +186,28 @@ export function HistoryView({
     utteranceId: string;
     seq: number;
   } | null>(null);
+  const mountedRef = useRef(true);
   const jumpSeqRef = useRef(0);
+  const jumpHitSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
+  const sessionListSeqRef = useRef(0);
+  const loadingSessionsRef = useRef(false);
+  const serverLoadedCountRef = useRef(0);
+  const serverSessionIdsRef = useRef<Set<string>>(new Set());
+  const sessionsRef = useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
   const searchSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      sessionListSeqRef.current += 1;
+      searchSeqRef.current += 1;
+      jumpHitSeqRef.current += 1;
+    };
+  }, []);
 
   // Inline rename & delete state
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(
@@ -205,34 +239,50 @@ export function HistoryView({
   const loadSessions = useCallback(
     async (append = false) => {
       if (!isTauriRuntime()) return;
+      if (append && loadingSessionsRef.current) return;
+      const seq = ++sessionListSeqRef.current;
+      const offset = append ? serverLoadedCountRef.current : 0;
+      loadingSessionsRef.current = true;
       setLoadingSessions(true);
       try {
-        const offset = append ? sessions.length : 0;
         const batch = await ipc.historyListSessions(SESSIONS_PAGE_SIZE, offset);
-        setHasMoreSessions(batch.length >= SESSIONS_PAGE_SIZE);
-        setSessions((prev) => {
-          const next = append ? [...prev, ...batch] : batch;
-          if (!append) {
-            setSelectedSessionId((curr) => {
-              if (curr && next.some((s) => s.id === curr)) return curr;
-              return next[0]?.id ?? null;
-            });
+        if (!mountedRef.current || sessionListSeqRef.current !== seq) return;
+        if (append) {
+          if (offset !== serverLoadedCountRef.current) return;
+          serverLoadedCountRef.current += batch.length;
+          for (const s of batch) {
+            serverSessionIdsRef.current.add(s.id);
           }
-          return next;
-        });
+          setHasMoreSessions(batch.length >= SESSIONS_PAGE_SIZE);
+          setSessions((prev) => mergeSessionsSorted(prev, batch));
+        } else {
+          serverLoadedCountRef.current = batch.length;
+          serverSessionIdsRef.current = new Set(batch.map((s) => s.id));
+          setHasMoreSessions(batch.length >= SESSIONS_PAGE_SIZE);
+          setSessions(batch);
+          setSelectedSessionId((curr) => {
+            if (curr && batch.some((s) => s.id === curr)) return curr;
+            return batch[0]?.id ?? null;
+          });
+        }
       } catch (err) {
+        if (!mountedRef.current || sessionListSeqRef.current !== seq) return;
         onNotice(null, `加载会话历史失败：${parseAppError(err).message}`);
       } finally {
-        setLoadingSessions(false);
+        if (mountedRef.current && sessionListSeqRef.current === seq) {
+          loadingSessionsRef.current = false;
+          setLoadingSessions(false);
+        }
       }
     },
-    [onNotice, sessions.length],
+    [onNotice],
   );
 
   useEffect(() => {
     void loadSessions(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadSessions]);
+
+  const { stop: stopAudio } = audioPlayer;
 
   const loadSessionUtterances = useCallback(
     async (
@@ -241,9 +291,15 @@ export function HistoryView({
     ) => {
       if (!isTauriRuntime()) return;
       const seq = ++loadSeqRef.current;
+      void stopAudio();
+      setUtterances([]);
+      setHasMoreUtterances(false);
+      setLoadingMoreUtterances(false);
+      setUtterancesError(null);
       setLoadingUtterances(true);
       selectedAnchorElRef.current = null;
       setActiveLookup(null);
+      setJumpRequest(null);
 
       try {
         let collected: UtteranceRecord[] = [];
@@ -257,7 +313,7 @@ export function HistoryView({
             UTTERANCES_PAGE_SIZE,
             offset,
           );
-          if (loadSeqRef.current !== seq) return;
+          if (!mountedRef.current || loadSeqRef.current !== seq) return;
           collected = collected.concat(page);
           offset += page.length;
           more = page.length >= UTTERANCES_PAGE_SIZE;
@@ -268,7 +324,7 @@ export function HistoryView({
           if (offset >= 4000) break;
         }
 
-        if (loadSeqRef.current !== seq) return;
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setUtterances(collected);
         setHasMoreUtterances(more);
 
@@ -280,23 +336,33 @@ export function HistoryView({
           setHighlightedUtteranceId(null);
         }
       } catch (err) {
-        if (loadSeqRef.current !== seq) return;
-        onNotice(null, `加载会话字幕失败：${parseAppError(err).message}`);
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        const msg = parseAppError(err).message;
+        setUtterancesError(msg);
+        onNotice(null, `加载会话字幕失败：${msg}`);
       } finally {
-        if (loadSeqRef.current === seq) {
+        if (mountedRef.current && loadSeqRef.current === seq) {
           setLoadingUtterances(false);
         }
       }
     },
-    [onNotice],
+    [onNotice, stopAudio],
   );
 
   // Load utterances whenever selected session changes (unless jumpToHit triggers its own load).
   const skipNextAutoLoadRef = useRef(false);
   useEffect(() => {
     if (!selectedSessionId) {
+      loadSeqRef.current += 1;
+      void stopAudio();
       setUtterances([]);
       setHasMoreUtterances(false);
+      setLoadingUtterances(false);
+      setLoadingMoreUtterances(false);
+      setUtterancesError(null);
+      selectedAnchorElRef.current = null;
+      setActiveLookup(null);
+      setJumpRequest(null);
       return;
     }
     if (skipNextAutoLoadRef.current) {
@@ -304,10 +370,16 @@ export function HistoryView({
       return;
     }
     void loadSessionUtterances(selectedSessionId);
-  }, [loadSessionUtterances, selectedSessionId]);
+  }, [loadSessionUtterances, selectedSessionId, stopAudio]);
 
   const handleLoadMoreUtterances = useCallback(async () => {
-    if (!selectedSessionId || loadingMoreUtterances || !hasMoreUtterances) {
+    if (
+      !selectedSessionId ||
+      loadingUtterances ||
+      loadingMoreUtterances ||
+      !hasMoreUtterances ||
+      utterancesError
+    ) {
       return;
     }
     if (!isTauriRuntime()) return;
@@ -319,7 +391,7 @@ export function HistoryView({
         UTTERANCES_PAGE_SIZE,
         utterances.length,
       );
-      if (loadSeqRef.current !== seq) return;
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setUtterances((prev) => {
         const seen = new Set(prev.map((u) => u.id));
         const deduped = nextPage.filter((u) => !seen.has(u.id));
@@ -327,20 +399,32 @@ export function HistoryView({
       });
       setHasMoreUtterances(nextPage.length >= UTTERANCES_PAGE_SIZE);
     } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       onNotice(null, `加载更多字幕失败：${parseAppError(err).message}`);
     } finally {
-      setLoadingMoreUtterances(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoadingMoreUtterances(false);
+      }
     }
   }, [
     hasMoreUtterances,
     loadingMoreUtterances,
+    loadingUtterances,
     onNotice,
     selectedSessionId,
     utterances.length,
+    utterancesError,
   ]);
 
-  // Debounced full-text search
+  // Debounced full-text search (scoped strictly to effectiveScopeKey so cross-session jumps
+  // in "all" mode never re-trigger search or force-reopen the results drawer).
+  const effectiveSearchSessionId =
+    searchScope === "current" ? selectedSessionId : null;
+  const effectiveScopeKey =
+    searchScope === "all" ? "all" : `current:${selectedSessionId ?? ""}`;
+
   useEffect(() => {
+    const seq = ++searchSeqRef.current;
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       setSearchHits([]);
@@ -348,60 +432,76 @@ export function HistoryView({
       setSearchLoading(false);
       return;
     }
-    if (!isTauriRuntime()) {
-      setSearchOpen(true);
+    if (searchScope === "current" && !effectiveSearchSessionId) {
       setSearchHits([]);
+      setSearchLoading(false);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setSearchHits([]);
+      setSearchLoading(false);
       return;
     }
 
-    const seq = ++searchSeqRef.current;
-    setSearchOpen(true);
+    setSearchHits([]);
     setSearchLoading(true);
     const timer = window.setTimeout(() => {
-      const scopeSessionId =
-        searchScope === "current" ? selectedSessionId : null;
       void ipc
-        .historySearch(trimmed, scopeSessionId, 80)
+        .historySearch(trimmed, effectiveSearchSessionId, 80)
         .then((hits) => {
-          if (searchSeqRef.current !== seq) return;
+          if (!mountedRef.current || searchSeqRef.current !== seq) return;
           setSearchHits(hits);
         })
         .catch((err) => {
-          if (searchSeqRef.current !== seq) return;
+          if (!mountedRef.current || searchSeqRef.current !== seq) return;
+          setSearchHits([]);
           onNotice(null, `全文检索失败：${parseAppError(err).message}`);
         })
         .finally(() => {
-          if (searchSeqRef.current === seq) {
+          if (mountedRef.current && searchSeqRef.current === seq) {
             setSearchLoading(false);
           }
         });
     }, 240);
 
-    return () => window.clearTimeout(timer);
-  }, [onNotice, searchQuery, searchScope, selectedSessionId]);
+    return () => {
+      window.clearTimeout(timer);
+      searchSeqRef.current += 1;
+    };
+  }, [effectiveScopeKey, effectiveSearchSessionId, onNotice, searchQuery, searchScope]);
 
   const handleJumpToHit = useCallback(
     async (hit: UtteranceSearchHit) => {
       const targetSessionId = hit.utterance.session_id;
       const targetUtteranceId = hit.utterance.id;
+      const hitSeq = ++jumpHitSeqRef.current;
       setNarrowPane("detail");
+      setSearchOpen(false);
 
-      // Ensure session is present in left list if it was beyond page 1.
-      if (!sessions.some((s) => s.id === targetSessionId)) {
-        setSessions((prev) => [
-          {
-            id: targetSessionId,
-            title: hit.session_title,
-            source_label: "",
-            source_mode: "",
-            asr_provider: "",
-            glossary_profile_id: null,
-            started_at: hit.session_started_at,
-            ended_at: null,
-            utterance_count: 0,
-          },
-          ...prev,
-        ]);
+      // Fetch real SessionSummary if target session wasn't loaded by sequential pagination yet,
+      // without polluting serverLoadedCountRef or inserting a fake 0-utterance placeholder.
+      if (!sessionsRef.current.some((s) => s.id === targetSessionId)) {
+        if (isTauriRuntime()) {
+          let summary: SessionSummary | null = null;
+          try {
+            summary = await ipc.historyGetSession(targetSessionId);
+          } catch (err) {
+            if (mountedRef.current && jumpHitSeqRef.current === hitSeq) {
+              onNotice(
+                null,
+                `加载目标会话信息失败：${parseAppError(err).message}`,
+              );
+            }
+            return;
+          }
+          if (!mountedRef.current || jumpHitSeqRef.current !== hitSeq) return;
+          if (!summary) {
+            onNotice(null, "目标会话已不存在，请刷新或重新检索。");
+            return;
+          }
+          const resolvedSummary = summary;
+          setSessions((prev) => mergeSessionsSorted(prev, [resolvedSummary]));
+        }
       }
 
       if (
@@ -413,7 +513,6 @@ export function HistoryView({
           utteranceId: targetUtteranceId,
           seq: ++jumpSeqRef.current,
         });
-        setSearchOpen(false);
         return;
       }
 
@@ -421,13 +520,12 @@ export function HistoryView({
         skipNextAutoLoadRef.current = true;
         setSelectedSessionId(targetSessionId);
       }
-      setSearchOpen(false);
       await loadSessionUtterances(targetSessionId, {
         targetUtteranceId,
         highlightAfterLoad: true,
       });
     },
-    [loadSessionUtterances, selectedSessionId, sessions, utterances],
+    [loadSessionUtterances, onNotice, selectedSessionId, utterances],
   );
 
   // Inline rename handlers
@@ -458,12 +556,16 @@ export function HistoryView({
       return;
     }
 
+    sessionListSeqRef.current += 1;
+    loadingSessionsRef.current = false;
+    setLoadingSessions(false);
     setRenameSaving(true);
     try {
       const updated = await ipc.historyRenameSession(
         renamingSessionId,
         trimmed,
       );
+      sessionListSeqRef.current += 1;
       setSessions((prev) =>
         prev.map((s) => (s.id === updated.id ? updated : s)),
       );
@@ -481,23 +583,36 @@ export function HistoryView({
     if (!deleteTarget) return;
     const targetId = deleteTarget.id;
     if (!isTauriRuntime()) {
-      setSessions((prev) => prev.filter((s) => s.id !== targetId));
+      const remaining = sessionsRef.current.filter((s) => s.id !== targetId);
+      setSessions(remaining);
+      if (selectedSessionId === targetId) {
+        setSelectedSessionId(remaining[0]?.id ?? null);
+        setNarrowPane("list");
+      }
       setDeleteTarget(null);
       return;
     }
 
+    sessionListSeqRef.current += 1;
+    loadingSessionsRef.current = false;
+    setLoadingSessions(false);
     setDeleting(true);
     try {
       await audioPlayer.stop();
       await ipc.historyDeleteSession(targetId);
-      setSessions((prev) => {
-        const next = prev.filter((s) => s.id !== targetId);
-        if (selectedSessionId === targetId) {
-          setSelectedSessionId(next[0]?.id ?? null);
-          setNarrowPane("list");
-        }
-        return next;
-      });
+      sessionListSeqRef.current += 1;
+      if (serverSessionIdsRef.current.delete(targetId)) {
+        serverLoadedCountRef.current = Math.max(
+          0,
+          serverLoadedCountRef.current - 1,
+        );
+      }
+      const remaining = sessionsRef.current.filter((s) => s.id !== targetId);
+      setSessions(remaining);
+      if (selectedSessionId === targetId) {
+        setSelectedSessionId(remaining[0]?.id ?? null);
+        setNarrowPane("list");
+      }
       setSearchHits((prev) =>
         prev.filter((h) => h.utterance.session_id !== targetId),
       );
@@ -702,7 +817,11 @@ export function HistoryView({
         <div className="min-w-[200px] flex-1">
           <Input
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setSearchQuery(nextVal);
+              setSearchOpen(Boolean(nextVal.trim()));
+            }}
             onFocus={() => {
               if (searchQuery.trim()) setSearchOpen(true);
             }}
@@ -715,9 +834,11 @@ export function HistoryView({
                   type="button"
                   aria-label="清空搜索"
                   onClick={() => {
+                    searchSeqRef.current += 1;
                     setSearchQuery("");
                     setSearchHits([]);
                     setSearchOpen(false);
+                    setSearchLoading(false);
                   }}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
@@ -732,7 +853,10 @@ export function HistoryView({
           aria-label="搜索范围"
           variant="control"
           value={searchScope}
-          onChange={setSearchScope}
+          onChange={(nextScope) => {
+            setSearchScope(nextScope);
+            if (searchQuery.trim()) setSearchOpen(true);
+          }}
           items={[
             { value: "all", label: "全部会话" },
             { value: "current", label: "当前会话" },
@@ -744,6 +868,7 @@ export function HistoryView({
           size="md"
           aria-label="刷新会话历史"
           title="刷新会话列表"
+          disabled={loadingSessions}
           onClick={() => void loadSessions(false)}
         >
           <RefreshCw
@@ -866,6 +991,7 @@ export function HistoryView({
                       setNarrowPane("detail");
                     }}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (isRenaming) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
@@ -890,8 +1016,20 @@ export function HistoryView({
                           disabled={renameSaving}
                           onChange={(e) => setRenameDraft(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") void commitRename();
-                            if (e.key === "Escape") cancelRename();
+                            if (
+                              e.nativeEvent.isComposing ||
+                              e.keyCode === 229
+                            ) {
+                              return;
+                            }
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void commitRename();
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              cancelRename();
+                            }
                           }}
                           className="h-7 min-w-0 flex-1 rounded-[var(--radius-control)] border border-[var(--accent-border)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] focus:outline-none"
                         />
@@ -1064,6 +1202,24 @@ export function HistoryView({
                 {loadingUtterances ? (
                   <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
                     正在加载字幕时间轴…
+                  </div>
+                ) : utterancesError ? (
+                  <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+                    <EmptyState
+                      title="加载会话字幕失败"
+                      description={utterancesError}
+                      action={
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() =>
+                            void loadSessionUtterances(selectedSession.id)
+                          }
+                        >
+                          重试加载
+                        </Button>
+                      }
+                    />
                   </div>
                 ) : utterances.length === 0 ? (
                   <div className="flex min-h-0 flex-1 items-center justify-center p-6">

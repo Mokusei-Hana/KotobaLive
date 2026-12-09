@@ -107,6 +107,14 @@ impl VocabService {
         repository::list_vocab(&self.db, &filter, now_unix_ms())
     }
 
+    pub fn list_matching_ids(&self, filter: VocabListFilter) -> AppResult<Vec<String>> {
+        repository::list_matching_vocab_ids(&self.db, &filter, now_unix_ms())
+    }
+
+    pub fn list_tags(&self) -> AppResult<Vec<String>> {
+        repository::list_all_tags(&self.db)
+    }
+
     pub fn get(&self, id: &str) -> AppResult<Option<VocabItem>> {
         repository::get_vocab(&self.db, id)
     }

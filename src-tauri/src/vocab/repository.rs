@@ -488,6 +488,45 @@ pub fn list_all_matching_vocab(
     })
 }
 
+pub fn list_matching_vocab_ids(
+    db: &Database,
+    filter: &VocabListFilter,
+    now_ms: i64,
+) -> AppResult<Vec<String>> {
+    let (where_clause, values) = build_vocab_filter_where(filter, now_ms);
+    let sql = format!(
+        "SELECT id
+         FROM vocab_items
+         {where_clause}
+         ORDER BY created_at DESC, rowid DESC"
+    );
+
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+}
+
+pub fn list_all_tags(db: &Database) -> AppResult<Vec<String>> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT trim(je.value) AS tag
+             FROM vocab_items v, json_each(v.tags_json) AS je
+             WHERE typeof(je.value) = 'text' AND trim(je.value) != ''
+             ORDER BY tag COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+}
+
 pub fn update_vocab(
     db: &Database,
     id: &str,

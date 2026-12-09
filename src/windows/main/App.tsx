@@ -59,12 +59,14 @@ export function MainApp({
     profiles,
     selectedProfileId,
     entries,
+    vocabStats,
     statusMessage,
     errorMessage,
     bootstrap,
     applyRemoteConfig,
     applyRemoteOverlayVisible,
     applyRemoteOverlayLocked,
+    refreshVocabStats,
     refreshProfiles,
     selectProfile,
     setOverlayVisible,
@@ -83,26 +85,18 @@ export function MainApp({
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const onboardingAutoCheckedRef = useRef(false);
   const [localConfig, setLocalConfig] = useState<AppConfig>(FALLBACK_APP_CONFIG);
-  const [fetchedDueCount, setFetchedDueCount] = useState<number | undefined>(
-    undefined,
-  );
 
   const tauriMode = isTauriRuntime();
   const canWriteConfig = !tauriMode || configLoaded;
   const effectiveConfig = config ?? localConfig;
-  const effectiveDueReviewCount = dueReviewCount ?? fetchedDueCount;
+  const effectiveDueReviewCount = dueReviewCount ?? vocabStats?.due_count;
 
   const refreshDueReviewCount = useCallback(async () => {
     if (dueReviewCount !== undefined || !isTauriRuntime()) {
       return;
     }
-    try {
-      const stats = await ipc.vocabGetStats();
-      setFetchedDueCount(stats.due_count);
-    } catch {
-      // Non-blocking badge fetch; ignore transient startup errors.
-    }
-  }, [dueReviewCount]);
+    await refreshVocabStats();
+  }, [dueReviewCount, refreshVocabStats]);
 
   const handleRemoteConfig = useCallback(
     (next: AppConfig) => {
@@ -188,12 +182,16 @@ export function MainApp({
     refreshDueReviewCount,
   ]);
 
-  // Refresh due-review count when returning to Live or Review tabs.
+  // Refresh due-review count when returning to Live (or custom reviewView);
+  // default ReviewCenterView shares the same versioned store and refreshes on mount.
   useEffect(() => {
-    if (activeTab === "live" || activeTab === "review") {
+    if (
+      activeTab === "live" ||
+      (activeTab === "review" && reviewView !== undefined)
+    ) {
       void refreshDueReviewCount();
     }
-  }, [activeTab, refreshDueReviewCount]);
+  }, [activeTab, refreshDueReviewCount, reviewView]);
 
   // Auto-dismiss transient toast notifications.
   useEffect(() => {
@@ -548,7 +546,6 @@ export function MainApp({
             <ReviewCenterView
               config={effectiveConfig}
               appDataDir={health?.app_data_dir}
-              onDueReviewCountChange={setFetchedDueCount}
               onNavigateSettings={() => openSettingsSection("dictionaries")}
               onNotice={setNotice}
               onPickSavePath={handlePickSavePath}

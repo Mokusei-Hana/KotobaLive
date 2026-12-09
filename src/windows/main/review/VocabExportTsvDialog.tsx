@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen } from "lucide-react";
 import {
   Button,
@@ -41,10 +41,22 @@ export function VocabExportTsvDialog({
   const [outputPath, setOutputPath] = useState("");
   const [exporting, setExporting] = useState(false);
   const [picking, setPicking] = useState(false);
+  const openInstanceSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const defaultName = `kotobalive_vocab_${formatDateStamp()}.tsv`;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openInstanceSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    openInstanceSeqRef.current += 1;
+    setExporting(false);
     if (!open) return;
     setScope(hasActiveFilter ? "filtered" : "all");
     setOutputPath(buildDefaultExportPath(appDataDir, defaultName));
@@ -69,6 +81,7 @@ export function VocabExportTsvDialog({
   };
 
   const handleExport = async () => {
+    if (exporting) return;
     const trimmed = outputPath.trim();
     if (!trimmed) {
       onNotice(null, "请先填写或选择 TSV 导出路径。");
@@ -79,19 +92,34 @@ export function VocabExportTsvDialog({
       return;
     }
 
+    const instanceSeq = openInstanceSeqRef.current;
     setExporting(true);
     try {
-      const filterToUse = scope === "filtered" ? activeFilter : null;
+      // Strip pagination fields so filtered export always outputs all matching vocab rows.
+      const filterToUse: VocabListFilter | null =
+        scope === "filtered" && activeFilter
+          ? {
+              query: activeFilter.query,
+              tag: activeFilter.tag,
+              state: activeFilter.state,
+              due_only: activeFilter.due_only,
+              unsynced_anki_only: activeFilter.unsynced_anki_only,
+            }
+          : null;
       const res = await ipc.vocabExportTsv(trimmed, filterToUse);
       onNotice(
         `已导出 ${res.exported_count} 条生词至 ${res.output_path}`,
         null,
       );
-      onClose();
+      if (mountedRef.current && openInstanceSeqRef.current === instanceSeq) {
+        onClose();
+      }
     } catch (err) {
       onNotice(null, `导出 TSV 失败：${parseAppError(err).message}`);
     } finally {
-      setExporting(false);
+      if (mountedRef.current && openInstanceSeqRef.current === instanceSeq) {
+        setExporting(false);
+      }
     }
   };
 
