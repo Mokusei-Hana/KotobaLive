@@ -12,7 +12,10 @@ import { Badge, Button, Dialog, Kbd, Switch } from "@/design-system";
 import {
   type AppConfig,
   type AudioCacheStats,
+  type ConfigPatch,
   type ShortcutSettings,
+  type ShortcutSyncFailure,
+  type ShortcutUpdateResult,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
@@ -20,10 +23,14 @@ import { isTauriRuntime } from "../layout";
 import { DEFAULT_SHORTCUTS, formatMb } from "./types";
 
 export interface SystemSectionProps {
+  isActive?: boolean;
   config: AppConfig;
   appDataDir?: string;
   isPortable?: boolean;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
+  onUpdateShortcuts: (
+    shortcuts: ShortcutSettings,
+  ) => Promise<ShortcutUpdateResult>;
   onReopenOnboarding: () => void;
   onNotice: (status: string | null, error?: string | null) => void;
   onOpenDataDir?: () => Promise<void>;
@@ -53,11 +60,136 @@ const SHORTCUT_ITEMS: readonly {
   },
 ];
 
-const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+
+const SUPPORTED_PHYSICAL_KEY_CODES: Readonly<Record<string, string>> = {
+  Space: "Space",
+  Tab: "Tab",
+  Enter: "Enter",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backslash: "Backslash",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Backquote: "Backquote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  NumpadAdd: "NumpadAdd",
+  NumpadSubtract: "NumpadSubtract",
+  NumpadMultiply: "NumpadMultiply",
+  NumpadDivide: "NumpadDivide",
+  NumpadDecimal: "NumpadDecimal",
+};
+
+const MODIFIER_ORDER = ["ctrl", "alt", "shift", "super"] as const;
+
+const MODIFIER_ALIASES: Readonly<
+  Record<string, (typeof MODIFIER_ORDER)[number]>
+> = {
+  ctrl: "ctrl",
+  control: "ctrl",
+  commandorcontrol: "ctrl",
+  cmdorctrl: "ctrl",
+  alt: "alt",
+  option: "alt",
+  shift: "shift",
+  super: "super",
+  meta: "super",
+  cmd: "super",
+  command: "super",
+  win: "super",
+};
+
+const KEY_ALIASES: Readonly<Record<string, string>> = {
+  up: "arrowup",
+  down: "arrowdown",
+  left: "arrowleft",
+  right: "arrowright",
+  esc: "escape",
+  plus: "equal",
+};
+
+function canonicalizeShortcut(raw: string): string | null {
+  const tokens = raw
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (tokens.length === 0) return null;
+
+  const mods = new Set<(typeof MODIFIER_ORDER)[number]>();
+  let mainKey: string | null = null;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    const mod = MODIFIER_ALIASES[lower];
+    if (mod) {
+      mods.add(mod);
+      continue;
+    }
+    if (mainKey !== null) {
+      return null;
+    }
+    if (lower.startsWith("key") && lower.length === 4) {
+      mainKey = lower.slice(3);
+    } else if (lower.startsWith("digit") && lower.length === 6) {
+      mainKey = lower.slice(5);
+    } else {
+      mainKey = KEY_ALIASES[lower] ?? lower;
+    }
+  }
+
+  if (!mainKey) return null;
+  const orderedMods = MODIFIER_ORDER.filter((m) => mods.has(m));
+  return [...orderedMods, mainKey].join("+");
+}
+
+const RESERVED_COMPANION_CANONICAL = canonicalizeShortcut("Ctrl+Shift+M");
+
+function mapPhysicalCodeToShortcutKey(code: string): string | null {
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3);
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  if (/^Numpad[0-9]$/.test(code)) {
+    return code;
+  }
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    return code;
+  }
+  return SUPPORTED_PHYSICAL_KEY_CODES[code] ?? null;
+}
 
 function normalizeRecordedKey(event: KeyboardEvent): string | null {
-  if (event.key === "Escape") return null;
-  if (MODIFIER_KEYS.has(event.key)) return null;
+  if (event.code === "Escape" || event.key === "Escape") return null;
+  if (MODIFIER_CODES.has(event.code)) return null;
+
+  const mainKey = mapPhysicalCodeToShortcutKey(event.code);
+  if (!mainKey) return null;
 
   const parts: string[] = [];
   if (event.ctrlKey) parts.push("Ctrl");
@@ -65,41 +197,46 @@ function normalizeRecordedKey(event: KeyboardEvent): string | null {
   if (event.shiftKey) parts.push("Shift");
   if (event.metaKey) parts.push("Super");
 
-  const isFunctionKey = /^F([1-9]|1[0-2])$/i.test(event.key);
+  const isFunctionKey = /^F([1-9]|1[0-2])$/.test(mainKey);
   if (parts.length === 0 && !isFunctionKey) {
     return null;
   }
 
-  let mainKey = "";
-  if (event.code.startsWith("Key") && event.code.length === 4) {
-    mainKey = event.code.slice(3).toUpperCase();
-  } else if (event.code.startsWith("Digit") && event.code.length === 6) {
-    mainKey = event.code.slice(5);
-  } else if (isFunctionKey) {
-    mainKey = event.key.toUpperCase();
-  } else if (event.key === " ") {
-    mainKey = "Space";
-  } else if (event.key.length === 1) {
-    mainKey = event.key.toUpperCase();
-  } else {
-    mainKey = event.key;
-  }
-
-  if (!mainKey) return null;
   parts.push(mainKey);
   return parts.join("+");
 }
 
+const SHORTCUT_ACTION_LABELS: Readonly<Record<string, string>> = {
+  toggle_overlay: "显示/隐藏悬浮窗",
+  toggle_click_through_lock: "锁定/解锁全穿透",
+  toggle_capture: "开始/停止实时捕获",
+};
+
+function formatShortcutFailures(failures: ShortcutSyncFailure[]): string {
+  return failures
+    .map((f) => {
+      const name = SHORTCUT_ACTION_LABELS[f.action] ?? f.action;
+      return `${name}（${f.shortcut || "空"}）：${f.reason}`;
+    })
+    .join("；");
+}
+
 export function SystemSection({
+  isActive = true,
   config,
   appDataDir,
   isPortable,
-  onSaveConfig,
+  onPatchConfig,
+  onUpdateShortcuts,
   onReopenOnboarding,
   onNotice,
   onOpenDataDir,
 }: SystemSectionProps) {
   const [recordingKey, setRecordingKey] = useState<ShortcutKey | null>(null);
+  const [savingShortcuts, setSavingShortcuts] = useState(false);
+  const [shortcutErrors, setShortcutErrors] = useState<
+    Record<string, ShortcutSyncFailure>
+  >({});
   const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
   const [resolvedDataDir, setResolvedDataDir] = useState<string>(
     appDataDir ?? "",
@@ -167,70 +304,176 @@ export function SystemSection({
   ]);
 
   useEffect(() => {
+    if (!isActive) {
+      setRecordingKey(null);
+      return;
+    }
     void refreshSystemStats();
-  }, [refreshSystemStats]);
+  }, [isActive, refreshSystemStats]);
+
+  // Listen for out-of-band backend global shortcut registration failures.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const unlisten = ipc
+      .onOverlayShortcutError((failures) => {
+        if (disposed || failures.length === 0) return;
+        setShortcutErrors((prev) => {
+          const next = { ...prev };
+          for (const item of failures) {
+            next[item.action] = item;
+          }
+          return next;
+        });
+        onNotice(
+          null,
+          `全局快捷键注册失败（已保留原有效绑定）：${formatShortcutFailures(failures)}`,
+        );
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
+    return () => {
+      disposed = true;
+      void unlisten.then((fn) => fn());
+    };
+  }, [onNotice]);
+
+  const applyShortcuts = useCallback(
+    async (
+      nextShortcuts: ShortcutSettings,
+      targetActions: ShortcutKey[],
+      successMsg: string,
+    ) => {
+      setSavingShortcuts(true);
+      try {
+        const res = await onUpdateShortcuts(nextShortcuts);
+        const failedByAction = new Map<string, ShortcutSyncFailure>();
+        for (const f of res.failures) {
+          failedByAction.set(f.action, f);
+        }
+        setShortcutErrors((prev) => {
+          const next = { ...prev };
+          for (const act of targetActions) {
+            const failure = failedByAction.get(act);
+            if (failure) {
+              next[act] = failure;
+            } else {
+              delete next[act];
+            }
+          }
+          for (const f of res.failures) {
+            next[f.action] = f;
+          }
+          return next;
+        });
+
+        if (res.failures.length > 0) {
+          onNotice(
+            null,
+            `快捷键注册失败（已保留原有效绑定）：${formatShortcutFailures(res.failures)}`,
+          );
+        } else {
+          onNotice(successMsg);
+        }
+      } catch (err) {
+        onNotice(null, `更新快捷键失败：${parseAppError(err).message}`);
+      } finally {
+        setSavingShortcuts(false);
+      }
+    },
+    [onNotice, onUpdateShortcuts],
+  );
 
   // Global key-combo capture while recording a shortcut
   useEffect(() => {
-    if (!recordingKey) return;
+    if (!recordingKey || !isActive) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
 
-      if (event.key === "Escape") {
+      if (event.code === "Escape" || event.key === "Escape") {
         setRecordingKey(null);
         return;
       }
 
+      if (MODIFIER_CODES.has(event.code)) {
+        return;
+      }
+
       const combo = normalizeRecordedKey(event);
-      if (!combo) return;
+      if (!combo) {
+        onNotice(
+          null,
+          "该按键暂不支持作为全局快捷键，请使用 Ctrl / Alt / Shift 搭配常规字母、数字、小键盘或 F1–F12",
+        );
+        return;
+      }
+
+      const comboCanonical = canonicalizeShortcut(combo);
+      if (
+        comboCanonical &&
+        RESERVED_COMPANION_CANONICAL &&
+        comboCanonical === RESERVED_COMPANION_CANONICAL
+      ) {
+        onNotice(
+          null,
+          "Ctrl+Shift+M 为窗口内收折伴随条保留热键，请换一组全局组合键",
+        );
+        return;
+      }
 
       const duplicate = (
         Object.entries(config.shortcuts) as [ShortcutKey, string][]
-      ).find(
-        ([key, val]) =>
-          key !== recordingKey && val.toLowerCase() === combo.toLowerCase(),
-      );
+      ).find(([key, val]) => {
+        if (key === recordingKey) return false;
+        const existingCanonical = canonicalizeShortcut(val);
+        return (
+          existingCanonical !== null &&
+          comboCanonical !== null &&
+          existingCanonical === comboCanonical
+        );
+      });
       if (duplicate) {
         onNotice(null, `快捷键 ${combo} 已被其他操作占用，请换一组组合键`);
         return;
       }
 
+      const targetKey = recordingKey;
       const nextShortcuts: ShortcutSettings = {
         ...config.shortcuts,
-        [recordingKey]: combo,
+        [targetKey]: combo,
       };
       setRecordingKey(null);
-      void onSaveConfig({ ...config, shortcuts: nextShortcuts })
-        .then(() => onNotice(`已更新全局快捷键为 ${combo}`))
-        .catch((err) =>
-          onNotice(null, `保存快捷键失败：${parseAppError(err).message}`),
-        );
+      void applyShortcuts(
+        nextShortcuts,
+        [targetKey],
+        `已更新全局快捷键为 ${combo}`,
+      );
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [config, onNotice, onSaveConfig, recordingKey]);
+  }, [applyShortcuts, config.shortcuts, isActive, onNotice, recordingKey]);
 
   const handleResetShortcuts = async () => {
     setRecordingKey(null);
-    try {
-      await onSaveConfig({
-        ...config,
-        shortcuts: { ...DEFAULT_SHORTCUTS },
-      });
-      onNotice("已恢复默认全局快捷键");
-    } catch (err) {
-      onNotice(null, `重置快捷键失败：${parseAppError(err).message}`);
-    }
+    await applyShortcuts(
+      { ...DEFAULT_SHORTCUTS },
+      ["toggle_overlay", "toggle_click_through_lock", "toggle_capture"],
+      "已恢复默认全局快捷键",
+    );
   };
 
   const handleToggleMinimizeToTray = (minimize_to_tray: boolean) => {
-    void onSaveConfig({
-      ...config,
-      minimize_to_tray,
-    })
+    void onPatchConfig({ minimize_to_tray })
       .then(() =>
         onNotice(
           minimize_to_tray
@@ -244,10 +487,7 @@ export function SystemSection({
   };
 
   const handleToggleRetainAudio = (retain_session_audio: boolean) => {
-    void onSaveConfig({
-      ...config,
-      storage: { ...config.storage, retain_session_audio },
-    })
+    void onPatchConfig({ storage: { retain_session_audio } })
       .then(() => void refreshSystemStats())
       .catch((err) =>
         onNotice(null, `保存音频保留策略失败：${parseAppError(err).message}`),
@@ -258,10 +498,7 @@ export function SystemSection({
     const clamped = Math.max(64, Math.min(4096, Math.round(maxMbDraft)));
     setMaxMbDraft(clamped);
     if (clamped === config.storage.audio_cache_max_mb) return;
-    void onSaveConfig({
-      ...config,
-      storage: { ...config.storage, audio_cache_max_mb: clamped },
-    })
+    void onPatchConfig({ storage: { audio_cache_max_mb: clamped } })
       .then(() => {
         onNotice(`临时会话音频缓存上限已更新为 ${clamped} MB`);
         void refreshSystemStats();
@@ -356,6 +593,7 @@ export function SystemSection({
           <Button
             size="sm"
             variant="ghost"
+            loading={savingShortcuts}
             leftIcon={<RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />}
             onClick={() => void handleResetShortcuts()}
           >
@@ -367,6 +605,7 @@ export function SystemSection({
           {SHORTCUT_ITEMS.map((item) => {
             const isRecording = recordingKey === item.key;
             const currentCombo = config.shortcuts[item.key];
+            const syncFailure = shortcutErrors[item.key];
             return (
               <div
                 key={item.key}
@@ -379,6 +618,12 @@ export function SystemSection({
                   <p className="mt-0.5 text-xs text-[var(--text-muted)]">
                     {item.description}
                   </p>
+                  {syncFailure && (
+                    <p className="mt-1 text-[11.5px] text-[var(--status-danger)]">
+                      注册 {syncFailure.shortcut || "快捷键"} 失败：
+                      {syncFailure.reason}（当前保持 {currentCombo || "未绑定"}）
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">
@@ -390,6 +635,7 @@ export function SystemSection({
                   <Button
                     size="sm"
                     variant={isRecording ? "primary" : "secondary"}
+                    disabled={savingShortcuts}
                     leftIcon={
                       <Keyboard className="h-3.5 w-3.5" strokeWidth={1.5} />
                     }

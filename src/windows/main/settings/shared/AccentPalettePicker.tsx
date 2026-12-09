@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Pipette, ShieldCheck } from "lucide-react";
 import {
   Badge,
@@ -30,9 +30,13 @@ export function AccentPalettePicker({
     [accentCustomHex],
   );
   const [hexDraft, setHexDraft] = useState(normalizedCustom);
+  const [isHexFocused, setIsHexFocused] = useState(false);
+  const isHexFocusedRef = useRef(false);
 
   useEffect(() => {
-    setHexDraft(normalizedCustom);
+    if (!isHexFocusedRef.current) {
+      setHexDraft(normalizedCustom);
+    }
   }, [normalizedCustom]);
 
   const palette = useMemo(
@@ -207,14 +211,22 @@ export function AccentPalettePicker({
           <input
             type="text"
             aria-label="自定义推色 HEX 色值"
-            value={isCustomActive ? hexDraft : palette.seedHex}
+            value={isHexFocused || isCustomActive ? hexDraft : palette.seedHex}
             onFocus={() => {
-              if (!isCustomActive) {
+              isHexFocusedRef.current = true;
+              setIsHexFocused(true);
+              setHexDraft(isCustomActive ? hexDraft : palette.seedHex);
+            }}
+            onChange={(e) => commitCustomHex(e.target.value)}
+            onBlur={() => {
+              isHexFocusedRef.current = false;
+              setIsHexFocused(false);
+              if (HEX_PATTERN.test(hexDraft.trim())) {
+                setHexDraft(normalizeHex(hexDraft, normalizedCustom));
+              } else {
                 setHexDraft(normalizedCustom);
               }
             }}
-            onChange={(e) => commitCustomHex(e.target.value)}
-            onBlur={() => setHexDraft(normalizedCustom)}
             placeholder="#E0759A"
             maxLength={7}
             className="kl-font-mono h-6 w-[78px] rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11.5px] text-[var(--text-primary)] focus:border-[var(--accent-border)] focus:outline-none"

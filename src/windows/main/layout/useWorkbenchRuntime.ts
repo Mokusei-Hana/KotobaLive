@@ -121,10 +121,8 @@ export interface WorkbenchRuntime {
   playingUtteranceId: string | null;
   togglePlayAudioClip: (utteranceId: string) => Promise<void>;
   stopAudioPlayback: () => void;
-  applyScenePreset: (
-    preset: ScenePreset,
-    configBase?: AppConfig,
-  ) => Promise<void>;
+  applyScenePreset: (preset: ScenePreset) => Promise<void>;
+  syncActivatedScenePreset: (preset: ScenePreset) => Promise<void>;
 }
 
 function isTranslationDeltaEvent(
@@ -938,6 +936,42 @@ export function useWorkbenchRuntime({
     [onNotice, playingUtteranceId, stopAudioPlayback],
   );
 
+  const runPresetSideEffects = useCallback(
+    async (preset: ScenePreset, seq: number, notifySuccess: boolean) => {
+      const preferred = preferredAudioModeToSourceKind(
+        preset.preferred_audio_mode,
+      );
+      if (preferred) {
+        if (audioStatusRef.current.running) {
+          pendingPresetAudioModeRef.current = preferred;
+          setPendingPresetAudioMode(preferred);
+        } else {
+          pendingPresetAudioModeRef.current = null;
+          setPendingPresetAudioMode(null);
+          setSourceKind(preferred);
+        }
+      }
+
+      if (isTauriRuntime()) {
+        try {
+          await ipc.glossarySetActiveProfile(
+            preset.glossary_profile_id ?? null,
+          );
+          await refreshGlossaryProfiles();
+        } catch (err) {
+          const parsed = parseAppError(err);
+          onNotice(null, `场景已切换，但术语表联动失败：${parsed.message}`);
+          return;
+        }
+      }
+
+      if (notifySuccess && seq === presetApplySeqRef.current) {
+        onNotice(`已切换至「${preset.name}」场景预设`);
+      }
+    },
+    [onNotice, refreshGlossaryProfiles],
+  );
+
   const applyScenePreset = useCallback(
     async (preset: ScenePreset) => {
       const seq = ++presetApplySeqRef.current;
@@ -955,45 +989,34 @@ export function useWorkbenchRuntime({
             return;
           }
 
-          const preferred = preferredAudioModeToSourceKind(
-            preset.preferred_audio_mode,
-          );
-          if (preferred) {
-            if (audioStatusRef.current.running) {
-              pendingPresetAudioModeRef.current = preferred;
-              setPendingPresetAudioMode(preferred);
-            } else {
-              pendingPresetAudioModeRef.current = null;
-              setPendingPresetAudioMode(null);
-              setSourceKind(preferred);
-            }
-          }
-
-          if (isTauriRuntime()) {
-            try {
-              await ipc.glossarySetActiveProfile(
-                preset.glossary_profile_id ?? null,
-              );
-              await refreshGlossaryProfiles();
-            } catch (err) {
-              const parsed = parseAppError(err);
-              onNotice(
-                null,
-                `场景已切换，但术语表联动失败：${parsed.message}`,
-              );
-              return;
-            }
-          }
-
-          if (seq === presetApplySeqRef.current) {
-            onNotice(`已切换至「${preset.name}」场景预设`);
-          }
+          await runPresetSideEffects(preset, seq, true);
         });
 
       presetApplyChainRef.current = task.catch(() => {});
       await task;
     },
-    [onNotice, refreshGlossaryProfiles, upsertScenePreset],
+    [runPresetSideEffects, upsertScenePreset],
+  );
+
+  // Syncs audio mode and active glossary for a preset already activated atomically by backend
+  // (e.g. `onboarding_complete`) without calling `scene_preset_upsert` or mutating the template.
+  const syncActivatedScenePreset = useCallback(
+    async (preset: ScenePreset) => {
+      const seq = ++presetApplySeqRef.current;
+
+      const task = presetApplyChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (seq !== presetApplySeqRef.current) {
+            return;
+          }
+          await runPresetSideEffects(preset, seq, false);
+        });
+
+      presetApplyChainRef.current = task.catch(() => {});
+      await task;
+    },
+    [runPresetSideEffects],
   );
 
   const closeFallbackDialog = useCallback(() => {
@@ -1049,5 +1072,6 @@ export function useWorkbenchRuntime({
     togglePlayAudioClip,
     stopAudioPlayback,
     applyScenePreset,
+    syncActivatedScenePreset,
   };
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Eye,
@@ -26,22 +26,27 @@ import {
 } from "@/design-system";
 import {
   type AppConfig,
+  type ConfigPatch,
   type ConnectionTestResult,
   type LlmPreset,
   type LlmProfileConfig,
   type LlmProviderEndpoint,
   type TranslationRole,
-  type TranslationSettings,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
 import { isTauriRuntime } from "../layout";
 import { LlmPresetQuickFill } from "./shared";
-import { TARGET_LANGUAGE_OPTIONS } from "./types";
+import {
+  TARGET_LANGUAGE_OPTIONS,
+  shouldClearApiKeyOnPresetChange,
+} from "./types";
 
 export interface TranslationSectionProps {
   config: AppConfig;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
+  onUpsertProvider: (endpoint: LlmProviderEndpoint) => Promise<AppConfig>;
+  onDeleteProvider: (id: string) => Promise<AppConfig>;
   onNotice: (status: string | null, error?: string | null) => void;
   onTestProviderEndpoint?: (
     endpoint: LlmProviderEndpoint,
@@ -64,11 +69,18 @@ function slugifyProviderId(name: string): string {
 
 export function TranslationSection({
   config,
-  onSaveConfig,
+  onPatchConfig,
+  onUpsertProvider,
+  onDeleteProvider,
   onNotice,
   onTestProviderEndpoint,
 }: TranslationSectionProps) {
-  const [draft, setDraft] = useState<TranslationSettings>(config.translation);
+  const [realtimeDraft, setRealtimeDraft] = useState<LlmProfileConfig>(
+    config.translation.realtime_model,
+  );
+  const [explainDraft, setExplainDraft] = useState<LlmProfileConfig>(
+    config.translation.explain_model,
+  );
   const [saving, setSaving] = useState(false);
 
   const [showRealtimeKey, setShowRealtimeKey] = useState(false);
@@ -103,71 +115,166 @@ export function TranslationSection({
   const [advancedRoleTab, setAdvancedRoleTab] =
     useState<TranslationRole>("realtime");
 
-  useEffect(() => {
-    setDraft(config.translation);
-  }, [config.translation]);
+  const realtimeDraftRef = useRef(realtimeDraft);
+  realtimeDraftRef.current = realtimeDraft;
+  const explainDraftRef = useRef(explainDraft);
+  explainDraftRef.current = explainDraft;
 
-  const isDirty = useMemo(
-    () => JSON.stringify(draft) !== JSON.stringify(config.translation),
-    [config.translation, draft],
+  const syncedRealtimeKeyRef = useRef<string>(
+    JSON.stringify(config.translation.realtime_model),
   );
+  const syncedExplainKeyRef = useRef<string>(
+    JSON.stringify(config.translation.explain_model),
+  );
+  const roleTestSeqRef = useRef<Record<TranslationRole, number>>({
+    realtime: 0,
+    explain: 0,
+  });
 
-  const persistTranslation = async (
-    nextTranslation: TranslationSettings,
-    successMsg?: string,
-  ) => {
+  // Sync each role draft independently ONLY when its persisted config actually changed
+  // AND the local draft is currently clean (never wipe unsaved edits on unrelated `config:updated`).
+  const realtimeKey = JSON.stringify(config.translation.realtime_model);
+  useEffect(() => {
+    if (realtimeKey === syncedRealtimeKeyRef.current) return;
+    const wasClean =
+      JSON.stringify(realtimeDraftRef.current) === syncedRealtimeKeyRef.current;
+    syncedRealtimeKeyRef.current = realtimeKey;
+    if (wasClean) {
+      setRealtimeDraft(config.translation.realtime_model);
+    }
+  }, [config.translation.realtime_model, realtimeKey]);
+
+  const explainKey = JSON.stringify(config.translation.explain_model);
+  useEffect(() => {
+    if (explainKey === syncedExplainKeyRef.current) return;
+    const wasClean =
+      JSON.stringify(explainDraftRef.current) === syncedExplainKeyRef.current;
+    syncedExplainKeyRef.current = explainKey;
+    if (wasClean) {
+      setExplainDraft(config.translation.explain_model);
+    }
+  }, [config.translation.explain_model, explainKey]);
+
+  const isRealtimeDirty = useMemo(
+    () => JSON.stringify(realtimeDraft) !== realtimeKey,
+    [realtimeDraft, realtimeKey],
+  );
+  const isExplainDirty = useMemo(
+    () => JSON.stringify(explainDraft) !== explainKey,
+    [explainDraft, explainKey],
+  );
+  const isAnyRoleDirty = isRealtimeDirty || isExplainDirty;
+
+  const sanitizeRoleDraft = (profile: LlmProfileConfig): LlmProfileConfig => ({
+    ...profile,
+    base_url: profile.base_url.trim(),
+    api_key: profile.api_key.trim(),
+    model: profile.model.trim(),
+  });
+
+  const persistRole = async (role: TranslationRole, successMsg: string) => {
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        translation: nextTranslation,
-      });
-      if (successMsg) onNotice(successMsg);
+      if (role === "realtime") {
+        const sanitized = sanitizeRoleDraft(realtimeDraft);
+        const saved = await onPatchConfig({
+          translation: { realtime_model: sanitized },
+        });
+        syncedRealtimeKeyRef.current = JSON.stringify(
+          saved.translation.realtime_model,
+        );
+        setRealtimeDraft(saved.translation.realtime_model);
+      } else {
+        const sanitized = sanitizeRoleDraft(explainDraft);
+        const saved = await onPatchConfig({
+          translation: { explain_model: sanitized },
+        });
+        syncedExplainKeyRef.current = JSON.stringify(
+          saved.translation.explain_model,
+        );
+        setExplainDraft(saved.translation.explain_model);
+      }
+      onNotice(successMsg);
     } catch (err) {
       onNotice(null, `保存翻译配置失败：${parseAppError(err).message}`);
-      throw err;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const persistDirtyRoles = async () => {
+    const patch: NonNullable<ConfigPatch["translation"]> = {};
+    if (isRealtimeDirty) {
+      patch.realtime_model = sanitizeRoleDraft(realtimeDraft);
+    }
+    if (isExplainDirty) {
+      patch.explain_model = sanitizeRoleDraft(explainDraft);
+    }
+    if (Object.keys(patch).length === 0) return;
+
+    setSaving(true);
+    try {
+      const saved = await onPatchConfig({ translation: patch });
+      if (patch.realtime_model) {
+        syncedRealtimeKeyRef.current = JSON.stringify(
+          saved.translation.realtime_model,
+        );
+        setRealtimeDraft(saved.translation.realtime_model);
+      }
+      if (patch.explain_model) {
+        syncedExplainKeyRef.current = JSON.stringify(
+          saved.translation.explain_model,
+        );
+        setExplainDraft(saved.translation.explain_model);
+      }
+      onNotice("已保存翻译与 AI 语境解析配置");
+    } catch (err) {
+      onNotice(null, `保存翻译配置失败：${parseAppError(err).message}`);
     } finally {
       setSaving(false);
     }
   };
 
   const patchRealtime = (patch: Partial<LlmProfileConfig>) => {
-    setDraft((prev) => ({
-      ...prev,
-      realtime_model: { ...prev.realtime_model, ...patch },
-    }));
+    setRealtimeDraft((prev) => ({ ...prev, ...patch }));
   };
 
   const patchExplain = (patch: Partial<LlmProfileConfig>) => {
-    setDraft((prev) => ({
-      ...prev,
-      explain_model: { ...prev.explain_model, ...patch },
-    }));
+    setExplainDraft((prev) => ({ ...prev, ...patch }));
   };
 
   const handleToggleEnabled = (enabled: boolean) => {
-    const next = { ...draft, enabled };
-    setDraft(next);
-    void persistTranslation(next);
+    void onPatchConfig({ translation: { enabled } }).catch((err) => {
+      onNotice(null, `切换实时翻译开关失败：${parseAppError(err).message}`);
+    });
   };
 
   const handleTargetLangChange = (target_language: string) => {
-    const next = { ...draft, target_language };
-    setDraft(next);
-    void persistTranslation(next);
+    void onPatchConfig({ translation: { target_language } }).catch((err) => {
+      onNotice(null, `保存目标翻译语言失败：${parseAppError(err).message}`);
+    });
   };
 
   const handleToggleExplainFollows = (explain_follows_realtime: boolean) => {
-    const next = { ...draft, explain_follows_realtime };
-    setDraft(next);
-    void persistTranslation(next);
+    void onPatchConfig({ translation: { explain_follows_realtime } }).catch(
+      (err) => {
+        onNotice(null, `更新语境解析复用设置失败：${parseAppError(err).message}`);
+      },
+    );
   };
 
   const applyPresetToRole = (role: TranslationRole, preset: LlmPreset) => {
+    const prevBaseUrl =
+      role === "realtime" ? realtimeDraft.base_url : explainDraft.base_url;
+    const clearKey = shouldClearApiKeyOnPresetChange(
+      prevBaseUrl,
+      preset.base_url,
+    );
     if (role === "realtime") {
       patchRealtime({
         name: `${preset.name} 实时翻译`,
         base_url: preset.base_url,
+        ...(clearKey ? { api_key: "" } : {}),
         model: preset.default_model,
         temperature: preset.recommended_temperature,
       });
@@ -175,11 +282,16 @@ export function TranslationSection({
       patchExplain({
         name: `${preset.name} 语境解析`,
         base_url: preset.base_url,
+        ...(clearKey ? { api_key: "" } : {}),
         model: preset.default_model,
         temperature: Math.max(0.2, preset.recommended_temperature),
       });
     }
-    onNotice(`已填充「${preset.name}」默认端点与模型，请填写 API Key（本地模型可留空）并保存`);
+    onNotice(
+      clearKey
+        ? `已填充「${preset.name}」默认端点与模型并清空原 API Key，请填写对应密钥（本地模型可留空）并保存`
+        : `已填充「${preset.name}」默认端点与模型，请填写 API Key（本地模型可留空）并保存`,
+    );
   };
 
   const applyPoolEndpointToRole = (
@@ -195,25 +307,39 @@ export function TranslationSection({
       });
       onNotice(`已将端点「${endpoint.name}」填入全局实时翻译`);
     } else {
-      setDraft((prev) => ({
-        ...prev,
-        explain_follows_realtime: false,
-        explain_model: {
-          ...prev.explain_model,
-          name: endpoint.name,
-          base_url: endpoint.base_url,
-          api_key: endpoint.api_key,
-          model: endpoint.default_model,
-        },
-      }));
+      patchExplain({
+        name: endpoint.name,
+        base_url: endpoint.base_url,
+        api_key: endpoint.api_key,
+        model: endpoint.default_model,
+      });
+      if (config.translation.explain_follows_realtime) {
+        void onPatchConfig({
+          translation: { explain_follows_realtime: false },
+        }).catch((err) => {
+          onNotice(null, `切换独立解析模型失败：${parseAppError(err).message}`);
+        });
+      }
       onNotice(`已将端点「${endpoint.name}」填入点词 AI 语境解析`);
     }
   };
 
   const handleTestRole = async (role: TranslationRole) => {
-    if (isDirty) {
-      await persistTranslation(draft);
-    }
+    const seq = ++roleTestSeqRef.current[role];
+    const sourceProfile =
+      role === "explain" && !config.translation.explain_follows_realtime
+        ? explainDraft
+        : realtimeDraft;
+
+    const candidateEndpoint: LlmProviderEndpoint = {
+      id: role,
+      name:
+        sourceProfile.name.trim() ||
+        (role === "realtime" ? "实时翻译" : "AI 语境解析"),
+      base_url: sourceProfile.base_url.trim(),
+      api_key: sourceProfile.api_key.trim(),
+      default_model: sourceProfile.model.trim(),
+    };
 
     if (!isTauriRuntime()) {
       setRoleTestResults((prev) => ({
@@ -230,7 +356,11 @@ export function TranslationSection({
 
     setTestingRole(role);
     try {
-      const res = await ipc.translateTestProfile(role);
+      // Test candidate role parameters directly without persisting half-edited drafts to disk.
+      const res = onTestProviderEndpoint
+        ? await onTestProviderEndpoint(candidateEndpoint)
+        : await ipc.translateTestEndpoint(candidateEndpoint);
+      if (seq !== roleTestSeqRef.current[role]) return;
       setRoleTestResults((prev) => ({ ...prev, [role]: res }));
       if (res.ok) {
         onNotice(
@@ -240,6 +370,7 @@ export function TranslationSection({
         onNotice(null, `测试连接未通过：${res.message}`);
       }
     } catch (err) {
+      if (seq !== roleTestSeqRef.current[role]) return;
       const msg = parseAppError(err).message;
       setRoleTestResults((prev) => ({
         ...prev,
@@ -247,11 +378,13 @@ export function TranslationSection({
       }));
       onNotice(null, `测试连接失败：${msg}`);
     } finally {
-      setTestingRole(null);
+      if (seq === roleTestSeqRef.current[role]) {
+        setTestingRole((cur) => (cur === role ? null : cur));
+      }
     }
   };
 
-  // --- Provider Pool CRUD ---
+  // --- Provider Pool CRUD (atomic per-endpoint IPCs; never touches role drafts) ---
   const openNewProviderForm = () => {
     setShowPoolKey(false);
     setEditingProviderId("__new__");
@@ -288,42 +421,34 @@ export function TranslationSection({
       default_model,
     };
 
-    const nextProviders = isNew
-      ? [...draft.providers, sanitized]
-      : draft.providers.map((p) => (p.id === sanitized.id ? sanitized : p));
-
-    const nextTranslation = { ...draft, providers: nextProviders };
-    setDraft(nextTranslation);
-    setEditingProviderId(null);
-    await persistTranslation(
-      nextTranslation,
-      isNew
-        ? `已将「${sanitized.name}」加入全局翻译端点池`
-        : `已更新翻译端点「${sanitized.name}」`,
-    );
+    setSaving(true);
+    try {
+      await onUpsertProvider(sanitized);
+      setEditingProviderId(null);
+      onNotice(
+        isNew
+          ? `已将「${sanitized.name}」加入全局翻译端点池`
+          : `已更新翻译端点「${sanitized.name}」`,
+      );
+    } catch (err) {
+      onNotice(null, `保存端点失败：${parseAppError(err).message}`);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleConfirmDeleteProvider = async () => {
     if (!deleteProviderTarget) return;
     const removedId = deleteProviderTarget.id;
     const removedName = deleteProviderTarget.name;
-    const nextProviders = draft.providers.filter((p) => p.id !== removedId);
-    const nextTranslation = { ...draft, providers: nextProviders };
-    const nextPresets = config.scene_presets.map((preset) =>
-      preset.translation_provider_override === removedId
-        ? { ...preset, translation_provider_override: null }
-        : preset,
-    );
 
-    setDeleteProviderTarget(null);
-    setDraft(nextTranslation);
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        translation: nextTranslation,
-        scene_presets: nextPresets,
-      });
+      await onDeleteProvider(removedId);
+      setDeleteProviderTarget(null);
+      if (editingProviderId === removedId) {
+        setEditingProviderId(null);
+      }
       onNotice(`已删除端点「${removedName}」`);
     } catch (err) {
       onNotice(null, `删除端点失败：${parseAppError(err).message}`);
@@ -372,12 +497,12 @@ export function TranslationSection({
 
   const insertPlaceholder = (role: TranslationRole, token: string) => {
     if (role === "realtime") {
-      const cur = draft.realtime_model.system_prompt;
+      const cur = realtimeDraft.system_prompt;
       patchRealtime({
         system_prompt: cur ? `${cur}${cur.endsWith(" ") ? "" : " "}${token}` : token,
       });
     } else {
-      const cur = draft.explain_model.system_prompt;
+      const cur = explainDraft.system_prompt;
       patchExplain({
         system_prompt: cur ? `${cur}${cur.endsWith(" ") ? "" : " "}${token}` : token,
       });
@@ -385,9 +510,12 @@ export function TranslationSection({
   };
 
   const activeAdvancedModel =
-    advancedRoleTab === "realtime" ? draft.realtime_model : draft.explain_model;
+    advancedRoleTab === "realtime" ? realtimeDraft : explainDraft;
   const patchAdvancedModel =
     advancedRoleTab === "realtime" ? patchRealtime : patchExplain;
+  const isAdvancedRoleDirty =
+    advancedRoleTab === "realtime" ? isRealtimeDirty : isExplainDirty;
+  const providers = config.translation.providers;
 
   return (
     <div className="flex flex-col gap-5">
@@ -395,7 +523,7 @@ export function TranslationSection({
       <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Switch
-            checked={draft.enabled}
+            checked={config.translation.enabled}
             onChange={handleToggleEnabled}
             label="启用实时双语翻译"
             description="关闭后仅显示原文字幕，仍可随时点击词条使用离线词典与 AI 语境解析"
@@ -405,21 +533,19 @@ export function TranslationSection({
             <div className="w-[170px]">
               <Select
                 aria-label="默认目标翻译语言"
-                value={draft.target_language}
+                value={config.translation.target_language}
                 onChange={(e) => handleTargetLangChange(e.target.value)}
                 options={[...TARGET_LANGUAGE_OPTIONS]}
               />
             </div>
 
-            {isDirty && (
+            {isAnyRoleDirty && (
               <Button
                 size="md"
                 variant="primary"
                 loading={saving}
                 leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                onClick={() =>
-                  void persistTranslation(draft, "已保存翻译与 AI 语境解析配置")
-                }
+                onClick={() => void persistDirtyRoles()}
               >
                 保存更改
               </Button>
@@ -436,7 +562,7 @@ export function TranslationSection({
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                 全局翻译服务商 / 端点池
               </h2>
-              <Badge tone="neutral">{draft.providers.length} 个端点</Badge>
+              <Badge tone="neutral">{providers.length} 个端点</Badge>
             </div>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
               集中维护多套命名端点与 API Key，供「预设与术语」按 ID 覆写引用（API Key 绝不在各场景间重复存储）。
@@ -476,12 +602,19 @@ export function TranslationSection({
               compact
               label="从预设快速填入端点"
               onSelectPreset={(preset) =>
-                setProviderForm((prev) => ({
-                  ...prev,
-                  name: prev.name || preset.name,
-                  base_url: preset.base_url,
-                  default_model: preset.default_model,
-                }))
+                setProviderForm((prev) => {
+                  const clearKey = shouldClearApiKeyOnPresetChange(
+                    prev.base_url,
+                    preset.base_url,
+                  );
+                  return {
+                    ...prev,
+                    name: prev.name || preset.name,
+                    base_url: preset.base_url,
+                    api_key: clearKey ? "" : prev.api_key,
+                    default_model: preset.default_model,
+                  };
+                })
               }
             />
 
@@ -565,7 +698,7 @@ export function TranslationSection({
         )}
 
         {/* Provider List */}
-        {draft.providers.length === 0 ? (
+        {providers.length === 0 ? (
           <div className="p-4">
             <EmptyState
               icon={<Server className="h-4 w-4" strokeWidth={1.5} />}
@@ -585,7 +718,7 @@ export function TranslationSection({
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-subtle)]">
-            {draft.providers.map((ep) => {
+            {providers.map((ep) => {
               const refCount = referencedPresetCount(ep.id);
               const testRes = providerTestResults[ep.id];
               return (
@@ -699,14 +832,14 @@ export function TranslationSection({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Input
               label="API Base URL"
-              value={draft.realtime_model.base_url}
+              value={realtimeDraft.base_url}
               onChange={(e) => patchRealtime({ base_url: e.target.value })}
               placeholder="https://api.deepseek.com/v1"
             />
             <Input
               label="API Key（本地模型可留空）"
               type={showRealtimeKey ? "text" : "password"}
-              value={draft.realtime_model.api_key}
+              value={realtimeDraft.api_key}
               onChange={(e) => patchRealtime({ api_key: e.target.value })}
               placeholder="sk-..."
               trailing={
@@ -726,7 +859,7 @@ export function TranslationSection({
             />
             <Input
               label="模型名称"
-              value={draft.realtime_model.model}
+              value={realtimeDraft.model}
               onChange={(e) => patchRealtime({ model: e.target.value })}
               placeholder="deepseek-chat / gpt-4o-mini"
             />
@@ -737,11 +870,11 @@ export function TranslationSection({
               <Button
                 size="sm"
                 variant="primary"
-                disabled={!isDirty}
+                disabled={!isRealtimeDirty}
                 loading={saving}
                 leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
                 onClick={() =>
-                  void persistTranslation(draft, "已保存实时翻译模型配置")
+                  void persistRole("realtime", "已保存实时翻译模型配置")
                 }
               >
                 保存配置
@@ -793,20 +926,20 @@ export function TranslationSection({
           </div>
 
           <Switch
-            checked={draft.explain_follows_realtime}
+            checked={config.translation.explain_follows_realtime}
             onChange={handleToggleExplainFollows}
             label="复用实时翻译连接"
           />
         </div>
 
         <div className="flex flex-col gap-4 px-4 py-4">
-          {draft.explain_follows_realtime ? (
+          {config.translation.explain_follows_realtime ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs">
               <span className="text-[var(--text-secondary)]">
                 当前自动跟随实时翻译端点：
                 <span className="kl-font-mono ml-1 text-[var(--text-primary)]">
-                  {draft.realtime_model.model || "未设置模型"} @{" "}
-                  {draft.realtime_model.base_url || "未设置端点"}
+                  {realtimeDraft.model || "未设置模型"} @{" "}
+                  {realtimeDraft.base_url || "未设置端点"}
                 </span>
               </span>
               <Button
@@ -829,14 +962,14 @@ export function TranslationSection({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <Input
                   label="API Base URL"
-                  value={draft.explain_model.base_url}
+                  value={explainDraft.base_url}
                   onChange={(e) => patchExplain({ base_url: e.target.value })}
                   placeholder="https://api.openai.com/v1"
                 />
                 <Input
                   label="API Key（本地模型可留空）"
                   type={showExplainKey ? "text" : "password"}
-                  value={draft.explain_model.api_key}
+                  value={explainDraft.api_key}
                   onChange={(e) => patchExplain({ api_key: e.target.value })}
                   placeholder="sk-..."
                   trailing={
@@ -858,7 +991,7 @@ export function TranslationSection({
                 />
                 <Input
                   label="模型名称"
-                  value={draft.explain_model.model}
+                  value={explainDraft.model}
                   onChange={(e) => patchExplain({ model: e.target.value })}
                   placeholder="gpt-4o / deepseek-chat"
                 />
@@ -869,11 +1002,11 @@ export function TranslationSection({
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={!isDirty}
+                    disabled={!isExplainDirty}
                     loading={saving}
                     leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
                     onClick={() =>
-                      void persistTranslation(draft, "已保存 AI 语境解析模型配置")
+                      void persistRole("explain", "已保存 AI 语境解析模型配置")
                     }
                   >
                     保存配置
@@ -911,7 +1044,8 @@ export function TranslationSection({
             </>
           )}
 
-          {draft.explain_follows_realtime && roleTestResults.explain && (
+          {config.translation.explain_follows_realtime &&
+            roleTestResults.explain && (
             <div className="flex justify-end">
               <Badge
                 tone={roleTestResults.explain.ok ? "live" : "danger"}
@@ -937,8 +1071,8 @@ export function TranslationSection({
         title="高级推理参数与 Prompt 模板"
         subtitle="自定义系统提示词占位符、温度、上下文滑窗句数与超时"
         badge={
-          <Badge tone={isDirty ? "warn" : "neutral"}>
-            上下文 {draft.realtime_model.context_window_sentences} 句
+          <Badge tone={isAnyRoleDirty ? "warn" : "neutral"}>
+            上下文 {realtimeDraft.context_window_sentences} 句
           </Badge>
         }
         defaultOpen={false}
@@ -1073,11 +1207,16 @@ export function TranslationSection({
             <Button
               size="sm"
               variant="primary"
-              disabled={!isDirty}
+              disabled={!isAdvancedRoleDirty}
               loading={saving}
               leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
               onClick={() =>
-                void persistTranslation(draft, "已保存高级推理参数与 Prompt 模板")
+                void persistRole(
+                  advancedRoleTab,
+                  advancedRoleTab === "realtime"
+                    ? "已保存实时翻译高级参数与 Prompt 模板"
+                    : "已保存 AI 语境解析高级参数与 Prompt 模板",
+                )
               }
             >
               保存高级参数

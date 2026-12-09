@@ -3,8 +3,12 @@ import type { WordLookupSavePayload } from "@/components";
 import { Button, Toast, broadcastThemePreview, useThemeSync } from "@/design-system";
 import {
   type AppConfig,
+  type ConfigPatch,
   type LlmProviderEndpoint,
+  type OverlaySettingsPatch,
   type ScenePreset,
+  type ShortcutSettings,
+  type ShortcutUpdateResult,
   type ThemeMode,
   ipc,
   parseAppError,
@@ -42,6 +46,86 @@ export interface MainAppProps {
 
 const THEME_CYCLE_ORDER: readonly ThemeMode[] = ["system", "light", "dark"];
 
+function applyOverlayPatchLocally(
+  overlay: AppConfig["overlay"],
+  patch: OverlaySettingsPatch,
+): AppConfig["overlay"] {
+  return {
+    ...overlay,
+    ...(patch.display_mode !== undefined
+      ? { display_mode: patch.display_mode }
+      : {}),
+    ...(patch.show_furigana !== undefined
+      ? { show_furigana: patch.show_furigana }
+      : {}),
+    ...(patch.click_through_locked !== undefined
+      ? { click_through_locked: patch.click_through_locked }
+      : {}),
+    ...(patch.opacity !== undefined
+      ? { opacity: Math.max(0, Math.min(1, patch.opacity)) }
+      : {}),
+    ...(patch.max_lines !== undefined
+      ? { max_lines: Math.max(1, Math.min(3, patch.max_lines)) }
+      : {}),
+    ...(patch.font_size !== undefined
+      ? { font_size: Math.max(14, Math.min(48, patch.font_size)) }
+      : {}),
+    ...(patch.ruby_size !== undefined
+      ? { ruby_size: Math.max(8, Math.min(24, patch.ruby_size)) }
+      : {}),
+    ...(patch.font_family !== undefined
+      ? { font_family: patch.font_family?.trim() || null }
+      : {}),
+    ...(patch.original_color !== undefined
+      ? { original_color: patch.original_color?.trim() || null }
+      : {}),
+    ...(patch.translation_color !== undefined
+      ? { translation_color: patch.translation_color?.trim() || null }
+      : {}),
+    ...(patch.use_accent_highlight !== undefined
+      ? { use_accent_highlight: patch.use_accent_highlight }
+      : {}),
+  };
+}
+
+function applyConfigPatchLocally(
+  base: AppConfig,
+  patch: ConfigPatch,
+): AppConfig {
+  return {
+    ...base,
+    ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
+    ...(patch.appearance !== undefined
+      ? { appearance: { ...base.appearance, ...patch.appearance } }
+      : {}),
+    ...(patch.asr !== undefined
+      ? { asr: { ...base.asr, ...patch.asr } }
+      : {}),
+    ...(patch.translation !== undefined
+      ? { translation: { ...base.translation, ...patch.translation } }
+      : {}),
+    ...(patch.overlay !== undefined
+      ? { overlay: applyOverlayPatchLocally(base.overlay, patch.overlay) }
+      : {}),
+    ...(patch.storage !== undefined
+      ? { storage: { ...base.storage, ...patch.storage } }
+      : {}),
+    ...(patch.minimize_to_tray !== undefined
+      ? { minimize_to_tray: patch.minimize_to_tray }
+      : {}),
+    ...(patch.model_mirror !== undefined
+      ? { model_mirror: patch.model_mirror }
+      : {}),
+    ...(patch.custom_mirror_url !== undefined
+      ? { custom_mirror_url: patch.custom_mirror_url?.trim() || null }
+      : {}),
+    ...(patch.proxy_mode !== undefined ? { proxy_mode: patch.proxy_mode } : {}),
+    ...(patch.custom_proxy_url !== undefined
+      ? { custom_proxy_url: patch.custom_proxy_url?.trim() || null }
+      : {}),
+  };
+}
+
 export function MainApp({
   dueReviewCount,
   onSaveVocab,
@@ -72,10 +156,15 @@ export function MainApp({
     setOverlayVisible,
     setOverlayLocked,
     saveConfig,
+    patchConfigAtomic,
     setThemeAtomic,
     patchOverlayAtomic,
     upsertScenePresetAtomic,
     deleteScenePresetAtomic,
+    upsertTranslationProviderAtomic,
+    deleteTranslationProviderAtomic,
+    completeOnboardingAtomic,
+    updateShortcutsAtomic,
     setNotice,
   } = useAppStore();
 
@@ -85,6 +174,8 @@ export function MainApp({
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const onboardingAutoCheckedRef = useRef(false);
   const [localConfig, setLocalConfig] = useState<AppConfig>(FALLBACK_APP_CONFIG);
+  const localConfigRef = useRef(localConfig);
+  localConfigRef.current = localConfig;
 
   const tauriMode = isTauriRuntime();
   const canWriteConfig = !tauriMode || configLoaded;
@@ -100,8 +191,11 @@ export function MainApp({
 
   const handleRemoteConfig = useCallback(
     (next: AppConfig) => {
-      setLocalConfig(next);
       applyRemoteConfig(next);
+      const confirmed = useAppStore.getState().config;
+      if (confirmed) {
+        setLocalConfig(confirmed);
+      }
     },
     [applyRemoteConfig],
   );
@@ -110,6 +204,7 @@ export function MainApp({
     {
       theme: effectiveConfig.theme,
       appearance: effectiveConfig.appearance,
+      configRevision: effectiveConfig.config_revision,
     },
     handleRemoteConfig,
   );
@@ -214,8 +309,7 @@ export function MainApp({
   const persistConfig = useCallback(
     async (next: AppConfig) => {
       ensureConfigWritable();
-      const prev = useAppStore.getState().config ?? localConfig;
-      setLocalConfig(next);
+      const fallbackPrev = useAppStore.getState().config ?? localConfigRef.current;
       broadcastThemePreview({
         theme: next.theme,
         appearance: next.appearance,
@@ -225,19 +319,178 @@ export function MainApp({
           const saved = await saveConfig(next);
           setLocalConfig(saved);
         } catch (err) {
-          // Roll back optimistic local preview on persistence failure and propagate error.
-          setLocalConfig(prev);
+          // Roll back theme preview to the latest confirmed store config (never stale pre-request snapshot).
+          const latest = useAppStore.getState().config ?? fallbackPrev;
+          setLocalConfig(latest);
           broadcastThemePreview({
-            theme: prev.theme,
-            appearance: prev.appearance,
+            theme: latest.theme,
+            appearance: latest.appearance,
           });
           throw err;
         }
       } else {
+        setLocalConfig(next);
         useAppStore.setState({ config: next });
       }
     },
-    [ensureConfigWritable, localConfig, saveConfig],
+    [ensureConfigWritable, saveConfig],
+  );
+
+  const handlePatchConfig = useCallback(
+    async (patch: ConfigPatch): Promise<AppConfig> => {
+      ensureConfigWritable();
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      const affectsTheme =
+        patch.theme !== undefined || patch.appearance !== undefined;
+      if (affectsTheme) {
+        broadcastThemePreview({
+          theme: patch.theme ?? base.theme,
+          appearance: { ...base.appearance, ...patch.appearance },
+        });
+      }
+      if (isTauriRuntime()) {
+        try {
+          const saved = await patchConfigAtomic(patch);
+          setLocalConfig(saved);
+          return saved;
+        } catch (err) {
+          if (affectsTheme) {
+            const latest = useAppStore.getState().config ?? base;
+            broadcastThemePreview({
+              theme: latest.theme,
+              appearance: latest.appearance,
+            });
+          }
+          throw err;
+        }
+      }
+      const next = applyConfigPatchLocally(base, patch);
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [ensureConfigWritable, patchConfigAtomic],
+  );
+
+  const handleSetTheme = useCallback(
+    async (theme: ThemeMode): Promise<AppConfig> => {
+      ensureConfigWritable();
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      broadcastThemePreview({
+        theme,
+        appearance: base.appearance,
+      });
+      if (isTauriRuntime()) {
+        try {
+          const saved = await setThemeAtomic(theme);
+          setLocalConfig(saved);
+          return saved;
+        } catch (err) {
+          const latest = useAppStore.getState().config ?? base;
+          broadcastThemePreview({
+            theme: latest.theme,
+            appearance: latest.appearance,
+          });
+          throw err;
+        }
+      }
+      const next: AppConfig = { ...base, theme };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [ensureConfigWritable, setThemeAtomic],
+  );
+
+  const handlePatchOverlay = useCallback(
+    async (patch: OverlaySettingsPatch): Promise<AppConfig> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const saved = await patchOverlayAtomic(patch);
+        setLocalConfig(saved);
+        return saved;
+      }
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      const next: AppConfig = {
+        ...base,
+        overlay: applyOverlayPatchLocally(base.overlay, patch),
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [ensureConfigWritable, patchOverlayAtomic],
+  );
+
+  const handleUpsertTranslationProvider = useCallback(
+    async (endpoint: LlmProviderEndpoint): Promise<AppConfig> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const saved = await upsertTranslationProviderAtomic(endpoint);
+        setLocalConfig(saved);
+        return saved;
+      }
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      const exists = base.translation.providers.some((p) => p.id === endpoint.id);
+      const nextProviders = exists
+        ? base.translation.providers.map((p) =>
+            p.id === endpoint.id ? endpoint : p,
+          )
+        : [...base.translation.providers, endpoint];
+      const next: AppConfig = {
+        ...base,
+        translation: { ...base.translation, providers: nextProviders },
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [ensureConfigWritable, upsertTranslationProviderAtomic],
+  );
+
+  const handleDeleteTranslationProvider = useCallback(
+    async (id: string): Promise<AppConfig> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const saved = await deleteTranslationProviderAtomic(id);
+        setLocalConfig(saved);
+        return saved;
+      }
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      const next: AppConfig = {
+        ...base,
+        translation: {
+          ...base.translation,
+          providers: base.translation.providers.filter((p) => p.id !== id),
+        },
+        scene_presets: base.scene_presets.map((preset) =>
+          preset.translation_provider_override === id
+            ? { ...preset, translation_provider_override: null }
+            : preset,
+        ),
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [deleteTranslationProviderAtomic, ensureConfigWritable],
+  );
+
+  const handleUpdateShortcuts = useCallback(
+    async (shortcuts: ShortcutSettings): Promise<ShortcutUpdateResult> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const res = await updateShortcutsAtomic(shortcuts);
+        setLocalConfig(res.config);
+        return res;
+      }
+      const base = useAppStore.getState().config ?? localConfigRef.current;
+      const next: AppConfig = { ...base, shortcuts };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return { config: next, failures: [] };
+    },
+    [ensureConfigWritable, updateShortcutsAtomic],
   );
 
   const handleUpsertScenePreset = useCallback(
@@ -387,13 +640,81 @@ export function MainApp({
     }
   }, [canWriteConfig, localConfig, patchOverlayAtomic, setNotice]);
 
+  const handleSetOverlayVisible = useCallback(
+    async (visible: boolean) => {
+      if (!isTauriRuntime()) {
+        useAppStore.setState({ overlayVisible: visible });
+        return;
+      }
+      await setOverlayVisible(visible);
+    },
+    [setOverlayVisible],
+  );
+
   const handleToggleOverlayVisible = useCallback(() => {
-    if (!isTauriRuntime()) {
-      useAppStore.setState({ overlayVisible: !overlayVisible });
-      return;
-    }
-    void setOverlayVisible(!overlayVisible);
-  }, [overlayVisible, setOverlayVisible]);
+    void handleSetOverlayVisible(!overlayVisible);
+  }, [handleSetOverlayVisible, overlayVisible]);
+
+  const { syncActivatedScenePreset } = runtime;
+
+  const handleCompleteOnboarding = useCallback(
+    async (scenePresetId: string | null, forceOriginalOnly: boolean) => {
+      ensureConfigWritable();
+      let saved: AppConfig;
+      if (isTauriRuntime()) {
+        saved = await completeOnboardingAtomic(scenePresetId, forceOriginalOnly);
+        setLocalConfig(saved);
+      } else {
+        const base = useAppStore.getState().config ?? localConfigRef.current;
+        const target = scenePresetId
+          ? (base.scene_presets.find((p) => p.id === scenePresetId) ?? null)
+          : null;
+        const next: AppConfig = {
+          ...base,
+          appearance: {
+            ...base.appearance,
+            onboarding_completed: true,
+          },
+          active_scene_preset_id: target
+            ? target.id
+            : base.active_scene_preset_id,
+          translation: {
+            ...base.translation,
+            enabled: forceOriginalOnly
+              ? false
+              : target
+                ? target.translation_enabled
+                : base.translation.enabled,
+          },
+          overlay: target
+            ? {
+                ...base.overlay,
+                show_furigana: target.show_furigana,
+                opacity: target.overlay_opacity,
+                max_lines: target.overlay_max_lines,
+                font_size: target.overlay_font_size,
+                display_mode: forceOriginalOnly
+                  ? "original_only"
+                  : target.display_mode,
+              }
+            : forceOriginalOnly
+              ? { ...base.overlay, display_mode: "original_only" }
+              : base.overlay,
+        };
+        setLocalConfig(next);
+        useAppStore.setState({ config: next });
+        saved = next;
+      }
+
+      if (scenePresetId) {
+        const activated = saved.scene_presets.find((p) => p.id === scenePresetId);
+        if (activated) {
+          await syncActivatedScenePreset(activated);
+        }
+      }
+    },
+    [completeOnboardingAtomic, ensureConfigWritable, syncActivatedScenePreset],
+  );
 
   const handleToggleOverlayLocked = useCallback(() => {
     if (!isTauriRuntime()) {
@@ -560,7 +881,12 @@ export function MainApp({
               appDataDir={health?.app_data_dir}
               isPortable={health?.is_portable}
               initialSection={settingsSection}
-              onSaveConfig={persistConfig}
+              onPatchConfig={handlePatchConfig}
+              onSetTheme={handleSetTheme}
+              onPatchOverlay={handlePatchOverlay}
+              onUpsertTranslationProvider={handleUpsertTranslationProvider}
+              onDeleteTranslationProvider={handleDeleteTranslationProvider}
+              onUpdateShortcuts={handleUpdateShortcuts}
               onReopenOnboarding={() => setOnboardingOpen(true)}
               onNotice={setNotice}
               onPickOpenFile={handlePickOpenFile}
@@ -577,9 +903,10 @@ export function MainApp({
         config={effectiveConfig}
         resolvedThemeMode={resolvedMode}
         overlayVisible={overlayVisible}
-        onSaveConfig={persistConfig}
-        onApplyPreset={runtime.applyScenePreset}
-        onToggleOverlayVisible={handleToggleOverlayVisible}
+        onPatchConfig={handlePatchConfig}
+        onPatchOverlay={handlePatchOverlay}
+        onCompleteOnboarding={handleCompleteOnboarding}
+        onSetOverlayVisible={handleSetOverlayVisible}
         onClose={() => setOnboardingOpen(false)}
         onNotice={setNotice}
         onPickOpenFile={handlePickOpenFile}

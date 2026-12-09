@@ -42,7 +42,7 @@ export interface ScenePresetsViewProps {
     activate: boolean,
   ) => Promise<AppConfig>;
   onDeleteScenePreset: (id: string) => Promise<AppConfig>;
-  onApplyPreset: (preset: ScenePreset, configBase?: AppConfig) => Promise<void>;
+  onApplyPreset: (preset: ScenePreset) => Promise<void>;
   onOpenGlossaryProfile: (profileId: string | null) => void;
   onNotice: (status: string | null, error?: string | null) => void;
 }

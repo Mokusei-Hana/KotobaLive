@@ -8,19 +8,25 @@ import {
   Select,
   Switch,
 } from "@/design-system";
-import type {
-  AppConfig,
-  OverlaySettings,
-  SubtitleDisplayMode,
-  ThemeMode,
+import {
+  type AppConfig,
+  type ConfigPatch,
+  type OverlaySettings,
+  type OverlaySettingsPatch,
+  type SubtitleDisplayMode,
+  type ThemeMode,
+  parseAppError,
 } from "@/lib/ipc";
 import { AccentPalettePicker, OverlayLivePreview } from "./shared";
 import { FONT_FAMILY_PRESETS } from "./types";
 
 export interface AppearanceSectionProps {
+  isActive?: boolean;
   config: AppConfig;
   resolvedThemeMode: ResolvedThemeMode;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onSetTheme: (theme: ThemeMode) => Promise<AppConfig>;
+  onPatchOverlay: (patch: OverlaySettingsPatch) => Promise<AppConfig>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onNotice: (status: string | null, error?: string | null) => void;
 }
 
@@ -29,9 +35,12 @@ const KNOWN_FONT_VALUES = new Set<string>(
 );
 
 export function AppearanceSection({
+  isActive = true,
   config,
   resolvedThemeMode,
-  onSaveConfig,
+  onSetTheme,
+  onPatchOverlay,
+  onPatchConfig,
   onNotice,
 }: AppearanceSectionProps) {
   // Optimistic local mirror for silky-smooth slider / color picker dragging
@@ -43,65 +52,93 @@ export function AppearanceSection({
     return cur.length > 0 && !KNOWN_FONT_VALUES.has(cur);
   });
 
-  const configRef = useRef(config);
-  configRef.current = config;
   const saveTimerRef = useRef<number | null>(null);
+  const pendingOverlayPatchRef = useRef<OverlaySettingsPatch>({});
+  const latestOverlayRef = useRef<OverlaySettings>(config.overlay);
+  latestOverlayRef.current = config.overlay;
+  const syncedOverlayKeyRef = useRef<string>(JSON.stringify(config.overlay));
 
+  const overlayKey = JSON.stringify(config.overlay);
   useEffect(() => {
-    setOverlayDraft(config.overlay);
+    if (overlayKey === syncedOverlayKeyRef.current) return;
+    syncedOverlayKeyRef.current = overlayKey;
+    setOverlayDraft({
+      ...config.overlay,
+      ...pendingOverlayPatchRef.current,
+    });
     const cur = config.overlay.font_family ?? "";
     if (cur.length > 0 && !KNOWN_FONT_VALUES.has(cur)) {
       setCustomFontMode(true);
     }
-  }, [config.overlay]);
+  }, [config.overlay, overlayKey]);
+
+  const flushPendingOverlayPatch = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const patch = pendingOverlayPatchRef.current;
+    if (Object.keys(patch).length === 0) return;
+    pendingOverlayPatchRef.current = {};
+    void onPatchOverlay(patch).catch((err) => {
+      setOverlayDraft({
+        ...latestOverlayRef.current,
+        ...pendingOverlayPatchRef.current,
+      });
+      onNotice(null, `保存悬浮窗外观配置失败：${parseAppError(err).message}`);
+    });
+  }, [onNotice, onPatchOverlay]);
+
+  const flushRef = useRef(flushPendingOverlayPatch);
+  flushRef.current = flushPendingOverlayPatch;
+
+  // Flush any pending debounced slider/font edits on section switch or unmount.
+  useEffect(() => {
+    if (!isActive) {
+      flushRef.current();
+    }
+  }, [isActive]);
 
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-      }
+      flushRef.current();
     };
   }, []);
 
   const commitOverlayPatch = useCallback(
-    (patch: Partial<OverlaySettings>, immediate = false) => {
-      setOverlayDraft((prev) => {
-        const nextOverlay: OverlaySettings = { ...prev, ...patch };
+    (patch: OverlaySettingsPatch, immediate = false) => {
+      setOverlayDraft((prev) => ({ ...prev, ...patch }));
+      pendingOverlayPatchRef.current = {
+        ...pendingOverlayPatchRef.current,
+        ...patch,
+      };
+
+      if (immediate) {
+        flushPendingOverlayPatch();
+      } else {
         if (saveTimerRef.current !== null) {
           window.clearTimeout(saveTimerRef.current);
+        }
+        saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
-        }
-        const persist = () => {
-          void onSaveConfig({
-            ...configRef.current,
-            overlay: nextOverlay,
-          }).catch(() => {
-            onNotice(null, "保存悬浮窗外观配置失败");
-          });
-        };
-
-        if (immediate) {
-          persist();
-        } else {
-          saveTimerRef.current = window.setTimeout(() => {
-            saveTimerRef.current = null;
-            persist();
-          }, 120);
-        }
-        return nextOverlay;
-      });
+          flushPendingOverlayPatch();
+        }, 120);
+      }
     },
-    [onNotice, onSaveConfig],
+    [flushPendingOverlayPatch],
   );
 
   const handleThemeChange = (theme: ThemeMode) => {
-    void onSaveConfig({ ...config, theme });
+    void onSetTheme(theme).catch((err) => {
+      onNotice(null, `切换主题失败：${parseAppError(err).message}`);
+    });
   };
 
   const handleReducedMotionChange = (reduced_motion: boolean) => {
-    void onSaveConfig({
-      ...config,
-      appearance: { ...config.appearance, reduced_motion },
+    void onPatchConfig({
+      appearance: { reduced_motion },
+    }).catch((err) => {
+      onNotice(null, `保存动态效果偏好失败：${parseAppError(err).message}`);
     });
   };
 
@@ -109,13 +146,13 @@ export function AppearanceSection({
     accent_preset: string;
     accent_custom_hex: string;
   }) => {
-    void onSaveConfig({
-      ...config,
+    void onPatchConfig({
       appearance: {
-        ...config.appearance,
         accent_preset: next.accent_preset,
         accent_custom_hex: next.accent_custom_hex,
       },
+    }).catch((err) => {
+      onNotice(null, `保存推色配置失败：${parseAppError(err).message}`);
     });
   };
 

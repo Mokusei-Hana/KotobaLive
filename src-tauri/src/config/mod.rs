@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -681,9 +682,17 @@ pub struct ModelDownloadNetworkConfig {
     pub custom_proxy_url: Option<String>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Monotonic runtime commit revision for cross-window stale-response rejection
+    /// (stripped when persisting `config.json`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub config_revision: u64,
     pub theme: ThemeMode,
     #[serde(default)]
     pub appearance: AppearanceSettings,
@@ -722,6 +731,7 @@ impl AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_revision: 0,
             theme: ThemeMode::default(),
             appearance: AppearanceSettings::default(),
             asr: AsrSettings::default(),
@@ -745,13 +755,14 @@ type OnCommitHook = Arc<dyn Fn(&AppConfig) + Send + Sync>;
 pub struct ConfigStore {
     path: PathBuf,
     state: RwLock<AppConfig>,
+    revision: AtomicU64,
     write_lock: Mutex<()>,
     on_commit: RwLock<Option<OnCommitHook>>,
 }
 
 impl ConfigStore {
     pub fn load_or_init(path: PathBuf) -> AppResult<Self> {
-        let config = if path.exists() {
+        let mut config = if path.exists() {
             let content = fs::read_to_string(&path)?;
             serde_json::from_str::<AppConfig>(&content)?
         } else {
@@ -759,10 +770,12 @@ impl ConfigStore {
             write_json_atomic(&path, &default_cfg)?;
             default_cfg
         };
+        config.config_revision = 1;
 
         Ok(Self {
             path,
             state: RwLock::new(config),
+            revision: AtomicU64::new(1),
             write_lock: Mutex::new(()),
             on_commit: RwLock::new(None),
         })
@@ -823,8 +836,12 @@ impl ConfigStore {
         self.commit_locked(next).map(Some)
     }
 
-    fn commit_locked(&self, config: AppConfig) -> AppResult<AppConfig> {
-        write_json_atomic(&self.path, &config)?;
+    fn commit_locked(&self, mut config: AppConfig) -> AppResult<AppConfig> {
+        let mut disk_config = config.clone();
+        disk_config.config_revision = 0;
+        write_json_atomic(&self.path, &disk_config)?;
+        let next_rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        config.config_revision = next_rev;
         {
             let mut guard = self
                 .state

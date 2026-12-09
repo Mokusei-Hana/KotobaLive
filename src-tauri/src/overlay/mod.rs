@@ -2,6 +2,7 @@ pub mod hit_test;
 pub mod platform;
 pub mod shortcuts;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::Shortcut;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
@@ -85,6 +86,14 @@ impl Drop for ApplyingBoundsGuard<'_> {
     }
 }
 
+enum ShortcutSyncMsg {
+    Sync {
+        settings: ShortcutSettings,
+        reply: Option<oneshot::Sender<Vec<ShortcutSyncFailure>>>,
+    },
+    Shutdown,
+}
+
 pub struct OverlayManager {
     db: Database,
     config: Arc<ConfigStore>,
@@ -96,10 +105,13 @@ pub struct OverlayManager {
     bounds_db_lock: Arc<Mutex<()>>,
     /// Serializes background persistence of `click_through_locked` from `toggle_locked`.
     lock_persist_lock: Arc<Mutex<()>>,
+    /// Serializes interactive `update_shortcuts` calls against OS registration and config commit.
+    shortcut_update_lock: Arc<AsyncMutex<()>>,
     /// Short-lived lock for `WM_HOTKEY` shortcut lookup; NEVER held during OS register/unregister.
     shortcut_bindings: Arc<RwLock<Vec<(Shortcut, ShortcutAction)>>>,
     /// Non-blocking channel feeding desired shortcut settings to the dedicated shortcut-sync task.
-    shortcut_tx: watch::Sender<Option<ShortcutSettings>>,
+    shortcut_tx: mpsc::UnboundedSender<ShortcutSyncMsg>,
+    shortcut_rx: Mutex<Option<mpsc::UnboundedReceiver<ShortcutSyncMsg>>>,
     inner: Arc<Mutex<OverlayInner>>,
     wake: Arc<Notify>,
 }
@@ -110,7 +122,7 @@ impl OverlayManager {
             .get()
             .map(|c| c.overlay.click_through_locked)
             .unwrap_or(false);
-        let (shortcut_tx, _) = watch::channel(None);
+        let (shortcut_tx, shortcut_rx) = mpsc::unbounded_channel();
 
         Self {
             db,
@@ -118,8 +130,10 @@ impl OverlayManager {
             window_op_lock: Arc::new(Mutex::new(())),
             bounds_db_lock: Arc::new(Mutex::new(())),
             lock_persist_lock: Arc::new(Mutex::new(())),
+            shortcut_update_lock: Arc::new(AsyncMutex::new(())),
             shortcut_bindings: Arc::new(RwLock::new(Vec::new())),
             shortcut_tx,
+            shortcut_rx: Mutex::new(Some(shortcut_rx)),
             inner: Arc::new(Mutex::new(OverlayInner {
                 visible: false,
                 locked: initial_locked,
@@ -200,68 +214,91 @@ impl OverlayManager {
 
         // Spawn dedicated shortcut-sync loop that reconciles config updates outside both
         // `ConfigStore::write_lock` and `overlay.inner`, eliminating main-thread AB-BA deadlocks.
-        let mut shortcut_rx = self.shortcut_tx.subscribe();
-        let bindings_for_task = Arc::clone(&self.shortcut_bindings);
-        let inner_for_shortcuts = Arc::clone(&self.inner);
-        let app_for_shortcuts = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut state = registered_shortcuts;
-            loop {
-                if shortcut_rx.changed().await.is_err() {
-                    break;
-                }
-                let is_shutdown = inner_for_shortcuts
-                    .lock()
-                    .map(|g| g.shutdown)
-                    .unwrap_or(true);
-                let next = shortcut_rx.borrow_and_update().clone();
-                if is_shutdown {
-                    let app_shut = app_for_shortcuts.clone();
-                    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-                    let _ = app_for_shortcuts.run_on_main_thread(move || {
-                        let mut owned = state;
-                        owned.unregister_all(&app_shut);
-                        let _ = done_tx.send(());
-                    });
-                    let _ = done_rx.await;
-                    if let Ok(mut guard) = bindings_for_task.write() {
-                        guard.clear();
-                    }
-                    break;
-                }
-                let Some(next_settings) = next else {
-                    continue;
-                };
+        let maybe_rx = self.shortcut_rx.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut shortcut_rx) = maybe_rx {
+            let bindings_for_task = Arc::clone(&self.shortcut_bindings);
+            let inner_for_shortcuts = Arc::clone(&self.inner);
+            let app_for_shortcuts = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut state = registered_shortcuts;
+                while let Some(msg) = shortcut_rx.recv().await {
+                    let is_shutdown = inner_for_shortcuts
+                        .lock()
+                        .map(|g| g.shutdown)
+                        .unwrap_or(true);
+                    match msg {
+                        ShortcutSyncMsg::Shutdown => {
+                            let app_shut = app_for_shortcuts.clone();
+                            let (done_tx, done_rx) = oneshot::channel::<()>();
+                            let _ = app_for_shortcuts.run_on_main_thread(move || {
+                                let mut owned = state;
+                                owned.unregister_all(&app_shut);
+                                let _ = done_tx.send(());
+                            });
+                            let _ = done_rx.await;
+                            if let Ok(mut guard) = bindings_for_task.write() {
+                                guard.clear();
+                            }
+                            break;
+                        }
+                        ShortcutSyncMsg::Sync { settings, reply } => {
+                            if is_shutdown {
+                                if let Some(tx) = reply {
+                                    let _ = tx.send(Vec::new());
+                                }
+                                let app_shut = app_for_shortcuts.clone();
+                                let (done_tx, done_rx) = oneshot::channel::<()>();
+                                let _ = app_for_shortcuts.run_on_main_thread(move || {
+                                    let mut owned = state;
+                                    owned.unregister_all(&app_shut);
+                                    let _ = done_tx.send(());
+                                });
+                                let _ = done_rx.await;
+                                if let Ok(mut guard) = bindings_for_task.write() {
+                                    guard.clear();
+                                }
+                                break;
+                            }
 
-                let app_run = app_for_shortcuts.clone();
-                let (res_tx, res_rx) = tokio::sync::oneshot::channel::<(
-                    shortcuts::RegisteredShortcuts,
-                    Vec<(Shortcut, ShortcutAction)>,
-                    Vec<ShortcutSyncFailure>,
-                )>();
-                let dispatch_res = app_for_shortcuts.run_on_main_thread(move || {
-                    let mut owned = state;
-                    let (snapshot, failures) = owned.sync_incremental(&app_run, &next_settings);
-                    let _ = res_tx.send((owned, snapshot, failures));
-                });
-                if let Err(err) = dispatch_res {
-                    warn!(error = %err, "Failed to dispatch shortcut sync onto main thread");
-                    break;
-                }
-                match res_rx.await {
-                    Ok((updated_state, snapshot, failures)) => {
-                        state = updated_state;
-                        if let Ok(mut guard) = bindings_for_task.write() {
-                            *guard = snapshot;
-                        }
-                        if !failures.is_empty() {
-                            let _ = app_for_shortcuts.emit("overlay:shortcut-error", &failures);
+                            let app_run = app_for_shortcuts.clone();
+                            let (res_tx, res_rx) = oneshot::channel::<(
+                                shortcuts::RegisteredShortcuts,
+                                Vec<(Shortcut, ShortcutAction)>,
+                                Vec<ShortcutSyncFailure>,
+                            )>();
+                            let dispatch_res = app_for_shortcuts.run_on_main_thread(move || {
+                                let mut owned = state;
+                                let (snapshot, failures) =
+                                    owned.sync_incremental(&app_run, &settings);
+                                let _ = res_tx.send((owned, snapshot, failures));
+                            });
+                            if let Err(err) = dispatch_res {
+                                warn!(
+                                    error = %err,
+                                    "Failed to dispatch shortcut sync onto main thread"
+                                );
+                                break;
+                            }
+                            match res_rx.await {
+                                Ok((updated_state, snapshot, failures)) => {
+                                    state = updated_state;
+                                    if let Ok(mut guard) = bindings_for_task.write() {
+                                        *guard = snapshot;
+                                    }
+                                    if let Some(tx) = reply {
+                                        let _ = tx.send(failures);
+                                    } else if !failures.is_empty() {
+                                        let _ = app_for_shortcuts
+                                            .emit("overlay:shortcut-error", &failures);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
-                    Err(_) => break,
                 }
-            }
-        });
+            });
+        }
 
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -637,7 +674,70 @@ impl OverlayManager {
 
         // Enqueue shortcut sync non-blockingly so we NEVER hold `ConfigStore::write_lock`
         // or `overlay.inner` while `tauri-plugin-global-shortcut` dispatches onto the main thread.
-        let _ = self.shortcut_tx.send(Some(config.shortcuts.clone()));
+        let _ = self.shortcut_tx.send(ShortcutSyncMsg::Sync {
+            settings: config.shortcuts.clone(),
+            reply: None,
+        });
+    }
+
+    /// Reconciles requested OS global shortcuts first via the deadlock-free shortcut worker,
+    /// keeps prior working bindings for any action that failed registration, and atomically
+    /// persists only the actually registered shortcut bindings so config and OS stay in sync.
+    pub async fn update_shortcuts(
+        &self,
+        requested: ShortcutSettings,
+    ) -> AppResult<(AppConfig, Vec<ShortcutSyncFailure>)> {
+        let _update_guard = self.shortcut_update_lock.lock().await;
+        let prev = self.config.get()?.shortcuts;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.shortcut_tx
+            .send(ShortcutSyncMsg::Sync {
+                settings: requested.clone(),
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| AppError::Internal("快捷键同步服务未就绪".to_string()))?;
+        let failures = reply_rx
+            .await
+            .map_err(|_| AppError::Internal("快捷键同步任务已中断".to_string()))?;
+
+        let failed_actions: HashSet<&str> = failures.iter().map(|f| f.action.as_str()).collect();
+        let effective = ShortcutSettings {
+            toggle_overlay: if failed_actions.contains("toggle_overlay") {
+                prev.toggle_overlay
+            } else {
+                requested.toggle_overlay
+            },
+            toggle_click_through_lock: if failed_actions.contains("toggle_click_through_lock") {
+                prev.toggle_click_through_lock
+            } else {
+                requested.toggle_click_through_lock
+            },
+            toggle_capture: if failed_actions.contains("toggle_capture") {
+                prev.toggle_capture
+            } else {
+                requested.toggle_capture
+            },
+        };
+
+        let store = self.config.clone();
+        let config = tokio::task::spawn_blocking(move || {
+            let updated = store.update_with_if_changed(|cfg| {
+                if cfg.shortcuts == effective {
+                    return false;
+                }
+                cfg.shortcuts = effective;
+                true
+            })?;
+            match updated {
+                Some(cfg) => Ok(cfg),
+                None => store.get(),
+            }
+        })
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+
+        Ok((config, failures))
     }
 
     pub fn shutdown(&self) {
@@ -666,7 +766,7 @@ impl OverlayManager {
 
         // Wake the shortcut-sync worker to unregister and exit, and wake the single hit-test loop
         // with a stored permit (`notify_one`) so shutdown can never lose a wakeup.
-        let _ = self.shortcut_tx.send(None);
+        let _ = self.shortcut_tx.send(ShortcutSyncMsg::Shutdown);
         self.wake.notify_one();
     }
 

@@ -2,10 +2,14 @@ import { create } from "zustand";
 import {
   type AppConfig,
   type AppHealthInfo,
+  type ConfigPatch,
   type GlossaryEntry,
   type GlossaryProfile,
+  type LlmProviderEndpoint,
   type OverlaySettingsPatch,
   type ScenePreset,
+  type ShortcutSettings,
+  type ShortcutUpdateResult,
   type ThemeMode,
   type VocabStats,
   ipc,
@@ -16,13 +20,28 @@ function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-// Monotonic sequence gates prevent stale async responses (bootstrap, profile switch)
+// Monotonic backend revision & local sequence gates prevent stale async responses
 // from overwriting fresher real-time events (`config:updated`, overlay events, newer clicks).
-let configVersion = 0;
+let appliedConfigRevision = 0;
 let overlayVisVersion = 0;
 let overlayLockVersion = 0;
 let profileRequestSeq = 0;
 let vocabStatsVersion = 0;
+
+function acceptConfigRevision(
+  incoming: AppConfig,
+  current: AppConfig | null,
+): boolean {
+  const rev = incoming.config_revision;
+  if (typeof rev !== "number" || rev <= 0) {
+    return true;
+  }
+  if (current !== null && rev <= appliedConfigRevision) {
+    return false;
+  }
+  appliedConfigRevision = rev;
+  return true;
+}
 
 interface AppStoreState {
   health: AppHealthInfo | null;
@@ -49,6 +68,7 @@ interface AppStoreState {
   setOverlayVisible: (visible: boolean) => Promise<void>;
   setOverlayLocked: (locked: boolean) => Promise<void>;
   saveConfig: (config: AppConfig) => Promise<AppConfig>;
+  patchConfigAtomic: (patch: ConfigPatch) => Promise<AppConfig>;
   setThemeAtomic: (theme: ThemeMode) => Promise<AppConfig>;
   patchOverlayAtomic: (patch: OverlaySettingsPatch) => Promise<AppConfig>;
   upsertScenePresetAtomic: (
@@ -56,6 +76,17 @@ interface AppStoreState {
     activate: boolean,
   ) => Promise<AppConfig>;
   deleteScenePresetAtomic: (id: string) => Promise<AppConfig>;
+  upsertTranslationProviderAtomic: (
+    endpoint: LlmProviderEndpoint,
+  ) => Promise<AppConfig>;
+  deleteTranslationProviderAtomic: (id: string) => Promise<AppConfig>;
+  completeOnboardingAtomic: (
+    scenePresetId: string | null,
+    forceOriginalOnly: boolean,
+  ) => Promise<AppConfig>;
+  updateShortcutsAtomic: (
+    shortcuts: ShortcutSettings,
+  ) => Promise<ShortcutUpdateResult>;
   setNotice: (status: string | null, error?: string | null) => void;
 }
 
@@ -69,301 +100,343 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
-export const useAppStore = create<AppStoreState>((set, get) => ({
-  health: null,
-  config: null,
-  configLoaded: !isTauriEnv(),
-  bootstrapError: null,
-  overlayVisible: false,
-  overlayLocked: false,
-  profiles: [],
-  selectedProfileId: null,
-  entries: [],
-  vocabStats: null,
-  statusMessage: null,
-  errorMessage: null,
-
-  applyRemoteConfig: (config) => {
-    configVersion += 1;
-    overlayLockVersion += 1;
-    set({
-      config,
-      configLoaded: true,
-      bootstrapError: null,
-      overlayLocked: config.overlay.click_through_locked,
+export const useAppStore = create<AppStoreState>((set, get) => {
+  const commitConfirmedConfig = (
+    saved: AppConfig,
+    extra?: Partial<AppStoreState>,
+  ): AppConfig => {
+    let accepted = false;
+    set((state) => {
+      if (!acceptConfigRevision(saved, state.config)) {
+        return extra ? { ...extra, configLoaded: true } : {};
+      }
+      accepted = true;
+      overlayLockVersion += 1;
+      return {
+        config: saved,
+        configLoaded: true,
+        bootstrapError: null,
+        overlayLocked: saved.overlay.click_through_locked,
+        ...extra,
+      };
     });
-  },
+    return accepted ? saved : (get().config ?? saved);
+  };
 
-  applyRemoteOverlayVisible: (visible) => {
-    overlayVisVersion += 1;
-    set({ overlayVisible: visible });
-  },
+  return {
+    health: null,
+    config: null,
+    configLoaded: !isTauriEnv(),
+    bootstrapError: null,
+    overlayVisible: false,
+    overlayLocked: false,
+    profiles: [],
+    selectedProfileId: null,
+    entries: [],
+    vocabStats: null,
+    statusMessage: null,
+    errorMessage: null,
 
-  applyRemoteOverlayLocked: (locked) => {
-    overlayLockVersion += 1;
-    set((state) => ({
-      overlayLocked: locked,
-      config: state.config
-        ? {
-            ...state.config,
-            overlay: {
-              ...state.config.overlay,
-              click_through_locked: locked,
-            },
-          }
-        : state.config,
-    }));
-  },
+    applyRemoteConfig: (config) => {
+      commitConfirmedConfig(config);
+    },
 
-  applyVocabStats: (stats) => {
-    vocabStatsVersion += 1;
-    set({ vocabStats: stats });
-  },
-
-  invalidateVocabStats: () => {
-    vocabStatsVersion += 1;
-  },
-
-  refreshVocabStats: async () => {
-    if (!isTauriEnv()) return null;
-    const reqVer = ++vocabStatsVersion;
-    try {
-      const stats = await ipc.vocabGetStats();
-      if (reqVer !== vocabStatsVersion) return null;
-      set({ vocabStats: stats });
-      return stats;
-    } catch {
-      return null;
-    }
-  },
-
-  bootstrap: async () => {
-    if (!isTauriEnv()) {
-      set({ configLoaded: true, bootstrapError: null });
-      return;
-    }
-    const cfgVerBefore = configVersion;
-    const visVerBefore = overlayVisVersion;
-    const lockVerBefore = overlayLockVersion;
-    const reqSeq = ++profileRequestSeq;
-
-    try {
-      const [health, config, profiles, overlayState] = await Promise.all([
-        ipc.appPing(),
-        ipc.configGet(),
-        ipc.glossaryListProfiles(),
-        ipc.overlayGetState(),
-      ]);
-
-      // Commit config, health, and overlay state immediately (before slow glossary entries fetch),
-      // while guarding each domain against fresher real-time events that arrived during bootstrap.
-      const initialProfile =
-        profiles.find((p) => p.is_active)?.id ?? profiles[0]?.id ?? null;
-
-      set((state) => {
-        const next: Partial<AppStoreState> = {
-          health,
-          bootstrapError: null,
-          errorMessage: null,
-        };
-        if (configVersion === cfgVerBefore) {
-          configVersion += 1;
-          next.config = config;
-          next.configLoaded = true;
-        } else if (state.config !== null) {
-          next.configLoaded = true;
-        }
-        if (overlayVisVersion === visVerBefore) {
-          overlayVisVersion += 1;
-          next.overlayVisible = overlayState.visible;
-        }
-        if (overlayLockVersion === lockVerBefore) {
-          overlayLockVersion += 1;
-          next.overlayLocked = overlayState.locked;
-        }
-        if (reqSeq === profileRequestSeq) {
-          next.profiles = profiles;
-          next.selectedProfileId = initialProfile;
-        }
-        return next;
-      });
-
-      const entries = initialProfile
-        ? await ipc.glossaryListEntries(initialProfile)
-        : [];
-      if (reqSeq === profileRequestSeq) {
-        set({ selectedProfileId: initialProfile, entries });
-      }
-    } catch (err) {
-      const msg = formatError(err);
-      set({ bootstrapError: msg, errorMessage: msg });
-    }
-  },
-
-  refreshProfiles: async (preferredProfileId) => {
-    const reqSeq = ++profileRequestSeq;
-    try {
-      const profiles = await ipc.glossaryListProfiles();
-      if (reqSeq !== profileRequestSeq) return;
-      const targetId =
-        preferredProfileId !== undefined
-          ? preferredProfileId
-          : get().selectedProfileId;
-      const validId =
-        targetId && profiles.some((p) => p.id === targetId)
-          ? targetId
-          : (profiles.find((p) => p.is_active)?.id ?? profiles[0]?.id ?? null);
-      const entries = validId ? await ipc.glossaryListEntries(validId) : [];
-      if (reqSeq !== profileRequestSeq) return;
-      set({ profiles, selectedProfileId: validId, entries, errorMessage: null });
-    } catch (err) {
-      if (reqSeq === profileRequestSeq) {
-        set({ errorMessage: formatError(err) });
-      }
-    }
-  },
-
-  selectProfile: async (profileId) => {
-    const reqSeq = ++profileRequestSeq;
-    set({ selectedProfileId: profileId });
-    try {
-      const entries = profileId ? await ipc.glossaryListEntries(profileId) : [];
-      if (reqSeq !== profileRequestSeq) return;
-      set({ selectedProfileId: profileId, entries, errorMessage: null });
-    } catch (err) {
-      if (reqSeq === profileRequestSeq) {
-        set({ errorMessage: formatError(err) });
-      }
-    }
-  },
-
-  setOverlayVisible: async (visible) => {
-    try {
-      const actual = await ipc.overlayToggleVisibility(visible);
+    applyRemoteOverlayVisible: (visible) => {
       overlayVisVersion += 1;
-      set({
-        overlayVisible: actual,
-        statusMessage: actual ? "悬浮窗已显示" : "悬浮窗已隐藏",
-        errorMessage: null,
-      });
-    } catch (err) {
-      set({ errorMessage: formatError(err) });
-    }
-  },
+      set({ overlayVisible: visible });
+    },
 
-  setOverlayLocked: async (locked) => {
-    try {
-      const actual = await ipc.overlaySetLocked(locked);
+    applyRemoteOverlayLocked: (locked) => {
       overlayLockVersion += 1;
       set((state) => ({
-        overlayLocked: actual,
+        overlayLocked: locked,
         config: state.config
           ? {
               ...state.config,
               overlay: {
                 ...state.config.overlay,
-                click_through_locked: actual,
+                click_through_locked: locked,
               },
             }
           : state.config,
-        statusMessage: actual ? "悬浮窗已锁定全穿透" : "悬浮窗已恢复智能悬停",
-        errorMessage: null,
       }));
-    } catch (err) {
-      set({ errorMessage: formatError(err) });
-    }
-  },
+    },
 
-  saveConfig: async (config) => {
-    try {
-      const saved = await ipc.configUpdate(config);
-      configVersion += 1;
-      overlayLockVersion += 1;
-      set({
-        config: saved,
-        configLoaded: true,
-        bootstrapError: null,
-        overlayLocked: saved.overlay.click_through_locked,
-        statusMessage: "配置已持久化保存",
-        errorMessage: null,
-      });
-      return saved;
-    } catch (err) {
-      const msg = formatError(err);
-      set({ errorMessage: msg });
-      throw err;
-    }
-  },
+    applyVocabStats: (stats) => {
+      vocabStatsVersion += 1;
+      set({ vocabStats: stats });
+    },
 
-  setThemeAtomic: async (theme) => {
-    try {
-      const saved = await ipc.configSetTheme(theme);
-      configVersion += 1;
-      set({
-        config: saved,
-        configLoaded: true,
-        errorMessage: null,
-      });
-      return saved;
-    } catch (err) {
-      const msg = formatError(err);
-      set({ errorMessage: msg });
-      throw err;
-    }
-  },
+    invalidateVocabStats: () => {
+      vocabStatsVersion += 1;
+    },
 
-  patchOverlayAtomic: async (patch) => {
-    try {
-      const saved = await ipc.overlayPatchSettings(patch);
-      configVersion += 1;
-      overlayLockVersion += 1;
-      set({
-        config: saved,
-        configLoaded: true,
-        overlayLocked: saved.overlay.click_through_locked,
-        errorMessage: null,
-      });
-      return saved;
-    } catch (err) {
-      const msg = formatError(err);
-      set({ errorMessage: msg });
-      throw err;
-    }
-  },
+    refreshVocabStats: async () => {
+      if (!isTauriEnv()) return null;
+      const reqVer = ++vocabStatsVersion;
+      try {
+        const stats = await ipc.vocabGetStats();
+        if (reqVer !== vocabStatsVersion) return null;
+        set({ vocabStats: stats });
+        return stats;
+      } catch {
+        return null;
+      }
+    },
 
-  upsertScenePresetAtomic: async (preset, activate) => {
-    try {
-      const saved = await ipc.scenePresetUpsert(preset, activate);
-      configVersion += 1;
-      set({
-        config: saved,
-        configLoaded: true,
-        errorMessage: null,
-      });
-      return saved;
-    } catch (err) {
-      const msg = formatError(err);
-      set({ errorMessage: msg });
-      throw err;
-    }
-  },
+    bootstrap: async () => {
+      if (!isTauriEnv()) {
+        set({ configLoaded: true, bootstrapError: null });
+        return;
+      }
+      const visVerBefore = overlayVisVersion;
+      const lockVerBefore = overlayLockVersion;
+      const reqSeq = ++profileRequestSeq;
 
-  deleteScenePresetAtomic: async (id) => {
-    try {
-      const saved = await ipc.scenePresetDelete(id);
-      configVersion += 1;
-      set({
-        config: saved,
-        configLoaded: true,
-        errorMessage: null,
-      });
-      return saved;
-    } catch (err) {
-      const msg = formatError(err);
-      set({ errorMessage: msg });
-      throw err;
-    }
-  },
+      try {
+        const [health, config, profiles, overlayState] = await Promise.all([
+          ipc.appPing(),
+          ipc.configGet(),
+          ipc.glossaryListProfiles(),
+          ipc.overlayGetState(),
+        ]);
 
-  setNotice: (status, error = null) => set({ statusMessage: status, errorMessage: error }),
-}));
+        const initialProfile =
+          profiles.find((p) => p.is_active)?.id ?? profiles[0]?.id ?? null;
+
+        set((state) => {
+          const next: Partial<AppStoreState> = {
+            health,
+            bootstrapError: null,
+            errorMessage: null,
+          };
+          if (acceptConfigRevision(config, state.config)) {
+            next.config = config;
+            next.configLoaded = true;
+          } else if (state.config !== null) {
+            next.configLoaded = true;
+          }
+          if (overlayVisVersion === visVerBefore) {
+            overlayVisVersion += 1;
+            next.overlayVisible = overlayState.visible;
+          }
+          if (overlayLockVersion === lockVerBefore) {
+            overlayLockVersion += 1;
+            next.overlayLocked = overlayState.locked;
+          }
+          if (reqSeq === profileRequestSeq) {
+            next.profiles = profiles;
+            next.selectedProfileId = initialProfile;
+          }
+          return next;
+        });
+
+        const entries = initialProfile
+          ? await ipc.glossaryListEntries(initialProfile)
+          : [];
+        if (reqSeq === profileRequestSeq) {
+          set({ selectedProfileId: initialProfile, entries });
+        }
+      } catch (err) {
+        const msg = formatError(err);
+        set({ bootstrapError: msg, errorMessage: msg });
+      }
+    },
+
+    refreshProfiles: async (preferredProfileId) => {
+      const reqSeq = ++profileRequestSeq;
+      try {
+        const profiles = await ipc.glossaryListProfiles();
+        if (reqSeq !== profileRequestSeq) return;
+        const targetId =
+          preferredProfileId !== undefined
+            ? preferredProfileId
+            : get().selectedProfileId;
+        const validId =
+          targetId && profiles.some((p) => p.id === targetId)
+            ? targetId
+            : (profiles.find((p) => p.is_active)?.id ?? profiles[0]?.id ?? null);
+        const entries = validId ? await ipc.glossaryListEntries(validId) : [];
+        if (reqSeq !== profileRequestSeq) return;
+        set({ profiles, selectedProfileId: validId, entries, errorMessage: null });
+      } catch (err) {
+        if (reqSeq === profileRequestSeq) {
+          set({ errorMessage: formatError(err) });
+        }
+      }
+    },
+
+    selectProfile: async (profileId) => {
+      const reqSeq = ++profileRequestSeq;
+      set({ selectedProfileId: profileId });
+      try {
+        const entries = profileId ? await ipc.glossaryListEntries(profileId) : [];
+        if (reqSeq !== profileRequestSeq) return;
+        set({ selectedProfileId: profileId, entries, errorMessage: null });
+      } catch (err) {
+        if (reqSeq === profileRequestSeq) {
+          set({ errorMessage: formatError(err) });
+        }
+      }
+    },
+
+    setOverlayVisible: async (visible) => {
+      try {
+        const actual = await ipc.overlayToggleVisibility(visible);
+        overlayVisVersion += 1;
+        set({
+          overlayVisible: actual,
+          statusMessage: actual ? "悬浮窗已显示" : "悬浮窗已隐藏",
+          errorMessage: null,
+        });
+      } catch (err) {
+        set({ errorMessage: formatError(err) });
+      }
+    },
+
+    setOverlayLocked: async (locked) => {
+      try {
+        const actual = await ipc.overlaySetLocked(locked);
+        overlayLockVersion += 1;
+        set((state) => ({
+          overlayLocked: actual,
+          config: state.config
+            ? {
+                ...state.config,
+                overlay: {
+                  ...state.config.overlay,
+                  click_through_locked: actual,
+                },
+              }
+            : state.config,
+          statusMessage: actual ? "悬浮窗已锁定全穿透" : "悬浮窗已恢复智能悬停",
+          errorMessage: null,
+        }));
+      } catch (err) {
+        set({ errorMessage: formatError(err) });
+      }
+    },
+
+    saveConfig: async (config) => {
+      try {
+        const saved = await ipc.configUpdate(config);
+        return commitConfirmedConfig(saved, {
+          statusMessage: "配置已持久化保存",
+          errorMessage: null,
+        });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    patchConfigAtomic: async (patch) => {
+      try {
+        const saved = await ipc.configPatch(patch);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    setThemeAtomic: async (theme) => {
+      try {
+        const saved = await ipc.configSetTheme(theme);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    patchOverlayAtomic: async (patch) => {
+      try {
+        const saved = await ipc.overlayPatchSettings(patch);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    upsertScenePresetAtomic: async (preset, activate) => {
+      try {
+        const saved = await ipc.scenePresetUpsert(preset, activate);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    deleteScenePresetAtomic: async (id) => {
+      try {
+        const saved = await ipc.scenePresetDelete(id);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    upsertTranslationProviderAtomic: async (endpoint) => {
+      try {
+        const saved = await ipc.translationUpsertProvider(endpoint);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    deleteTranslationProviderAtomic: async (id) => {
+      try {
+        const saved = await ipc.translationDeleteProvider(id);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    completeOnboardingAtomic: async (scenePresetId, forceOriginalOnly) => {
+      try {
+        const saved = await ipc.onboardingComplete(
+          scenePresetId,
+          forceOriginalOnly,
+        );
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    updateShortcutsAtomic: async (shortcuts) => {
+      try {
+        const res = await ipc.shortcutsUpdate(shortcuts);
+        const confirmed = commitConfirmedConfig(res.config, {
+          errorMessage: null,
+        });
+        return { config: confirmed, failures: res.failures };
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    setNotice: (status, error = null) =>
+      set({ statusMessage: status, errorMessage: error }),
+  };
+});

@@ -9,7 +9,9 @@ use crate::audio::{
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
 };
 use crate::config::{
-    AppConfig, AsrProviderKind, LlmProviderEndpoint, ScenePreset, SubtitleDisplayMode, ThemeMode,
+    AppConfig, AsrProviderKind, DeepgramAsrConfig, LlmProfileConfig, LlmProviderEndpoint,
+    LocalComputeBackend, ModelMirrorMode, OpenAiAsrConfig, ProxyMode, ScenePreset,
+    ShortcutSettings, SubtitleDisplayMode, ThemeMode, VadSettings,
 };
 use crate::dictionary::{AiExplainRequest, DictLookupResult, DictionaryInfo};
 use crate::error::{AppError, AppResult};
@@ -18,7 +20,7 @@ use crate::glossary::{
     GlossaryProfile, UpdateGlossaryProfileInput, UpsertGlossaryEntryInput,
 };
 use crate::nlp::{analyze_japanese, SubtitleToken};
-use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState};
+use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState, ShortcutSyncFailure};
 use crate::storage::{
     AudioCacheStats, AudioClipData, ExportFormat, ExportSessionResult, SessionSummary,
     UtteranceRecord, UtteranceSearchHit,
@@ -67,6 +69,452 @@ pub async fn config_update(
     tauri::async_runtime::spawn_blocking(move || store.update(config))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn normalize_optional_trimmed(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AppearanceSettingsPatch {
+    pub accent_preset: Option<String>,
+    pub accent_custom_hex: Option<String>,
+    pub reduced_motion: Option<bool>,
+    pub onboarding_completed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AsrSettingsPatch {
+    pub provider: Option<AsrProviderKind>,
+    pub local_model: Option<String>,
+    pub local_backend: Option<LocalComputeBackend>,
+    pub language: Option<String>,
+    pub deepgram: Option<DeepgramAsrConfig>,
+    pub openai_compat: Option<OpenAiAsrConfig>,
+    pub vad: Option<VadSettings>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TranslationSettingsPatch {
+    pub enabled: Option<bool>,
+    pub target_language: Option<String>,
+    pub explain_follows_realtime: Option<bool>,
+    pub realtime_model: Option<LlmProfileConfig>,
+    pub explain_model: Option<LlmProfileConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StorageSettingsPatch {
+    pub audio_cache_max_mb: Option<u64>,
+    pub retain_session_audio: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigPatch {
+    pub theme: Option<ThemeMode>,
+    pub appearance: Option<AppearanceSettingsPatch>,
+    pub asr: Option<AsrSettingsPatch>,
+    pub translation: Option<TranslationSettingsPatch>,
+    pub overlay: Option<OverlaySettingsPatch>,
+    pub storage: Option<StorageSettingsPatch>,
+    pub minimize_to_tray: Option<bool>,
+    pub model_mirror: Option<ModelMirrorMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub custom_mirror_url: Option<Option<String>>,
+    pub proxy_mode: Option<ProxyMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub custom_proxy_url: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortcutUpdateResult {
+    pub config: AppConfig,
+    pub failures: Vec<ShortcutSyncFailure>,
+}
+
+fn apply_overlay_patch_to_config(cfg: &mut AppConfig, patch: OverlaySettingsPatch) -> bool {
+    let mut changed = false;
+    if let Some(mode) = patch.display_mode {
+        if cfg.overlay.display_mode != mode {
+            cfg.overlay.display_mode = mode;
+            changed = true;
+        }
+    }
+    if let Some(furigana) = patch.show_furigana {
+        if cfg.overlay.show_furigana != furigana {
+            cfg.overlay.show_furigana = furigana;
+            changed = true;
+        }
+    }
+    if let Some(locked) = patch.click_through_locked {
+        if cfg.overlay.click_through_locked != locked {
+            cfg.overlay.click_through_locked = locked;
+            changed = true;
+        }
+    }
+    if let Some(opacity) = patch.opacity {
+        let clamped = opacity.clamp(0.0, 1.0);
+        if (cfg.overlay.opacity - clamped).abs() > f32::EPSILON {
+            cfg.overlay.opacity = clamped;
+            changed = true;
+        }
+    }
+    if let Some(max_lines) = patch.max_lines {
+        let clamped = max_lines.clamp(1, 3);
+        if cfg.overlay.max_lines != clamped {
+            cfg.overlay.max_lines = clamped;
+            changed = true;
+        }
+    }
+    if let Some(font_size) = patch.font_size {
+        let clamped = font_size.clamp(14, 48);
+        if cfg.overlay.font_size != clamped {
+            cfg.overlay.font_size = clamped;
+            changed = true;
+        }
+    }
+    if let Some(ruby_size) = patch.ruby_size {
+        let clamped = ruby_size.clamp(8, 24);
+        if cfg.overlay.ruby_size != clamped {
+            cfg.overlay.ruby_size = clamped;
+            changed = true;
+        }
+    }
+    if let Some(font_family) = patch.font_family {
+        let normalized = normalize_optional_trimmed(font_family);
+        if cfg.overlay.font_family != normalized {
+            cfg.overlay.font_family = normalized;
+            changed = true;
+        }
+    }
+    if let Some(original_color) = patch.original_color {
+        let normalized = normalize_optional_trimmed(original_color);
+        if cfg.overlay.original_color != normalized {
+            cfg.overlay.original_color = normalized;
+            changed = true;
+        }
+    }
+    if let Some(translation_color) = patch.translation_color {
+        let normalized = normalize_optional_trimmed(translation_color);
+        if cfg.overlay.translation_color != normalized {
+            cfg.overlay.translation_color = normalized;
+            changed = true;
+        }
+    }
+    if let Some(use_accent_highlight) = patch.use_accent_highlight {
+        if cfg.overlay.use_accent_highlight != use_accent_highlight {
+            cfg.overlay.use_accent_highlight = use_accent_highlight;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Atomically patches selected config domains against the latest persisted config (avoids full-config Lost Updates).
+#[tauri::command]
+pub async fn config_patch(state: State<'_, AppState>, patch: ConfigPatch) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = store.update_with_if_changed(|cfg| {
+            let mut changed = false;
+
+            if let Some(theme) = patch.theme {
+                if cfg.theme != theme {
+                    cfg.theme = theme;
+                    changed = true;
+                }
+            }
+            if let Some(app) = patch.appearance {
+                if let Some(preset) = app.accent_preset {
+                    if cfg.appearance.accent_preset != preset {
+                        cfg.appearance.accent_preset = preset;
+                        changed = true;
+                    }
+                }
+                if let Some(hex) = app.accent_custom_hex {
+                    if cfg.appearance.accent_custom_hex != hex {
+                        cfg.appearance.accent_custom_hex = hex;
+                        changed = true;
+                    }
+                }
+                if let Some(reduced) = app.reduced_motion {
+                    if cfg.appearance.reduced_motion != reduced {
+                        cfg.appearance.reduced_motion = reduced;
+                        changed = true;
+                    }
+                }
+                if let Some(done) = app.onboarding_completed {
+                    if cfg.appearance.onboarding_completed != done {
+                        cfg.appearance.onboarding_completed = done;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(asr) = patch.asr {
+                if let Some(provider) = asr.provider {
+                    if cfg.asr.provider != provider {
+                        cfg.asr.provider = provider;
+                        changed = true;
+                    }
+                }
+                if let Some(model) = asr.local_model {
+                    if cfg.asr.local_model != model {
+                        cfg.asr.local_model = model;
+                        changed = true;
+                    }
+                }
+                if let Some(backend) = asr.local_backend {
+                    if cfg.asr.local_backend != backend {
+                        cfg.asr.local_backend = backend;
+                        changed = true;
+                    }
+                }
+                if let Some(lang) = asr.language {
+                    if cfg.asr.language != lang {
+                        cfg.asr.language = lang;
+                        changed = true;
+                    }
+                }
+                if let Some(dg) = asr.deepgram {
+                    if cfg.asr.deepgram != dg {
+                        cfg.asr.deepgram = dg;
+                        changed = true;
+                    }
+                }
+                if let Some(oa) = asr.openai_compat {
+                    if cfg.asr.openai_compat != oa {
+                        cfg.asr.openai_compat = oa;
+                        changed = true;
+                    }
+                }
+                if let Some(vad) = asr.vad {
+                    if cfg.asr.vad != vad {
+                        cfg.asr.vad = vad;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(tr) = patch.translation {
+                if let Some(enabled) = tr.enabled {
+                    if cfg.translation.enabled != enabled {
+                        cfg.translation.enabled = enabled;
+                        changed = true;
+                    }
+                }
+                if let Some(lang) = tr.target_language {
+                    if cfg.translation.target_language != lang {
+                        cfg.translation.target_language = lang;
+                        changed = true;
+                    }
+                }
+                if let Some(follows) = tr.explain_follows_realtime {
+                    if cfg.translation.explain_follows_realtime != follows {
+                        cfg.translation.explain_follows_realtime = follows;
+                        changed = true;
+                    }
+                }
+                if let Some(realtime) = tr.realtime_model {
+                    if cfg.translation.realtime_model != realtime {
+                        cfg.translation.realtime_model = realtime;
+                        changed = true;
+                    }
+                }
+                if let Some(explain) = tr.explain_model {
+                    if cfg.translation.explain_model != explain {
+                        cfg.translation.explain_model = explain;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(ov) = patch.overlay {
+                if apply_overlay_patch_to_config(cfg, ov) {
+                    changed = true;
+                }
+            }
+            if let Some(storage) = patch.storage {
+                if let Some(max_mb) = storage.audio_cache_max_mb {
+                    let clamped = max_mb.clamp(64, 4096);
+                    if cfg.storage.audio_cache_max_mb != clamped {
+                        cfg.storage.audio_cache_max_mb = clamped;
+                        changed = true;
+                    }
+                }
+                if let Some(retain) = storage.retain_session_audio {
+                    if cfg.storage.retain_session_audio != retain {
+                        cfg.storage.retain_session_audio = retain;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(minimize) = patch.minimize_to_tray {
+                if cfg.minimize_to_tray != minimize {
+                    cfg.minimize_to_tray = minimize;
+                    changed = true;
+                }
+            }
+            if let Some(mirror) = patch.model_mirror {
+                if cfg.model_mirror != mirror {
+                    cfg.model_mirror = mirror;
+                    changed = true;
+                }
+            }
+            if let Some(url) = patch.custom_mirror_url {
+                let normalized = normalize_optional_trimmed(url);
+                if cfg.custom_mirror_url != normalized {
+                    cfg.custom_mirror_url = normalized;
+                    changed = true;
+                }
+            }
+            if let Some(proxy_mode) = patch.proxy_mode {
+                if cfg.proxy_mode != proxy_mode {
+                    cfg.proxy_mode = proxy_mode;
+                    changed = true;
+                }
+            }
+            if let Some(proxy_url) = patch.custom_proxy_url {
+                let normalized = normalize_optional_trimmed(proxy_url);
+                if cfg.custom_proxy_url != normalized {
+                    cfg.custom_proxy_url = normalized;
+                    changed = true;
+                }
+            }
+
+            changed
+        })?;
+        match updated {
+            Some(cfg) => Ok(cfg),
+            None => store.get(),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically upserts a provider endpoint in `translation.providers` without touching role drafts.
+#[tauri::command]
+pub async fn translation_upsert_provider(
+    state: State<'_, AppState>,
+    endpoint: LlmProviderEndpoint,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let name = endpoint.name.trim().to_string();
+        let base_url = endpoint.base_url.trim().to_string();
+        let default_model = endpoint.default_model.trim().to_string();
+        let id = endpoint.id.trim().to_string();
+        if id.is_empty() || name.is_empty() || base_url.is_empty() || default_model.is_empty() {
+            return Err(AppError::InvalidInput(
+                "端点 ID、名称、Base URL 与默认模型均不能为空".to_string(),
+            ));
+        }
+        let sanitized = LlmProviderEndpoint {
+            id,
+            name,
+            base_url,
+            api_key: endpoint.api_key.trim().to_string(),
+            default_model,
+        };
+        store.update_with(|cfg| {
+            if let Some(slot) = cfg
+                .translation
+                .providers
+                .iter_mut()
+                .find(|p| p.id == sanitized.id)
+            {
+                *slot = sanitized.clone();
+            } else {
+                cfg.translation.providers.push(sanitized.clone());
+            }
+        })
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically deletes a provider endpoint and clears any `scene_presets[].translation_provider_override`
+/// referencing it in a single `ConfigStore::update_with` transaction.
+#[tauri::command]
+pub async fn translation_delete_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = store.update_with_if_changed(|cfg| {
+            let before = cfg.translation.providers.len();
+            cfg.translation.providers.retain(|p| p.id != id);
+            let mut changed = cfg.translation.providers.len() != before;
+            for preset in &mut cfg.scene_presets {
+                if preset.translation_provider_override.as_deref() == Some(id.as_str()) {
+                    preset.translation_provider_override = None;
+                    changed = true;
+                }
+            }
+            changed
+        })?;
+        match updated {
+            Some(cfg) => Ok(cfg),
+            None => store.get(),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically marks first-run onboarding completed and activates an existing scene preset by ID
+/// WITHOUT mutating the preset template itself; optional `force_original_only` applies only to
+/// the active live config.
+#[tauri::command]
+pub async fn onboarding_complete(
+    state: State<'_, AppState>,
+    scene_preset_id: Option<String>,
+    force_original_only: bool,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.update_with(|cfg| {
+            cfg.appearance.onboarding_completed = true;
+            if let Some(target_id) = scene_preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(preset) = cfg.scene_presets.iter().find(|p| p.id == target_id).cloned() {
+                    cfg.active_scene_preset_id = preset.id;
+                    cfg.overlay.show_furigana = preset.show_furigana;
+                    cfg.overlay.opacity = preset.overlay_opacity.clamp(0.0, 1.0);
+                    cfg.overlay.max_lines = preset.overlay_max_lines.clamp(1, 3);
+                    cfg.overlay.font_size = preset.overlay_font_size.clamp(14, 48);
+                    if force_original_only {
+                        cfg.translation.enabled = false;
+                        cfg.overlay.display_mode = SubtitleDisplayMode::OriginalOnly;
+                    } else {
+                        cfg.translation.enabled = preset.translation_enabled;
+                        cfg.overlay.display_mode = preset.display_mode;
+                    }
+                }
+            } else if force_original_only {
+                cfg.translation.enabled = false;
+                cfg.overlay.display_mode = SubtitleDisplayMode::OriginalOnly;
+            }
+        })
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically reconciles OS global shortcuts and persists only successfully registered bindings.
+#[tauri::command]
+pub async fn shortcuts_update(
+    state: State<'_, AppState>,
+    shortcuts: ShortcutSettings,
+) -> AppResult<ShortcutUpdateResult> {
+    let (config, failures) = state.overlay.update_shortcuts(shortcuts).await?;
+    Ok(ShortcutUpdateResult { config, failures })
 }
 
 /// Atomically updates only `config.theme` against the latest persisted config (avoids full-config Lost Update).
@@ -322,7 +770,7 @@ pub async fn glossary_import(
     Ok(result)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct OverlaySettingsPatch {
     pub display_mode: Option<SubtitleDisplayMode>,
     pub show_furigana: Option<bool>,
@@ -331,6 +779,13 @@ pub struct OverlaySettingsPatch {
     pub max_lines: Option<u8>,
     pub font_size: Option<u32>,
     pub ruby_size: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub font_family: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub original_color: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub translation_color: Option<Option<String>>,
+    pub use_accent_highlight: Option<bool>,
 }
 
 #[tauri::command]
@@ -340,56 +795,7 @@ pub async fn overlay_patch_settings(
 ) -> AppResult<AppConfig> {
     let store = state.config.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let updated = store.update_with_if_changed(|cfg| {
-            let mut changed = false;
-            if let Some(mode) = patch.display_mode {
-                if cfg.overlay.display_mode != mode {
-                    cfg.overlay.display_mode = mode;
-                    changed = true;
-                }
-            }
-            if let Some(furigana) = patch.show_furigana {
-                if cfg.overlay.show_furigana != furigana {
-                    cfg.overlay.show_furigana = furigana;
-                    changed = true;
-                }
-            }
-            if let Some(locked) = patch.click_through_locked {
-                if cfg.overlay.click_through_locked != locked {
-                    cfg.overlay.click_through_locked = locked;
-                    changed = true;
-                }
-            }
-            if let Some(opacity) = patch.opacity {
-                let clamped = opacity.clamp(0.0, 1.0);
-                if (cfg.overlay.opacity - clamped).abs() > f32::EPSILON {
-                    cfg.overlay.opacity = clamped;
-                    changed = true;
-                }
-            }
-            if let Some(max_lines) = patch.max_lines {
-                let clamped = max_lines.clamp(1, 3);
-                if cfg.overlay.max_lines != clamped {
-                    cfg.overlay.max_lines = clamped;
-                    changed = true;
-                }
-            }
-            if let Some(font_size) = patch.font_size {
-                let clamped = font_size.clamp(14, 48);
-                if cfg.overlay.font_size != clamped {
-                    cfg.overlay.font_size = clamped;
-                    changed = true;
-                }
-            }
-            if let Some(ruby_size) = patch.ruby_size {
-                let clamped = ruby_size.clamp(8, 24);
-                if cfg.overlay.ruby_size != clamped {
-                    cfg.overlay.ruby_size = clamped;
-                    changed = true;
-                }
-            }
-            changed
-        })?;
+        let updated = store.update_with_if_changed(|cfg| apply_overlay_patch_to_config(cfg, patch))?;
         match updated {
             Some(cfg) => Ok(cfg),
             None => store.get(),

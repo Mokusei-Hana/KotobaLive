@@ -13,6 +13,7 @@ export interface ThemeSyncInput {
     AppearanceSettings,
     "accent_preset" | "accent_custom_hex" | "reduced_motion"
   >;
+  configRevision?: number;
 }
 
 const THEME_BROADCAST_CHANNEL = "kotobalive:theme-sync";
@@ -98,6 +99,7 @@ export function useThemeSync(
   const accentPreset = input?.appearance.accent_preset ?? "shiro";
   const accentCustomHex = input?.appearance.accent_custom_hex ?? "#E0759A";
   const reducedMotion = input?.appearance.reduced_motion ?? false;
+  const configRevision = input?.configRevision;
 
   const latestInputRef = useRef<ThemeSyncInput>({
     theme,
@@ -109,6 +111,20 @@ export function useThemeSync(
   });
   const onRemoteConfigRef = useRef(onRemoteConfig);
   onRemoteConfigRef.current = onRemoteConfig;
+  const latestRemoteRevRef = useRef(
+    typeof configRevision === "number" && configRevision > 0
+      ? configRevision
+      : 0,
+  );
+
+  useEffect(() => {
+    if (
+      typeof configRevision === "number" &&
+      configRevision > latestRemoteRevRef.current
+    ) {
+      latestRemoteRevRef.current = configRevision;
+    }
+  }, [configRevision]);
 
   useEffect(() => {
     const nextInput: ThemeSyncInput = {
@@ -142,6 +158,13 @@ export function useThemeSync(
     listen<AppConfig>("config:updated", (event) => {
       if (!active) return;
       const cfg = event.payload;
+      const rev = cfg.config_revision;
+      if (typeof rev === "number" && rev > 0) {
+        if (rev < latestRemoteRevRef.current) {
+          return;
+        }
+        latestRemoteRevRef.current = rev;
+      }
       const remoteInput: ThemeSyncInput = {
         theme: cfg.theme,
         appearance: cfg.appearance,

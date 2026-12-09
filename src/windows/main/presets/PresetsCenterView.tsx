@@ -23,7 +23,7 @@ export interface PresetsCenterViewProps {
     activate: boolean,
   ) => Promise<AppConfig>;
   onDeleteScenePreset: (id: string) => Promise<AppConfig>;
-  onApplyPreset: (preset: ScenePreset, configBase?: AppConfig) => Promise<void>;
+  onApplyPreset: (preset: ScenePreset) => Promise<void>;
   onSelectProfile: (profileId: string | null) => Promise<void>;
   onRefreshProfiles: (preferredProfileId?: string | null) => Promise<void>;
   onNotice: (status: string | null, error?: string | null) => void;

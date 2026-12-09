@@ -184,18 +184,48 @@ export function OverlayApp({
   const activeLookupRef = useRef<ActiveOverlayLookup | null>(null);
   const canvasOpSeqRef = useRef(0);
   const lookupOpenedAtRef = useRef(0);
+  const latestConfigRevRef = useRef(0);
 
   const isTauri =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-  const handleRemoteConfig = useCallback((next: AppConfig) => {
-    setConfig(next);
-    setFallbackOverlay(next.overlay);
-    setLocked(next.overlay.click_through_locked);
-  }, []);
+  const applyConfirmedConfig = useCallback(
+    (next: AppConfig, syncLocked = false, force = false) => {
+      const rev = next.config_revision;
+      if (typeof rev === "number" && rev > 0) {
+        if (
+          force
+            ? rev < latestConfigRevRef.current
+            : rev <= latestConfigRevRef.current
+        ) {
+          return;
+        }
+        latestConfigRevRef.current = rev;
+      }
+      setConfig(next);
+      setFallbackOverlay(next.overlay);
+      if (syncLocked) {
+        setLocked(next.overlay.click_through_locked);
+      }
+    },
+    [],
+  );
+
+  const handleRemoteConfig = useCallback(
+    (next: AppConfig) => {
+      applyConfirmedConfig(next, true);
+    },
+    [applyConfirmedConfig],
+  );
 
   useThemeSync(
-    config ? { theme: config.theme, appearance: config.appearance } : null,
+    config
+      ? {
+          theme: config.theme,
+          appearance: config.appearance,
+          configRevision: config.config_revision,
+        }
+      : null,
     handleRemoteConfig,
   );
 
@@ -451,8 +481,7 @@ export function OverlayApp({
     void Promise.all([ipc.configGet(), ipc.overlayGetState()])
       .then(([cfg, state]) => {
         if (disposed) return;
-        setConfig(cfg);
-        setFallbackOverlay(cfg.overlay);
+        applyConfirmedConfig(cfg, false);
         setLocked(state.locked);
         setHovered(state.hovered);
         boundsCacheRef.current = state.bounds;
@@ -513,7 +542,7 @@ export function OverlayApp({
       void unlistenLock.then((fn) => fn());
       void unlistenVisibility.then((fn) => fn());
     };
-  }, [closeLookup, isTauri, showTransientLockNotice]);
+  }, [applyConfirmedConfig, closeLookup, isTauri, showTransientLockNotice]);
 
   // Close lookup popover when user clicks outside onto an underlying desktop window.
   useEffect(() => {
@@ -779,20 +808,18 @@ export function OverlayApp({
       if (!isTauri) return;
       try {
         const saved = await ipc.overlayPatchSettings(patch);
-        setConfig(saved);
-        setFallbackOverlay(saved.overlay);
+        applyConfirmedConfig(saved, false);
       } catch {
         // Roll back optimistic local state from authoritative backend config.
         void ipc
           .configGet()
           .then((fresh) => {
-            setConfig(fresh);
-            setFallbackOverlay(fresh.overlay);
+            applyConfirmedConfig(fresh, true, true);
           })
           .catch(() => {});
       }
     },
-    [isTauri],
+    [applyConfirmedConfig, isTauri],
   );
 
   const handleStartDrag = useCallback(() => {

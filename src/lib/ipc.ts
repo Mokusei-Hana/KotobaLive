@@ -141,6 +141,7 @@ export interface StorageSettings {
 }
 
 export interface AppConfig {
+  config_revision?: number;
   theme: ThemeMode;
   appearance: AppearanceSettings;
   asr: AsrSettings;
@@ -654,12 +655,65 @@ export interface OverlaySettingsPatch {
   max_lines?: number;
   font_size?: number;
   ruby_size?: number;
+  font_family?: string | null;
+  original_color?: string | null;
+  translation_color?: string | null;
+  use_accent_highlight?: boolean;
+}
+
+export interface AppearanceSettingsPatch {
+  accent_preset?: string;
+  accent_custom_hex?: string;
+  reduced_motion?: boolean;
+  onboarding_completed?: boolean;
+}
+
+export interface AsrSettingsPatch {
+  provider?: AsrProviderKind;
+  local_model?: string;
+  local_backend?: LocalComputeBackend;
+  language?: string;
+  deepgram?: DeepgramAsrConfig;
+  openai_compat?: OpenAiAsrConfig;
+  vad?: VadSettings;
+}
+
+export interface TranslationSettingsPatch {
+  enabled?: boolean;
+  target_language?: string;
+  explain_follows_realtime?: boolean;
+  realtime_model?: LlmProfileConfig;
+  explain_model?: LlmProfileConfig;
+}
+
+export interface StorageSettingsPatch {
+  audio_cache_max_mb?: number;
+  retain_session_audio?: boolean;
+}
+
+export interface ConfigPatch {
+  theme?: ThemeMode;
+  appearance?: AppearanceSettingsPatch;
+  asr?: AsrSettingsPatch;
+  translation?: TranslationSettingsPatch;
+  overlay?: OverlaySettingsPatch;
+  storage?: StorageSettingsPatch;
+  minimize_to_tray?: boolean;
+  model_mirror?: ModelMirrorMode;
+  custom_mirror_url?: string | null;
+  proxy_mode?: ProxyMode;
+  custom_proxy_url?: string | null;
 }
 
 export interface ShortcutSyncFailure {
   action: string;
   shortcut: string;
   reason: string;
+}
+
+export interface ShortcutUpdateResult {
+  config: AppConfig;
+  failures: ShortcutSyncFailure[];
 }
 
 export type AsrStage = "partial" | "final";
@@ -764,8 +818,24 @@ export const ipc = {
   configGet: () => invoke<AppConfig>("config_get"),
   configUpdate: (config: AppConfig) =>
     invoke<AppConfig>("config_update", { config }),
+  configPatch: (patch: ConfigPatch) =>
+    invoke<AppConfig>("config_patch", { patch }),
   configSetTheme: (theme: ThemeMode) =>
     invoke<AppConfig>("config_set_theme", { theme }),
+  translationUpsertProvider: (endpoint: LlmProviderEndpoint) =>
+    invoke<AppConfig>("translation_upsert_provider", { endpoint }),
+  translationDeleteProvider: (id: string) =>
+    invoke<AppConfig>("translation_delete_provider", { id }),
+  onboardingComplete: (
+    scenePresetId: string | null,
+    forceOriginalOnly: boolean,
+  ) =>
+    invoke<AppConfig>("onboarding_complete", {
+      scenePresetId,
+      forceOriginalOnly,
+    }),
+  shortcutsUpdate: (shortcuts: ShortcutSettings) =>
+    invoke<ShortcutUpdateResult>("shortcuts_update", { shortcuts }),
   scenePresetUpsert: (preset: ScenePreset, activate: boolean) =>
     invoke<AppConfig>("scene_preset_upsert", { preset, activate }),
   scenePresetDelete: (id: string) =>

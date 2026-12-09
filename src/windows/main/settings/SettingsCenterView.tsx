@@ -60,7 +60,12 @@ export function SettingsCenterView({
   appDataDir,
   isPortable,
   initialSection = "appearance",
-  onSaveConfig,
+  onPatchConfig,
+  onSetTheme,
+  onPatchOverlay,
+  onUpsertTranslationProvider,
+  onDeleteTranslationProvider,
+  onUpdateShortcuts,
   onReopenOnboarding,
   onNotice,
   onPickOpenFile,
@@ -89,54 +94,61 @@ export function SettingsCenterView({
         </p>
       </div>
 
-      {/* Scrollable Airy Section Viewport */}
+      {/* Scrollable Airy Section Viewport — keep sections mounted to preserve unsaved drafts across tab switches */}
       <ScrollArea className="min-h-0 flex-1 pr-1">
         <div className="mx-auto flex w-full max-w-4xl flex-col pb-6">
-          {section === "appearance" && (
+          <div className={section === "appearance" ? "flex flex-col" : "hidden"}>
             <AppearanceSection
+              isActive={section === "appearance"}
               config={config}
               resolvedThemeMode={resolvedThemeMode}
-              onSaveConfig={onSaveConfig}
+              onSetTheme={onSetTheme}
+              onPatchOverlay={onPatchOverlay}
+              onPatchConfig={onPatchConfig}
               onNotice={onNotice}
             />
-          )}
+          </div>
 
-          {section === "asr" && (
+          <div className={section === "asr" ? "flex flex-col" : "hidden"}>
             <AsrSection
               config={config}
-              onSaveConfig={onSaveConfig}
+              onPatchConfig={onPatchConfig}
               onNotice={onNotice}
               onPickOpenFile={onPickOpenFile}
             />
-          )}
+          </div>
 
-          {section === "translation" && (
+          <div className={section === "translation" ? "flex flex-col" : "hidden"}>
             <TranslationSection
               config={config}
-              onSaveConfig={onSaveConfig}
+              onPatchConfig={onPatchConfig}
+              onUpsertProvider={onUpsertTranslationProvider}
+              onDeleteProvider={onDeleteTranslationProvider}
               onNotice={onNotice}
               onTestProviderEndpoint={onTestProviderEndpoint}
             />
-          )}
+          </div>
 
-          {section === "dictionaries" && (
+          <div className={section === "dictionaries" ? "flex flex-col" : "hidden"}>
             <DictionariesSection
               onNotice={onNotice}
               onPickOpenFile={onPickOpenFile}
             />
-          )}
+          </div>
 
-          {section === "system" && (
+          <div className={section === "system" ? "flex flex-col" : "hidden"}>
             <SystemSection
+              isActive={section === "system"}
               config={config}
               appDataDir={appDataDir}
               isPortable={isPortable}
-              onSaveConfig={onSaveConfig}
+              onPatchConfig={onPatchConfig}
+              onUpdateShortcuts={onUpdateShortcuts}
               onReopenOnboarding={onReopenOnboarding}
               onNotice={onNotice}
               onOpenDataDir={onOpenDataDir}
             />
-          )}
+          </div>
         </div>
       </ScrollArea>
     </section>

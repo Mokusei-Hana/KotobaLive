@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -70,6 +70,7 @@ export function DictionariesSection({
   const [dicts, setDicts] = useState<DictionaryInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [listMutating, setListMutating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DictionaryInfo | null>(null);
 
   const [zipPath, setZipPath] = useState("");
@@ -78,7 +79,21 @@ export function DictionariesSection({
   const [importProgress, setImportProgress] =
     useState<DictImportProgressEvent | null>(null);
 
+  const refreshSeqRef = useRef(0);
+  const listMutatingRef = useRef(false);
+  const importingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current += 1;
+    };
+  }, []);
+
   const refreshDicts = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     if (!isTauriRuntime()) {
       setDicts(FALLBACK_DICTIONARIES.map((d) => ({ ...d })));
       return;
@@ -86,11 +101,15 @@ export function DictionariesSection({
     setLoading(true);
     try {
       const list = await ipc.dictList();
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       setDicts([...list].sort((a, b) => a.priority - b.priority));
     } catch (err) {
+      if (!mountedRef.current || seq !== refreshSeqRef.current) return;
       onNotice(null, `加载离线词典列表失败：${parseAppError(err).message}`);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [onNotice]);
 
@@ -103,9 +122,16 @@ export function DictionariesSection({
       .onDictImportProgress((ev) => {
         if (disposed) return;
         setImportProgress(ev);
-        if (ev.status === "completed") {
+        if (ev.status === "completed" && !importingRef.current) {
           void refreshDicts();
         }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
       })
       .catch(() => () => {});
 
@@ -116,6 +142,7 @@ export function DictionariesSection({
   }, [refreshDicts]);
 
   const executeImport = async (path: string) => {
+    if (importingRef.current || listMutatingRef.current) return;
     const trimmed = path.trim();
     if (!trimmed) {
       onNotice(null, "请先选择或填写 Yomitan .zip 词典包路径");
@@ -125,6 +152,8 @@ export function DictionariesSection({
       onNotice("浏览器预览模式下无法导入本地 Yomitan .zip 文件");
       return;
     }
+    importingRef.current = true;
+    refreshSeqRef.current += 1;
     setImporting(true);
     setImportProgress({
       filename: trimmed.split(/[\\/]/).pop() ?? trimmed,
@@ -142,8 +171,10 @@ export function DictionariesSection({
     } catch (err) {
       onNotice(null, `导入 Yomitan 词典失败：${parseAppError(err).message}`);
     } finally {
+      importingRef.current = false;
       setImporting(false);
       window.setTimeout(() => {
+        if (!mountedRef.current) return;
         setImportProgress((cur) =>
           cur && (cur.status === "completed" || cur.status === "failed")
             ? null
@@ -173,7 +204,11 @@ export function DictionariesSection({
   };
 
   const handleToggleEnabled = async (dict: DictionaryInfo, enabled: boolean) => {
+    if (listMutatingRef.current || importingRef.current) return;
+    listMutatingRef.current = true;
+    setListMutating(true);
     setBusyId(dict.id);
+    refreshSeqRef.current += 1;
     setDicts((prev) =>
       prev.map((d) => (d.id === dict.id ? { ...d, enabled } : d)),
     );
@@ -186,11 +221,14 @@ export function DictionariesSection({
       onNotice(null, `更新词典状态失败：${parseAppError(err).message}`);
       await refreshDicts();
     } finally {
+      listMutatingRef.current = false;
+      setListMutating(false);
       setBusyId(null);
     }
   };
 
   const handleMove = async (index: number, delta: -1 | 1) => {
+    if (listMutatingRef.current || importingRef.current) return;
     const targetIdx = index + delta;
     if (targetIdx < 0 || targetIdx >= dicts.length) return;
     const reordered = [...dicts];
@@ -199,8 +237,11 @@ export function DictionariesSection({
     reordered.splice(targetIdx, 0, moved);
 
     const updated = reordered.map((d, idx) => ({ ...d, priority: idx }));
-    setDicts(updated);
+    listMutatingRef.current = true;
+    setListMutating(true);
     setBusyId(moved.id);
+    refreshSeqRef.current += 1;
+    setDicts(updated);
     try {
       if (isTauriRuntime()) {
         await ipc.dictReorder(updated.map((d) => d.id));
@@ -210,15 +251,20 @@ export function DictionariesSection({
       onNotice(null, `调整词典顺序失败：${parseAppError(err).message}`);
       await refreshDicts();
     } finally {
+      listMutatingRef.current = false;
+      setListMutating(false);
       setBusyId(null);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || listMutatingRef.current || importingRef.current) return;
     const target = deleteTarget;
+    listMutatingRef.current = true;
+    setListMutating(true);
     setBusyId(target.id);
     setDeleteTarget(null);
+    refreshSeqRef.current += 1;
     try {
       if (isTauriRuntime()) {
         await ipc.dictDelete(target.id);
@@ -228,6 +274,8 @@ export function DictionariesSection({
     } catch (err) {
       onNotice(null, `删除词典失败：${parseAppError(err).message}`);
     } finally {
+      listMutatingRef.current = false;
+      setListMutating(false);
       setBusyId(null);
     }
   };
@@ -335,6 +383,7 @@ export function DictionariesSection({
             size="sm"
             variant="ghost"
             loading={loading}
+            disabled={listMutating || importing}
             leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />}
             onClick={() => void refreshDicts()}
           >
@@ -355,6 +404,7 @@ export function DictionariesSection({
             {dicts.map((dict, idx) => {
               const isBuiltin = dict.source_type === "builtin";
               const isBusy = busyId === dict.id;
+              const isListLocked = listMutating || importing;
               return (
                 <div
                   key={dict.id}
@@ -395,7 +445,7 @@ export function DictionariesSection({
                     <IconButton
                       size="sm"
                       subtle
-                      disabled={idx === 0 || isBusy}
+                      disabled={idx === 0 || isListLocked}
                       aria-label={`上移词典 ${dict.title}`}
                       title="提高查询优先级"
                       onClick={() => void handleMove(idx, -1)}
@@ -405,7 +455,7 @@ export function DictionariesSection({
                     <IconButton
                       size="sm"
                       subtle
-                      disabled={idx === dicts.length - 1 || isBusy}
+                      disabled={idx === dicts.length - 1 || isListLocked}
                       aria-label={`下移词典 ${dict.title}`}
                       title="降低查询优先级"
                       onClick={() => void handleMove(idx, 1)}
@@ -417,7 +467,7 @@ export function DictionariesSection({
                       <Switch
                         aria-label={`启用词典 ${dict.title}`}
                         checked={dict.enabled}
-                        disabled={isBusy}
+                        disabled={isBusy || isListLocked}
                         onChange={(checked) =>
                           void handleToggleEnabled(dict, checked)
                         }
@@ -427,7 +477,7 @@ export function DictionariesSection({
                     <IconButton
                       size="sm"
                       subtle
-                      disabled={isBuiltin || isBusy}
+                      disabled={isBuiltin || isBusy || isListLocked}
                       aria-label={
                         isBuiltin
                           ? "内置基础词典不可删除"

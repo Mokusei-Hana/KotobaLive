@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,14 +25,16 @@ import {
 } from "@/design-system";
 import {
   type AppConfig,
+  type ConfigPatch,
   type ConnectionTestResult,
   type LlmPreset,
   type OverlaySettings,
-  type ScenePreset,
+  type OverlaySettingsPatch,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
 import { getScenePresetIcon, isTauriRuntime } from "../layout";
+import { shouldClearApiKeyOnPresetChange } from "../settings/types";
 import {
   AccentPalettePicker,
   LlmPresetQuickFill,
@@ -45,15 +47,29 @@ export interface OnboardingFlowProps {
   config: AppConfig;
   resolvedThemeMode: ResolvedThemeMode;
   overlayVisible: boolean;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
-  onApplyPreset: (preset: ScenePreset, configBase?: AppConfig) => Promise<void>;
-  onToggleOverlayVisible: () => void;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
+  onPatchOverlay: (patch: OverlaySettingsPatch) => Promise<AppConfig>;
+  onCompleteOnboarding: (
+    scenePresetId: string | null,
+    forceOriginalOnly: boolean,
+  ) => Promise<void>;
+  onSetOverlayVisible: (visible: boolean) => Promise<void>;
   onClose: () => void;
   onNotice: (status: string | null, error?: string | null) => void;
   onPickOpenFile?: (opts: {
     title: string;
     extensions: string[];
   }) => Promise<string | null>;
+}
+
+function toOverlayPreviewPatch(ov: OverlaySettings): OverlaySettingsPatch {
+  return {
+    display_mode: ov.display_mode,
+    show_furigana: ov.show_furigana,
+    opacity: ov.opacity,
+    max_lines: ov.max_lines,
+    font_size: ov.font_size,
+  };
 }
 
 type OnboardingStep = 1 | 2 | 3;
@@ -76,9 +92,10 @@ export function OnboardingFlow({
   config,
   resolvedThemeMode,
   overlayVisible,
-  onSaveConfig,
-  onApplyPreset,
-  onToggleOverlayVisible,
+  onPatchConfig,
+  onPatchOverlay,
+  onCompleteOnboarding,
+  onSetOverlayVisible,
   onClose,
   onNotice,
   onPickOpenFile,
@@ -103,12 +120,18 @@ export function OnboardingFlow({
     config.asr.openai_compat.model || "whisper-1",
   );
   const [showAsrKey, setShowAsrKey] = useState(false);
-  const [asrTesting, setAsrTesting] = useState(false);
-  const [asrTestResult, setAsrTestResult] =
-    useState<ConnectionTestResult | null>(null);
+  const [asrTestingProvider, setAsrTestingProvider] =
+    useState<CloudAsrChoice | null>(null);
+  const [asrTestResults, setAsrTestResults] = useState<
+    Partial<Record<CloudAsrChoice, ConnectionTestResult>>
+  >({});
+  const asrTestSeqRef = useRef(0);
 
   // Step 2 state (Translation quick form reusing LlmPresetQuickFill)
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  const [originalOnlyPreference, setOriginalOnlyPreference] = useState<boolean>(
+    !config.translation.enabled,
+  );
   const [llmBaseUrl, setLlmBaseUrl] = useState(
     config.translation.realtime_model.base_url,
   );
@@ -125,13 +148,49 @@ export function OnboardingFlow({
   const [llmTesting, setLlmTesting] = useState(false);
   const [llmTestResult, setLlmTestResult] =
     useState<ConnectionTestResult | null>(null);
+  const llmTestSeqRef = useRef(0);
 
-  // Step 3 state (Scene preset pre-selected to idol_live)
+  // Step 3 state (Scene preset pre-selected to idol_live + live overlay preview restore tracking)
   const [chosenSceneId, setChosenSceneId] = useState<string>("idol_live");
+  const [isPreviewingOverlay, setIsPreviewingOverlay] = useState(false);
+  const previewRestoreSnapshotRef = useRef<{
+    overlay: OverlaySettingsPatch;
+    wasVisible: boolean;
+  } | null>(null);
+  const lastAppliedPreviewKeyRef = useRef<string | null>(null);
 
-  // Reset cleanly whenever opened
+  const restoreOverlayPreview = useCallback(async () => {
+    const snap = previewRestoreSnapshotRef.current;
+    previewRestoreSnapshotRef.current = null;
+    lastAppliedPreviewKeyRef.current = null;
+    setIsPreviewingOverlay(false);
+    if (!snap) return;
+    await onPatchOverlay(snap.overlay).catch(() => {});
+    if (!snap.wasVisible) {
+      await onSetOverlayVisible(false).catch(() => {});
+    }
+  }, [onPatchOverlay, onSetOverlayVisible]);
+
+  const restoreOverlayPreviewRef = useRef(restoreOverlayPreview);
+  restoreOverlayPreviewRef.current = restoreOverlayPreview;
+
+  // Reset cleanly whenever opened; restore any lingering preview if closed/unmounted.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      asrTestSeqRef.current += 1;
+      llmTestSeqRef.current += 1;
+      setAsrTestingProvider(null);
+      setLlmTesting(false);
+      if (previewRestoreSnapshotRef.current) {
+        void restoreOverlayPreviewRef.current();
+      }
+      return;
+    }
+    asrTestSeqRef.current += 1;
+    llmTestSeqRef.current += 1;
+    previewRestoreSnapshotRef.current = null;
+    lastAppliedPreviewKeyRef.current = null;
+    setIsPreviewingOverlay(false);
     setStep(1);
     setAsrMode(config.asr.provider === "local_whisper" ? "local" : "cloud");
     setCloudChoice(
@@ -144,13 +203,16 @@ export function OnboardingFlow({
     );
     setOaKey(config.asr.openai_compat.api_key);
     setOaModel(config.asr.openai_compat.model || "whisper-1");
-    setAsrTestResult(null);
+    setAsrTestingProvider(null);
+    setAsrTestResults({});
 
     setSelectedPresetId(null);
+    setOriginalOnlyPreference(!config.translation.enabled);
     setLlmBaseUrl(config.translation.realtime_model.base_url);
     setLlmApiKey(config.translation.realtime_model.api_key);
     setLlmModel(config.translation.realtime_model.model);
     setLlmTemp(config.translation.realtime_model.temperature);
+    setLlmTesting(false);
     setLlmTestResult(null);
 
     const hasIdolLive = config.scene_presets.some((p) => p.id === "idol_live");
@@ -163,15 +225,20 @@ export function OnboardingFlow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  useEffect(() => {
+    return () => {
+      if (previewRestoreSnapshotRef.current) {
+        void restoreOverlayPreviewRef.current();
+      }
+    };
+  }, []);
+
   const handleSkip = useCallback(async () => {
     setBusy(true);
     try {
-      await onSaveConfig({
-        ...config,
-        appearance: {
-          ...config.appearance,
-          onboarding_completed: true,
-        },
+      await restoreOverlayPreview();
+      await onPatchConfig({
+        appearance: { onboarding_completed: true },
       });
       onClose();
     } catch (err) {
@@ -179,7 +246,7 @@ export function OnboardingFlow({
     } finally {
       setBusy(false);
     }
-  }, [config, onClose, onNotice, onSaveConfig]);
+  }, [onClose, onNotice, onPatchConfig, restoreOverlayPreview]);
 
   // Allow Escape to skip gently
   useEffect(() => {
@@ -193,26 +260,29 @@ export function OnboardingFlow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [busy, handleSkip, open]);
 
-  const buildStep1Config = (): AppConfig => {
+  const buildStep1Patch = (
+    targetCloudProvider: CloudAsrChoice = cloudChoice,
+  ): ConfigPatch => {
     if (asrMode === "local") {
       return {
-        ...config,
+        asr: { provider: "local_whisper" },
+      };
+    }
+    if (targetCloudProvider === "deepgram") {
+      return {
         asr: {
-          ...config.asr,
-          provider: "local_whisper",
+          provider: "deepgram",
+          deepgram: {
+            ...config.asr.deepgram,
+            api_key: dgKey.trim(),
+            model: dgModel.trim() || "nova-3",
+          },
         },
       };
     }
     return {
-      ...config,
       asr: {
-        ...config.asr,
-        provider: cloudChoice,
-        deepgram: {
-          ...config.asr.deepgram,
-          api_key: dgKey.trim(),
-          model: dgModel.trim() || "nova-3",
-        },
+        provider: "openai_compat",
         openai_compat: {
           ...config.asr.openai_compat,
           base_url: oaBaseUrl.trim() || "https://api.openai.com/v1",
@@ -224,44 +294,58 @@ export function OnboardingFlow({
   };
 
   const handleTestCloudAsr = async () => {
-    const nextCfg = buildStep1Config();
-    await onSaveConfig(nextCfg);
-    if (!isTauriRuntime()) {
-      setAsrTestResult({
-        ok: true,
-        provider: cloudChoice,
-        latency_ms: 110,
-        message: "浏览器预览模式：已模拟连接测试通过",
-      });
-      return;
-    }
-    setAsrTesting(true);
+    const targetProvider = cloudChoice;
+    const seq = ++asrTestSeqRef.current;
+    setAsrTestingProvider(targetProvider);
     try {
-      const res = await ipc.asrTestCloudConnection(cloudChoice);
-      setAsrTestResult(res);
+      await onPatchConfig(buildStep1Patch(targetProvider));
+      if (seq !== asrTestSeqRef.current) return;
+
+      if (!isTauriRuntime()) {
+        setAsrTestResults((prev) => ({
+          ...prev,
+          [targetProvider]: {
+            ok: true,
+            provider: targetProvider,
+            latency_ms: 110,
+            message: "浏览器预览模式：已模拟连接测试通过",
+          },
+        }));
+        return;
+      }
+
+      const res = await ipc.asrTestCloudConnection(targetProvider);
+      if (seq !== asrTestSeqRef.current) return;
+      setAsrTestResults((prev) => ({ ...prev, [targetProvider]: res }));
       if (res.ok) {
         onNotice(`云端 ASR 连接正常（${res.latency_ms}ms）`);
       } else {
         onNotice(null, `云端 ASR 测试未通过：${res.message}`);
       }
     } catch (err) {
+      if (seq !== asrTestSeqRef.current) return;
       const msg = parseAppError(err).message;
-      setAsrTestResult({
-        ok: false,
-        provider: cloudChoice,
-        latency_ms: 0,
-        message: msg,
-      });
+      setAsrTestResults((prev) => ({
+        ...prev,
+        [targetProvider]: {
+          ok: false,
+          provider: targetProvider,
+          latency_ms: 0,
+          message: msg,
+        },
+      }));
       onNotice(null, `连接测试失败：${msg}`);
     } finally {
-      setAsrTesting(false);
+      if (seq === asrTestSeqRef.current) {
+        setAsrTestingProvider((cur) => (cur === targetProvider ? null : cur));
+      }
     }
   };
 
   const handleNextFromStep1 = async () => {
     setBusy(true);
     try {
-      await onSaveConfig(buildStep1Config());
+      await onPatchConfig(buildStep1Patch());
       setStep(2);
     } catch (err) {
       onNotice(null, `保存识别引擎设置失败：${parseAppError(err).message}`);
@@ -270,44 +354,65 @@ export function OnboardingFlow({
     }
   };
 
-  const buildStep2Config = (translationEnabled: boolean): AppConfig => ({
-    ...config,
-    translation: {
-      ...config.translation,
-      enabled: translationEnabled,
-      explain_follows_realtime: true,
-      realtime_model: {
-        ...config.translation.realtime_model,
-        base_url: llmBaseUrl.trim() || config.translation.realtime_model.base_url,
-        api_key: llmApiKey.trim(),
-        model: llmModel.trim() || config.translation.realtime_model.model,
-        temperature: llmTemp,
+  // Preserve existing `explain_follows_realtime` when reopening onboarding;
+  // "暂仅使用日文字幕" only submits `translation.enabled = false`.
+  const buildStep2Patch = (translationEnabled: boolean): ConfigPatch => {
+    if (!translationEnabled) {
+      return {
+        translation: { enabled: false },
+      };
+    }
+    return {
+      translation: {
+        enabled: true,
+        realtime_model: {
+          ...config.translation.realtime_model,
+          base_url:
+            llmBaseUrl.trim() || config.translation.realtime_model.base_url,
+          api_key: llmApiKey.trim(),
+          model: llmModel.trim() || config.translation.realtime_model.model,
+          temperature: llmTemp,
+        },
       },
-    },
-  });
+    };
+  };
 
   const handleSelectLlmPreset = (preset: LlmPreset) => {
+    const clearKey = shouldClearApiKeyOnPresetChange(
+      llmBaseUrl,
+      preset.base_url,
+    );
     setSelectedPresetId(preset.id);
     setLlmBaseUrl(preset.base_url);
+    if (clearKey) {
+      setLlmApiKey("");
+    }
     setLlmModel(preset.default_model);
     setLlmTemp(preset.recommended_temperature);
+    setOriginalOnlyPreference(false);
     setLlmTestResult(null);
   };
 
   const handleTestLlm = async () => {
-    await onSaveConfig(buildStep2Config(true));
-    if (!isTauriRuntime()) {
-      setLlmTestResult({
-        ok: true,
-        provider: "realtime",
-        latency_ms: 175,
-        message: "浏览器预览模式：已模拟翻译接口连接通过",
-      });
-      return;
-    }
+    const seq = ++llmTestSeqRef.current;
     setLlmTesting(true);
     try {
+      await onPatchConfig(buildStep2Patch(true));
+      if (seq !== llmTestSeqRef.current) return;
+      setOriginalOnlyPreference(false);
+
+      if (!isTauriRuntime()) {
+        setLlmTestResult({
+          ok: true,
+          provider: "realtime",
+          latency_ms: 175,
+          message: "浏览器预览模式：已模拟翻译接口连接通过",
+        });
+        return;
+      }
+
       const res = await ipc.translateTestProfile("realtime");
+      if (seq !== llmTestSeqRef.current) return;
       setLlmTestResult(res);
       if (res.ok) {
         onNotice(`翻译服务连接正常（${res.latency_ms}ms）`);
@@ -315,6 +420,7 @@ export function OnboardingFlow({
         onNotice(null, `翻译连接测试未通过：${res.message}`);
       }
     } catch (err) {
+      if (seq !== llmTestSeqRef.current) return;
       const msg = parseAppError(err).message;
       setLlmTestResult({
         ok: false,
@@ -324,17 +430,53 @@ export function OnboardingFlow({
       });
       onNotice(null, `测试翻译连接失败：${msg}`);
     } finally {
-      setLlmTesting(false);
+      if (seq === llmTestSeqRef.current) {
+        setLlmTesting(false);
+      }
     }
   };
 
   const handleNextFromStep2 = async (translationEnabled: boolean) => {
     setBusy(true);
     try {
-      await onSaveConfig(buildStep2Config(translationEnabled));
+      await onPatchConfig(buildStep2Patch(translationEnabled));
+      setOriginalOnlyPreference(!translationEnabled);
       setStep(3);
     } catch (err) {
       onNotice(null, `保存翻译设置失败：${parseAppError(err).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Forward step jumps persist the current step's draft; backward jumps from Step 3 restore preview.
+  const handleStepJump = async (targetStep: OnboardingStep) => {
+    if (busy || targetStep === step) return;
+    if (targetStep < step) {
+      if (step === 3 && previewRestoreSnapshotRef.current) {
+        setBusy(true);
+        try {
+          await restoreOverlayPreview();
+          setStep(targetStep);
+        } finally {
+          setBusy(false);
+        }
+      } else {
+        setStep(targetStep);
+      }
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (step === 1) {
+        await onPatchConfig(buildStep1Patch());
+      } else if (step === 2) {
+        await onPatchConfig(buildStep2Patch(!originalOnlyPreference));
+      }
+      setStep(targetStep);
+    } catch (err) {
+      onNotice(null, `保存当前步骤配置失败：${parseAppError(err).message}`);
     } finally {
       setBusy(false);
     }
@@ -348,56 +490,105 @@ export function OnboardingFlow({
     [chosenSceneId, config.scene_presets],
   );
 
-  const previewOverlay: OverlaySettings = useMemo(() => {
-    if (!selectedScenePreset) return config.overlay;
+  const previewOverlayPatch = useMemo<OverlaySettingsPatch>(() => {
+    if (!selectedScenePreset) {
+      return toOverlayPreviewPatch(config.overlay);
+    }
     return {
-      ...config.overlay,
-      display_mode: config.translation.enabled
-        ? selectedScenePreset.display_mode
-        : "original_only",
+      display_mode: originalOnlyPreference
+        ? "original_only"
+        : selectedScenePreset.display_mode,
       show_furigana: selectedScenePreset.show_furigana,
       opacity: selectedScenePreset.overlay_opacity,
       max_lines: selectedScenePreset.overlay_max_lines,
       font_size: selectedScenePreset.overlay_font_size,
     };
-  }, [config.overlay, config.translation.enabled, selectedScenePreset]);
+  }, [config.overlay, originalOnlyPreference, selectedScenePreset]);
+
+  const previewOverlay: OverlaySettings = useMemo(
+    () => ({
+      ...config.overlay,
+      ...previewOverlayPatch,
+    }),
+    [config.overlay, previewOverlayPatch],
+  );
+
+  const previewPatchKey = JSON.stringify(previewOverlayPatch);
+  useEffect(() => {
+    if (!open || step !== 3 || !isPreviewingOverlay) return;
+    if (lastAppliedPreviewKeyRef.current === previewPatchKey) return;
+    lastAppliedPreviewKeyRef.current = previewPatchKey;
+    void onPatchOverlay(previewOverlayPatch).catch((err) => {
+      onNotice(null, `同步试看悬浮窗样式失败：${parseAppError(err).message}`);
+    });
+  }, [
+    isPreviewingOverlay,
+    onNotice,
+    onPatchOverlay,
+    open,
+    previewOverlayPatch,
+    previewPatchKey,
+    step,
+  ]);
+
+  const handleToggleOverlayPreview = async () => {
+    if (busy) return;
+    if (isPreviewingOverlay) {
+      setBusy(true);
+      try {
+        await restoreOverlayPreview();
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    setBusy(true);
+    const snapshot = {
+      overlay: toOverlayPreviewPatch(config.overlay),
+      wasVisible: overlayVisible,
+    };
+    previewRestoreSnapshotRef.current = snapshot;
+    lastAppliedPreviewKeyRef.current = previewPatchKey;
+    try {
+      await onPatchOverlay(previewOverlayPatch);
+      if (!overlayVisible) {
+        await onSetOverlayVisible(true);
+      }
+      setIsPreviewingOverlay(true);
+    } catch (err) {
+      await restoreOverlayPreview();
+      onNotice(null, `开启试看悬浮窗失败：${parseAppError(err).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleAccentChange = (next: {
     accent_preset: string;
     accent_custom_hex: string;
   }) => {
-    void onSaveConfig({
-      ...config,
+    void onPatchConfig({
       appearance: {
-        ...config.appearance,
         accent_preset: next.accent_preset,
         accent_custom_hex: next.accent_custom_hex,
       },
+    }).catch((err) => {
+      onNotice(null, `保存推色配置失败：${parseAppError(err).message}`);
     });
   };
 
   const handleFinish = async () => {
     setBusy(true);
     try {
-      const completedConfig: AppConfig = {
-        ...config,
-        appearance: {
-          ...config.appearance,
-          onboarding_completed: true,
-        },
-      };
-      if (selectedScenePreset) {
-        const presetToApply: ScenePreset = config.translation.enabled
-          ? selectedScenePreset
-          : {
-              ...selectedScenePreset,
-              translation_enabled: false,
-              display_mode: "original_only",
-            };
-        await onApplyPreset(presetToApply, completedConfig);
-      } else {
-        await onSaveConfig(completedConfig);
-      }
+      await onCompleteOnboarding(
+        selectedScenePreset?.id ?? null,
+        originalOnlyPreference,
+      );
+      // Clear preview restore snapshot only after atomic completion succeeds so live preview sticks.
+      previewRestoreSnapshotRef.current = null;
+      lastAppliedPreviewKeyRef.current = null;
+      setIsPreviewingOverlay(false);
       onNotice("开箱配置已完成，祝你观看与学习愉快");
       onClose();
     } catch (err) {
@@ -406,6 +597,8 @@ export function OnboardingFlow({
       setBusy(false);
     }
   };
+
+  const activeCloudAsrTestResult = asrTestResults[cloudChoice] ?? null;
 
   if (!open) return null;
 
@@ -454,8 +647,11 @@ export function OnboardingFlow({
                 <button
                   key={item.step}
                   type="button"
-                  onClick={() => setStep(item.step)}
-                  className={`flex items-center gap-2 rounded-[var(--radius-control)] border px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] cursor-pointer ${
+                  disabled={busy}
+                  onClick={() => void handleStepJump(item.step)}
+                  className={`flex items-center gap-2 rounded-[var(--radius-control)] border px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] ${
+                    busy ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                  } ${
                     isActive
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                       : isDone
@@ -526,7 +722,7 @@ export function OnboardingFlow({
                 <LocalWhisperModelManager
                   compact
                   config={config}
-                  onSaveConfig={onSaveConfig}
+                  onPatchConfig={onPatchConfig}
                   onNotice={onNotice}
                   onPickOpenFile={onPickOpenFile}
                 />
@@ -537,8 +733,9 @@ export function OnboardingFlow({
                     variant="control"
                     value={cloudChoice}
                     onChange={(v) => {
+                      asrTestSeqRef.current += 1;
+                      setAsrTestingProvider(null);
                       setCloudChoice(v);
-                      setAsrTestResult(null);
                     }}
                     items={[
                       { value: "deepgram", label: "Deepgram Nova-3（流式低延迟）" },
@@ -618,26 +815,26 @@ export function OnboardingFlow({
                     <Button
                       size="sm"
                       variant="secondary"
-                      loading={asrTesting}
+                      loading={asrTestingProvider === cloudChoice}
                       leftIcon={<PlugZap className="h-3.5 w-3.5" strokeWidth={1.5} />}
                       onClick={() => void handleTestCloudAsr()}
                     >
                       测试云端连接
                     </Button>
-                    {asrTestResult && (
+                    {activeCloudAsrTestResult && (
                       <Badge
-                        tone={asrTestResult.ok ? "live" : "danger"}
+                        tone={activeCloudAsrTestResult.ok ? "live" : "danger"}
                         icon={
-                          asrTestResult.ok ? (
+                          activeCloudAsrTestResult.ok ? (
                             <CheckCircle2 className="h-3 w-3" strokeWidth={1.6} />
                           ) : (
                             <XCircle className="h-3 w-3" strokeWidth={1.6} />
                           )
                         }
                       >
-                        {asrTestResult.ok
-                          ? `连通 · ${asrTestResult.latency_ms}ms`
-                          : asrTestResult.message}
+                        {activeCloudAsrTestResult.ok
+                          ? `连通 · ${activeCloudAsrTestResult.latency_ms}ms`
+                          : activeCloudAsrTestResult.message}
                       </Badge>
                     )}
                   </div>
@@ -668,13 +865,19 @@ export function OnboardingFlow({
                   <Input
                     label="API Base URL"
                     value={llmBaseUrl}
-                    onChange={(e) => setLlmBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      setLlmBaseUrl(e.target.value);
+                      setOriginalOnlyPreference(false);
+                    }}
                     placeholder="https://api.deepseek.com/v1"
                   />
                   <Input
                     label="模型名称"
                     value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
+                    onChange={(e) => {
+                      setLlmModel(e.target.value);
+                      setOriginalOnlyPreference(false);
+                    }}
                     placeholder="deepseek-chat / qwen2.5:7b"
                   />
                 </div>
@@ -683,7 +886,10 @@ export function OnboardingFlow({
                   label="API Key（连接本地 Ollama / LM Studio / SakuraLLM 可留空）"
                   type={showLlmKey ? "text" : "password"}
                   value={llmApiKey}
-                  onChange={(e) => setLlmApiKey(e.target.value)}
+                  onChange={(e) => {
+                    setLlmApiKey(e.target.value);
+                    setOriginalOnlyPreference(false);
+                  }}
                   placeholder="sk-..."
                   trailing={
                     <button
@@ -822,7 +1028,7 @@ export function OnboardingFlow({
                 variant="secondary"
                 disabled={busy}
                 leftIcon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                onClick={() => void handleStepJump(step === 3 ? 2 : 1)}
               >
                 上一步
               </Button>
@@ -863,17 +1069,18 @@ export function OnboardingFlow({
                 <Button
                   size="md"
                   variant="secondary"
-                  active={overlayVisible}
+                  disabled={busy}
+                  active={isPreviewingOverlay}
                   leftIcon={
-                    overlayVisible ? (
+                    isPreviewingOverlay ? (
                       <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
                     ) : (
                       <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
                     )
                   }
-                  onClick={onToggleOverlayVisible}
+                  onClick={() => void handleToggleOverlayPreview()}
                 >
-                  {overlayVisible ? "隐藏试看悬浮窗" : "试看悬浮窗"}
+                  {isPreviewingOverlay ? "关闭试看悬浮窗" : "试看悬浮窗"}
                 </Button>
                 <Button
                   size="md"

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cloud,
@@ -22,6 +22,7 @@ import {
 import {
   type AppConfig,
   type AsrProviderKind,
+  type ConfigPatch,
   type ConnectionTestResult,
   type DeepgramAsrConfig,
   type OpenAiAsrConfig,
@@ -35,7 +36,7 @@ import { DEFAULT_VAD_SETTINGS, SOURCE_LANGUAGE_OPTIONS } from "./types";
 
 export interface AsrSectionProps {
   config: AppConfig;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onNotice: (status: string | null, error?: string | null) => void;
   onPickOpenFile?: (opts: {
     title: string;
@@ -45,7 +46,7 @@ export interface AsrSectionProps {
 
 export function AsrSection({
   config,
-  onSaveConfig,
+  onPatchConfig,
   onNotice,
   onPickOpenFile,
 }: AsrSectionProps) {
@@ -59,6 +60,7 @@ export function AsrSection({
   const [showDgKey, setShowDgKey] = useState(false);
   const [showOpenaiKey, setShowOpenaiKey] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   const [testingProvider, setTestingProvider] = useState<
     "deepgram" | "openai_compat" | null
   >(null);
@@ -66,96 +68,152 @@ export function AsrSection({
     Partial<Record<"deepgram" | "openai_compat", ConnectionTestResult>>
   >({});
 
+  const deepgramDraftRef = useRef(deepgramDraft);
+  deepgramDraftRef.current = deepgramDraft;
+  const openaiDraftRef = useRef(openaiDraft);
+  openaiDraftRef.current = openaiDraft;
+  const vadDraftRef = useRef(vadDraft);
+  vadDraftRef.current = vadDraft;
+
+  const syncedDgKeyRef = useRef<string>(JSON.stringify(config.asr.deepgram));
+  const syncedOaKeyRef = useRef<string>(
+    JSON.stringify(config.asr.openai_compat),
+  );
+  const syncedVadKeyRef = useRef<string>(JSON.stringify(config.asr.vad));
+  const testSeqRef = useRef<Record<"deepgram" | "openai_compat", number>>({
+    deepgram: 0,
+    openai_compat: 0,
+  });
+
+  // Sync each sub-form from external `config:updated` ONLY when its persisted slice changed
+  // AND the local draft is currently clean (prevents unrelated config updates from wiping edits).
+  const dgKey = JSON.stringify(config.asr.deepgram);
   useEffect(() => {
-    setDeepgramDraft(config.asr.deepgram);
-    setOpenaiDraft(config.asr.openai_compat);
-    setVadDraft(config.asr.vad);
-  }, [config.asr.deepgram, config.asr.openai_compat, config.asr.vad]);
+    if (dgKey === syncedDgKeyRef.current) return;
+    const wasClean =
+      JSON.stringify(deepgramDraftRef.current) === syncedDgKeyRef.current;
+    syncedDgKeyRef.current = dgKey;
+    if (wasClean) {
+      setDeepgramDraft(config.asr.deepgram);
+    }
+  }, [config.asr.deepgram, dgKey]);
 
-  const isCloudDirty = useMemo(() => {
-    return (
-      JSON.stringify(deepgramDraft) !== JSON.stringify(config.asr.deepgram) ||
-      JSON.stringify(openaiDraft) !== JSON.stringify(config.asr.openai_compat)
-    );
-  }, [
-    config.asr.deepgram,
-    config.asr.openai_compat,
-    deepgramDraft,
-    openaiDraft,
-  ]);
+  const oaKey = JSON.stringify(config.asr.openai_compat);
+  useEffect(() => {
+    if (oaKey === syncedOaKeyRef.current) return;
+    const wasClean =
+      JSON.stringify(openaiDraftRef.current) === syncedOaKeyRef.current;
+    syncedOaKeyRef.current = oaKey;
+    if (wasClean) {
+      setOpenaiDraft(config.asr.openai_compat);
+    }
+  }, [config.asr.openai_compat, oaKey]);
 
+  const vadKey = JSON.stringify(config.asr.vad);
+  useEffect(() => {
+    if (vadKey === syncedVadKeyRef.current) return;
+    const wasClean =
+      JSON.stringify(vadDraftRef.current) === syncedVadKeyRef.current;
+    syncedVadKeyRef.current = vadKey;
+    if (wasClean) {
+      setVadDraft(config.asr.vad);
+    }
+  }, [config.asr.vad, vadKey]);
+
+  const isDgDirty = useMemo(
+    () => JSON.stringify(deepgramDraft) !== dgKey,
+    [deepgramDraft, dgKey],
+  );
+  const isOaDirty = useMemo(
+    () => JSON.stringify(openaiDraft) !== oaKey,
+    [oaKey, openaiDraft],
+  );
   const isVadDirty = useMemo(
-    () => JSON.stringify(vadDraft) !== JSON.stringify(config.asr.vad),
-    [config.asr.vad, vadDraft],
+    () => JSON.stringify(vadDraft) !== vadKey,
+    [vadDraft, vadKey],
   );
 
   const handleProviderChange = async (provider: AsrProviderKind) => {
-    await onSaveConfig({
-      ...config,
-      asr: { ...config.asr, provider },
-    });
-    if (isTauriRuntime()) {
-      try {
+    if (provider === config.asr.provider || switchingProvider) return;
+    setSwitchingProvider(true);
+    try {
+      if (isTauriRuntime()) {
+        // Sole submit entry: `asr_switch_provider` handles live hot-switch rollback and atomic config commit.
         await ipc.asrSwitchProvider(provider);
-      } catch {
-        // Provider switch while idle is persisted in config; ignore runtime-only errors.
+      } else {
+        await onPatchConfig({ asr: { provider } });
       }
+    } catch (err) {
+      onNotice(null, `切换语音识别引擎失败：${parseAppError(err).message}`);
+    } finally {
+      setSwitchingProvider(false);
     }
   };
 
   const handleLanguageChange = (language: string) => {
-    void onSaveConfig({
-      ...config,
-      asr: { ...config.asr, language },
+    void onPatchConfig({ asr: { language } }).catch((err) => {
+      onNotice(null, `保存源语言失败：${parseAppError(err).message}`);
     });
   };
 
-  const saveCloudDrafts = async (): Promise<AppConfig> => {
-    const nextConfig: AppConfig = {
-      ...config,
-      asr: {
-        ...config.asr,
-        deepgram: {
+  const saveCloudProviderDraft = async (
+    provider: "deepgram" | "openai_compat",
+  ): Promise<void> => {
+    setSaving(true);
+    try {
+      if (provider === "deepgram") {
+        const sanitized: DeepgramAsrConfig = {
           ...deepgramDraft,
           base_url: deepgramDraft.base_url.trim(),
           api_key: deepgramDraft.api_key.trim(),
           model: deepgramDraft.model.trim() || "nova-3",
-        },
-        openai_compat: {
+        };
+        const saved = await onPatchConfig({ asr: { deepgram: sanitized } });
+        syncedDgKeyRef.current = JSON.stringify(saved.asr.deepgram);
+        setDeepgramDraft(saved.asr.deepgram);
+      } else {
+        const sanitized: OpenAiAsrConfig = {
           ...openaiDraft,
           base_url: openaiDraft.base_url.trim(),
           api_key: openaiDraft.api_key.trim(),
           model: openaiDraft.model.trim() || "whisper-1",
-        },
-      },
-    };
-    setSaving(true);
-    try {
-      await onSaveConfig(nextConfig);
-      return nextConfig;
+        };
+        const saved = await onPatchConfig({
+          asr: { openai_compat: sanitized },
+        });
+        syncedOaKeyRef.current = JSON.stringify(saved.asr.openai_compat);
+        setOpenaiDraft(saved.asr.openai_compat);
+      }
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSaveCloud = async () => {
+  const handleSaveCloud = async (provider: "deepgram" | "openai_compat") => {
     try {
-      await saveCloudDrafts();
-      onNotice("已保存云端 ASR 连接配置");
+      await saveCloudProviderDraft(provider);
+      onNotice(
+        provider === "deepgram"
+          ? "已保存 Deepgram 连接配置"
+          : "已保存 OpenAI 兼容 ASR 配置",
+      );
     } catch (err) {
       onNotice(null, `保存云端 ASR 配置失败：${parseAppError(err).message}`);
     }
   };
 
   const handleTestCloud = async (provider: "deepgram" | "openai_compat") => {
-    if (isCloudDirty) {
+    const providerDirty = provider === "deepgram" ? isDgDirty : isOaDirty;
+    if (providerDirty) {
       try {
-        await saveCloudDrafts();
+        await saveCloudProviderDraft(provider);
       } catch (err) {
         onNotice(null, `测试前保存配置失败：${parseAppError(err).message}`);
         return;
       }
     }
+
+    const seq = ++testSeqRef.current[provider];
 
     if (!isTauriRuntime()) {
       setTestResults((prev) => ({
@@ -173,6 +231,7 @@ export function AsrSection({
     setTestingProvider(provider);
     try {
       const res = await ipc.asrTestCloudConnection(provider);
+      if (seq !== testSeqRef.current[provider]) return;
       setTestResults((prev) => ({ ...prev, [provider]: res }));
       if (res.ok) {
         onNotice(`连接成功（${res.latency_ms}ms）：${res.message}`);
@@ -180,6 +239,7 @@ export function AsrSection({
         onNotice(null, `连接测试未通过：${res.message}`);
       }
     } catch (err) {
+      if (seq !== testSeqRef.current[provider]) return;
       const msg = parseAppError(err).message;
       setTestResults((prev) => ({
         ...prev,
@@ -192,17 +252,18 @@ export function AsrSection({
       }));
       onNotice(null, `连接测试失败：${msg}`);
     } finally {
-      setTestingProvider(null);
+      if (seq === testSeqRef.current[provider]) {
+        setTestingProvider((cur) => (cur === provider ? null : cur));
+      }
     }
   };
 
   const handleSaveVad = async () => {
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        asr: { ...config.asr, vad: vadDraft },
-      });
+      const saved = await onPatchConfig({ asr: { vad: vadDraft } });
+      syncedVadKeyRef.current = JSON.stringify(saved.asr.vad);
+      setVadDraft(saved.asr.vad);
       onNotice("已保存 Silero VAD 高级语音端点参数");
     } catch (err) {
       onNotice(null, `保存 VAD 参数失败：${parseAppError(err).message}`);
@@ -241,6 +302,7 @@ export function AsrSection({
                 aria-label="全局语音识别引擎"
                 variant="control"
                 value={config.asr.provider}
+                disabled={switchingProvider}
                 onChange={(provider) => void handleProviderChange(provider)}
                 items={[
                   {
@@ -277,7 +339,7 @@ export function AsrSection({
             {config.asr.provider === "local_whisper" && (
               <LocalWhisperModelManager
                 config={config}
-                onSaveConfig={onSaveConfig}
+                onPatchConfig={onPatchConfig}
                 onNotice={onNotice}
                 onPickOpenFile={onPickOpenFile}
               />
@@ -367,10 +429,10 @@ export function AsrSection({
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={!isCloudDirty}
+                      disabled={!isDgDirty}
                       loading={saving}
                       leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                      onClick={() => void handleSaveCloud()}
+                      onClick={() => void handleSaveCloud("deepgram")}
                     >
                       保存 Deepgram 配置
                     </Button>
@@ -484,10 +546,10 @@ export function AsrSection({
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={!isCloudDirty}
+                      disabled={!isOaDirty}
                       loading={saving}
                       leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                      onClick={() => void handleSaveCloud()}
+                      onClick={() => void handleSaveCloud("openai_compat")}
                     >
                       保存 OpenAI 兼容配置
                     </Button>

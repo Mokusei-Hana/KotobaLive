@@ -1,11 +1,15 @@
 import type {
   AppConfig,
+  ConfigPatch,
   ConnectionTestResult,
   LlmPreset,
   LlmProviderEndpoint,
   LocalModelInfo,
+  OverlaySettingsPatch,
   ShortcutSettings,
+  ShortcutUpdateResult,
   SubtitleToken,
+  ThemeMode,
   VadSettings,
 } from "@/lib/ipc";
 import type { ResolvedThemeMode } from "@/design-system";
@@ -23,7 +27,16 @@ export interface SettingsCenterViewProps {
   appDataDir?: string;
   isPortable?: boolean;
   initialSection?: SettingsSectionId;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
+  onSetTheme: (theme: ThemeMode) => Promise<AppConfig>;
+  onPatchOverlay: (patch: OverlaySettingsPatch) => Promise<AppConfig>;
+  onUpsertTranslationProvider: (
+    endpoint: LlmProviderEndpoint,
+  ) => Promise<AppConfig>;
+  onDeleteTranslationProvider: (id: string) => Promise<AppConfig>;
+  onUpdateShortcuts: (
+    shortcuts: ShortcutSettings,
+  ) => Promise<ShortcutUpdateResult>;
   onReopenOnboarding: () => void;
   onNotice: (status: string | null, error?: string | null) => void;
   onPickOpenFile?: (opts: {
@@ -34,6 +47,26 @@ export interface SettingsCenterViewProps {
   onTestProviderEndpoint?: (
     endpoint: LlmProviderEndpoint,
   ) => Promise<ConnectionTestResult>;
+}
+
+export function extractUrlOrigin(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function shouldClearApiKeyOnPresetChange(
+  prevBaseUrl: string,
+  nextBaseUrl: string,
+): boolean {
+  const prevOrigin = extractUrlOrigin(prevBaseUrl);
+  const nextOrigin = extractUrlOrigin(nextBaseUrl);
+  if (!prevOrigin) return false;
+  return prevOrigin !== nextOrigin;
 }
 
 export const DEFAULT_SHORTCUTS: ShortcutSettings = {

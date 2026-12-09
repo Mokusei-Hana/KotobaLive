@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -18,6 +18,7 @@ import { Badge, Button, Dialog, Input, Select } from "@/design-system";
 import {
   type ActiveBackendInfo,
   type AppConfig,
+  type ConfigPatch,
   type LocalComputeBackend,
   type LocalModelInfo,
   type ModelDownloadProgressEvent,
@@ -31,7 +32,7 @@ import { FALLBACK_LOCAL_MODELS, formatBytes } from "../types";
 
 export interface LocalWhisperModelManagerProps {
   config: AppConfig;
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onNotice: (status: string | null, error?: string | null) => void;
   onPickOpenFile?: (opts: {
     title: string;
@@ -82,7 +83,7 @@ function formatBackendLabel(backend: string): string {
 
 export function LocalWhisperModelManager({
   config,
-  onSaveConfig,
+  onPatchConfig,
   onNotice,
   onPickOpenFile,
   compact = false,
@@ -117,6 +118,57 @@ export function LocalWhisperModelManager({
     config.custom_proxy_url ?? "",
   );
   const [savingNetwork, setSavingNetwork] = useState(false);
+
+  // Per-model attempt isolation and completion tracking so mirror-switch resume waits for the
+  // prior Rust ActiveDownloadGuard to release and stale events/errors never clobber new attempts.
+  const downloadAttemptSeqRef = useRef<Map<string, number>>(new Map());
+  const activeDownloadPromisesRef = useRef<Map<string, Promise<void>>>(
+    new Map(),
+  );
+  const resumingModelsRef = useRef<Set<string>>(new Set());
+  const terminalWaitersRef = useRef<
+    Map<string, Array<(status: ModelDownloadProgressEvent["status"]) => void>>
+  >(new Map());
+  const lastTerminalStatusRef = useRef<
+    Map<string, ModelDownloadProgressEvent["status"]>
+  >(new Map());
+
+  const waitForTerminalEvent = useCallback(
+    (modelId: string, timeoutMs = 15000) => {
+      let cancelWait = () => {};
+      const promise = new Promise<
+        ModelDownloadProgressEvent["status"] | "timeout"
+      >((resolve) => {
+        let settled = false;
+        const finish = (
+          status: ModelDownloadProgressEvent["status"] | "timeout",
+        ) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          const list = terminalWaitersRef.current.get(modelId);
+          if (list) {
+            const filtered = list.filter((fn) => fn !== onTerminal);
+            if (filtered.length > 0) {
+              terminalWaitersRef.current.set(modelId, filtered);
+            } else {
+              terminalWaitersRef.current.delete(modelId);
+            }
+          }
+          resolve(status);
+        };
+        const onTerminal = (status: ModelDownloadProgressEvent["status"]) =>
+          finish(status);
+        const timer = window.setTimeout(() => finish("timeout"), timeoutMs);
+        cancelWait = () => finish("timeout");
+        const list = terminalWaitersRef.current.get(modelId) ?? [];
+        list.push(onTerminal);
+        terminalWaitersRef.current.set(modelId, list);
+      });
+      return { promise, cancel: cancelWait };
+    },
+    [],
+  );
 
   useEffect(() => {
     setCustomMirrorDraft(config.custom_mirror_url ?? "");
@@ -162,17 +214,42 @@ export function LocalWhisperModelManager({
       .onAsrBackendStatus((info) => {
         if (!disposed) setBackendInfo(info);
       })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
       .catch(() => () => {});
 
     const unlistenDownload = ipc
       .onAsrModelDownloadProgress((ev) => {
         if (disposed) return;
+        const isTerminal =
+          ev.status === "completed" ||
+          ev.status === "cancelled" ||
+          ev.status === "failed";
+        const isSwitchingMirror = resumingModelsRef.current.has(ev.model_id);
+
+        if (isTerminal) {
+          lastTerminalStatusRef.current.set(ev.model_id, ev.status);
+          const waiters = terminalWaitersRef.current.get(ev.model_id);
+          if (waiters) {
+            terminalWaitersRef.current.delete(ev.model_id);
+            for (const notify of waiters) {
+              notify(ev.status);
+            }
+          }
+        }
+
+        if (ev.status === "cancelled" && isSwitchingMirror) {
+          // Suppress stale cancel teardown while a mirror-switch resume is replacing this attempt.
+          return;
+        }
+
         setDownloads((prev) => {
-          if (
-            ev.status === "completed" ||
-            ev.status === "cancelled" ||
-            ev.status === "failed"
-          ) {
+          if (isTerminal) {
             const next = { ...prev };
             delete next[ev.model_id];
             return next;
@@ -197,6 +274,13 @@ export function LocalWhisperModelManager({
           onNotice(null, reason);
         }
       })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
       .catch(() => () => {});
 
     return () => {
@@ -207,20 +291,25 @@ export function LocalWhisperModelManager({
   }, [onNotice, refreshAll]);
 
   const handleBackendChange = async (preference: LocalComputeBackend) => {
+    if (preference === config.asr.local_backend) return;
     setSwitchingBackend(true);
     try {
-      await onSaveConfig({
-        ...config,
-        asr: { ...config.asr, local_backend: preference },
-      });
       if (isTauriRuntime()) {
+        // Sole submit entry: `asr_select_backend` atomically updates config and broadcasts `config:updated`.
         const info = await ipc.asrSelectBackend(preference);
         setBackendInfo(info);
         onNotice(`推理后端偏好已更新为 ${preference.toUpperCase()}`);
       } else {
+        await onPatchConfig({
+          asr: { local_backend: preference },
+        });
         setBackendInfo((prev) =>
           prev
-            ? { ...prev, requested: preference, active: preference === "auto" ? "vulkan" : preference }
+            ? {
+                ...prev,
+                requested: preference,
+                active: preference === "auto" ? "vulkan" : preference,
+              }
             : prev,
         );
       }
@@ -233,10 +322,8 @@ export function LocalWhisperModelManager({
 
   const handleSelectModel = async (model: LocalModelInfo) => {
     try {
-      await onSaveConfig({
-        ...config,
+      await onPatchConfig({
         asr: {
-          ...config.asr,
           provider: "local_whisper",
           local_model: model.id,
         },
@@ -251,10 +338,7 @@ export function LocalWhisperModelManager({
     if (mirror === currentMirror) return;
     setSavingNetwork(true);
     try {
-      await onSaveConfig({
-        ...config,
-        model_mirror: mirror,
-      });
+      await onPatchConfig({ model_mirror: mirror });
       const label =
         mirror === "hf_mirror"
           ? "HF-Mirror（国内镜像）"
@@ -273,10 +357,7 @@ export function LocalWhisperModelManager({
     if (proxyMode === currentProxyMode) return;
     setSavingNetwork(true);
     try {
-      await onSaveConfig({
-        ...config,
-        proxy_mode: proxyMode,
-      });
+      await onPatchConfig({ proxy_mode: proxyMode });
       const label =
         proxyMode === "system"
           ? "跟随系统代理"
@@ -307,8 +388,7 @@ export function LocalWhisperModelManager({
     }
     setSavingNetwork(true);
     try {
-      await onSaveConfig({
-        ...config,
+      await onPatchConfig({
         custom_mirror_url: trimmedMirror || null,
         custom_proxy_url: trimmedProxy || null,
       });
@@ -331,6 +411,10 @@ export function LocalWhisperModelManager({
       onNotice("浏览器预览模式下不执行真实模型下载");
       return;
     }
+    const attempt = (downloadAttemptSeqRef.current.get(model.id) ?? 0) + 1;
+    downloadAttemptSeqRef.current.set(model.id, attempt);
+    lastTerminalStatusRef.current.delete(model.id);
+
     setFailedDownloads((prev) => {
       if (!(model.id in prev)) return prev;
       const next = { ...prev };
@@ -346,24 +430,44 @@ export function LocalWhisperModelManager({
         status: "starting",
       },
     }));
-    try {
-      await ipc.asrDownloadModel(model.id);
-      await refreshAll();
-    } catch (err) {
-      setDownloads((prev) => {
-        const next = { ...prev };
-        delete next[model.id];
-        return next;
-      });
-      const parsed = parseAppError(err);
-      const isCancelled =
-        parsed.message.toLowerCase().includes("cancel") ||
-        parsed.message.includes("已取消");
-      if (!isCancelled) {
-        setFailedDownloads((prev) => ({ ...prev, [model.id]: parsed.message }));
-        onNotice(null, `下载模型失败：${parsed.message}`);
+
+    const runPromise = (async () => {
+      try {
+        await ipc.asrDownloadModel(model.id);
+        if (downloadAttemptSeqRef.current.get(model.id) !== attempt) {
+          return;
+        }
+        await refreshAll();
+      } catch (err) {
+        if (downloadAttemptSeqRef.current.get(model.id) !== attempt) {
+          return;
+        }
+        setDownloads((prev) => {
+          if (!(model.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[model.id];
+          return next;
+        });
+        const parsed = parseAppError(err);
+        const isCancelled =
+          parsed.message.toLowerCase().includes("cancel") ||
+          parsed.message.includes("已取消");
+        if (!isCancelled && !resumingModelsRef.current.has(model.id)) {
+          setFailedDownloads((prev) => ({
+            ...prev,
+            [model.id]: parsed.message,
+          }));
+          onNotice(null, `下载模型失败：${parsed.message}`);
+        }
+      } finally {
+        if (downloadAttemptSeqRef.current.get(model.id) === attempt) {
+          activeDownloadPromisesRef.current.delete(model.id);
+        }
       }
-    }
+    })();
+
+    activeDownloadPromisesRef.current.set(model.id, runPromise);
+    await runPromise;
   };
 
   const handleSwitchMirrorAndResume = async (
@@ -371,27 +475,57 @@ export function LocalWhisperModelManager({
     targetMirror: ModelMirrorMode,
   ) => {
     if (!isTauriRuntime()) return;
+    if (switchingMirrorModelId === model.id) return;
     setSwitchingMirrorModelId(model.id);
+    resumingModelsRef.current.add(model.id);
     try {
-      const wasDownloading = Boolean(downloads[model.id]);
+      const priorPromise = activeDownloadPromisesRef.current.get(model.id);
+      const wasDownloading = Boolean(priorPromise || downloads[model.id]);
       if (targetMirror !== currentMirror) {
-        await onSaveConfig({
-          ...config,
-          model_mirror: targetMirror,
-        });
+        await onPatchConfig({ model_mirror: targetMirror });
       }
       if (wasDownloading) {
-        await ipc.asrCancelDownload(model.id, true);
-        // Wait briefly for backend ActiveDownloadGuard to release before resuming `.part`.
-        await new Promise((resolve) => window.setTimeout(resolve, 260));
+        // Pre-register terminal event waiter before cancelling so any in-flight `cancelled` event
+        // is consumed while `resumingModelsRef` is still active (even if event arrives slightly
+        // after the invoke rejection).
+        const waiter = waitForTerminalEvent(model.id, 15000);
+        try {
+          const cancelled = await ipc.asrCancelDownload(model.id, true);
+          if (priorPromise) {
+            await priorPromise;
+            // Drain any trailing terminal event queued on the WebView event channel.
+            if (!lastTerminalStatusRef.current.has(model.id)) {
+              await Promise.race([
+                waiter.promise,
+                new Promise((resolve) => window.setTimeout(resolve, 400)),
+              ]);
+            }
+          } else if (cancelled) {
+            const outcome = await waiter.promise;
+            if (outcome === "timeout") {
+              throw new Error("等待旧下载任务停止超时，请稍后重试续传");
+            }
+          }
+        } finally {
+          waiter.cancel();
+        }
+        if (lastTerminalStatusRef.current.get(model.id) === "completed") {
+          await refreshAll();
+          return;
+        }
       }
+
+      resumingModelsRef.current.delete(model.id);
       const targetLabel =
-        targetMirror === "hf_mirror" ? "HF-Mirror 国内镜像" : "Hugging Face 官方源";
+        targetMirror === "hf_mirror"
+          ? "HF-Mirror 国内镜像"
+          : "Hugging Face 官方源";
       onNotice(`已切换至${targetLabel}并尝试断点续传…`);
       void handleStartDownload(model);
     } catch (err) {
       onNotice(null, `切换下载源续传失败：${parseAppError(err).message}`);
     } finally {
+      resumingModelsRef.current.delete(model.id);
       setSwitchingMirrorModelId(null);
     }
   };
@@ -468,10 +602,8 @@ export function LocalWhisperModelManager({
       setImportName("");
       setImportOpen(false);
       await refreshAll();
-      await onSaveConfig({
-        ...config,
+      await onPatchConfig({
         asr: {
-          ...config.asr,
           provider: "local_whisper",
           local_model: imported.id,
         },
