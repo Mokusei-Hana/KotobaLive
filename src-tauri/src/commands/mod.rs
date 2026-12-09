@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -939,14 +941,36 @@ pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRunt
     Ok(state.audio.status())
 }
 
+static PREVIEW_CAPTURE_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn preview_capture_gate() -> &'static Arc<tokio::sync::Semaphore> {
+    PREVIEW_CAPTURE_GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
 #[tauri::command]
 pub async fn preview_capture_window(
     pid: u32,
     window_hwnd: Option<u64>,
     max_width: Option<u32>,
 ) -> AppResult<tauri::ipc::Response> {
+    // Single-flight gate prevents hung/slow PrintWindow calls from piling up spawn_blocking
+    // threads and GDI handles when toggling preview or switching targets rapidly.
+    let gate = preview_capture_gate().clone();
+    let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_millis(80), gate.acquire_owned()).await
+    else {
+        let busy = crate::preview::encode_preview_packet(
+            crate::preview::STATUS_CAPTURE_FAILED,
+            0,
+            0,
+            "",
+            &[],
+        );
+        return Ok(tauri::ipc::Response::new(busy));
+    };
+
     let width = max_width.unwrap_or(480);
     let payload = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
         crate::preview::capture_process_window_preview(pid, window_hwnd, width)
     })
     .await

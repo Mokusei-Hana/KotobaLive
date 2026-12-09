@@ -19,6 +19,8 @@ const PROGRESS_THROTTLE_BYTES: u64 = 256 * 1024;
 const CUSTOM_MODELS_MANIFEST: &str = "custom_models.json";
 const HF_OFFICIAL_ORIGIN: &str = "https://huggingface.co";
 const HF_MIRROR_ORIGIN: &str = "https://hf-mirror.com";
+const MAX_RANGE_SEGMENTS: usize = 1024;
+const PRESET_MIN_SIZE_PERCENT: u64 = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalModelInfo {
@@ -55,6 +57,8 @@ pub struct ModelDownloadProgressEvent {
     pub total_bytes: u64,
     pub status: ModelDownloadStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_source: Option<ModelMirrorMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -83,9 +87,15 @@ struct PartResumeMeta {
     url: String,
     #[serde(default)]
     etag: Option<String>,
+    #[serde(default)]
+    total_bytes: Option<u64>,
 }
 
 const GGML_MAGIC: [u8; 4] = *b"lmgg";
+
+fn preset_min_valid_size_bytes(expected_size_bytes: u64) -> u64 {
+    expected_size_bytes.saturating_mul(PRESET_MIN_SIZE_PERCENT) / 100
+}
 
 fn is_safe_model_file_name(name: &str) -> bool {
     let trimmed = name.trim();
@@ -106,27 +116,159 @@ fn part_meta_path(part_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.meta", part_path.to_string_lossy()))
 }
 
-fn read_part_meta(part_path: &Path) -> Option<PartResumeMeta> {
-    let content = fs::read_to_string(part_meta_path(part_path)).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
-fn write_part_meta(part_path: &Path, meta: &PartResumeMeta) {
-    if let Ok(bytes) = serde_json::to_vec(meta) {
-        let _ = fs::write(part_meta_path(part_path), bytes);
-    }
-}
-
 fn remove_part_meta(part_path: &Path) {
     let _ = fs::remove_file(part_meta_path(part_path));
 }
 
+async fn read_part_meta_async(part_path: &Path) -> Option<PartResumeMeta> {
+    let content = tokio::fs::read_to_string(part_meta_path(part_path))
+        .await
+        .ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+async fn write_part_meta_async(part_path: &Path, meta: &PartResumeMeta) {
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        let _ = tokio::fs::write(part_meta_path(part_path), bytes).await;
+    }
+}
+
+async fn remove_part_meta_async(part_path: &Path) {
+    let _ = tokio::fs::remove_file(part_meta_path(part_path)).await;
+}
+
+async fn remove_part_and_meta_async(part_path: &Path) {
+    let _ = tokio::fs::remove_file(part_path).await;
+    remove_part_meta_async(part_path).await;
+}
+
+async fn async_file_len(path: &Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+fn is_strong_etag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
+}
+
 fn extract_strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let raw = headers.get(ETAG)?.to_str().ok()?.trim();
-    if raw.is_empty() || raw.starts_with("W/") || raw.starts_with("w/") {
+    if !is_strong_etag(raw) {
         return None;
     }
     Some(raw.to_string())
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+                None => format!("{}://{}", parsed.scheme(), host),
+            },
+            None => format!("{}://<invalid-host>", parsed.scheme()),
+        },
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+fn canonical_source_key(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+/// Cross-process exclusive lock on a model file's `.lock` sentinel so dual portable
+/// instances sharing the same `models/` directory cannot truncate or delete each other's
+/// `.part` / `.part.meta` / `.bin` files.
+struct ModelFileLock {
+    _file: fs::File,
+}
+
+impl ModelFileLock {
+    fn try_acquire(models_dir: &Path, file_name: &str, model_id: &str) -> AppResult<Self> {
+        fs::create_dir_all(models_dir)?;
+        let lock_path = models_dir.join(format!("{file_name}.lock"));
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+            {
+                Ok(file) => Ok(Self { _file: file }),
+                Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => {
+                    Err(AppError::InvalidInput(format!(
+                        "模型 '{model_id}' 正在被另一实例下载或删除，请稍后重试"
+                    )))
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(
+                    fd: std::os::raw::c_int,
+                    operation: std::os::raw::c_int,
+                ) -> std::os::raw::c_int;
+            }
+            const LOCK_EX: std::os::raw::c_int = 2;
+            const LOCK_NB: std::os::raw::c_int = 4;
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(AppError::InvalidInput(format!(
+                        "模型 '{model_id}' 正在被另一实例下载或删除，请稍后重试"
+                    )));
+                }
+                return Err(err.into());
+            }
+            Ok(Self { _file: file })
+        }
+
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            Ok(Self { _file: file })
+        }
+    }
 }
 
 fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
@@ -151,8 +293,16 @@ fn has_valid_ggml_magic(path: &Path) -> std::io::Result<bool> {
 enum DownloadPhase {
     Running,
     Cancelled { remove_part: bool },
+    Committing,
     Finalized,
+    Failed,
     Deleting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureResolution {
+    Failed,
+    Cancelled { remove_part: bool },
 }
 
 #[derive(Clone)]
@@ -185,8 +335,8 @@ impl CancelSignal {
             .unwrap_or(false)
     }
 
-    /// Transitions `Running -> Cancelled` atomically. Returns `false` if already finalized
-    /// or already cancelled so `cancel_download` can never return `true` for a completed file.
+    /// Transitions `Running -> Cancelled` atomically. Returns `false` if already committing,
+    /// finalized, failed, or cancelled so `cancel_download` never races with terminal states.
     fn cancel(&self, remove_part: bool) -> bool {
         let Ok(mut guard) = self.phase.lock() else {
             return false;
@@ -217,23 +367,55 @@ impl CancelSignal {
         self.tx.subscribe()
     }
 
-    /// Atomically checks cancellation and publishes `part_path -> final_path` under the
-    /// same lock used by `cancel()`, eliminating cancel-vs-rename races during `Verifying`.
-    /// Uses direct same-volume rename (no pre-delete) so an existing working model is preserved
-    /// if the rename fails or the process terminates mid-operation.
-    fn commit_file(&self, part_path: &Path, final_path: &Path) -> Result<(), DownloadAttemptError> {
+    /// Atomically checks cancellation and transitions `Running -> Committing` without
+    /// holding the mutex across blocking filesystem rename operations.
+    fn begin_commit(&self) -> Result<(), DownloadAttemptError> {
         let mut guard = self
             .phase
             .lock()
             .map_err(|_| DownloadAttemptError::Failed("download state lock poisoned".to_string()))?;
-        if matches!(*guard, DownloadPhase::Cancelled { .. }) {
-            return Err(DownloadAttemptError::Cancelled);
+        match *guard {
+            DownloadPhase::Cancelled { .. } => Err(DownloadAttemptError::Cancelled),
+            DownloadPhase::Running => {
+                *guard = DownloadPhase::Committing;
+                Ok(())
+            }
+            _ => Err(DownloadAttemptError::Failed(
+                "download is no longer in running state".to_string(),
+            )),
         }
-        fs::rename(part_path, final_path)
-            .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
-        remove_part_meta(part_path);
-        *guard = DownloadPhase::Finalized;
-        Ok(())
+    }
+
+    fn finish_commit(&self) {
+        if let Ok(mut guard) = self.phase.lock() {
+            *guard = DownloadPhase::Finalized;
+        }
+    }
+
+    fn abort_commit(&self) {
+        if let Ok(mut guard) = self.phase.lock() {
+            if *guard == DownloadPhase::Committing {
+                *guard = DownloadPhase::Running;
+            }
+        }
+    }
+
+    /// Atomically arbitrates `Failed` vs `Cancelled` under the same `phase` mutex so
+    /// concurrent `cancel_download` either wins (cleanup + `Cancelled`) or returns `false` (`Failed`).
+    fn resolve_failure(&self) -> FailureResolution {
+        let Ok(mut guard) = self.phase.lock() else {
+            return FailureResolution::Failed;
+        };
+        match *guard {
+            DownloadPhase::Cancelled { remove_part } => {
+                FailureResolution::Cancelled { remove_part }
+            }
+            DownloadPhase::Running => {
+                *guard = DownloadPhase::Failed;
+                FailureResolution::Failed
+            }
+            _ => FailureResolution::Failed,
+        }
     }
 }
 
@@ -565,24 +747,29 @@ impl ModelManager {
             .find(|m| m.id == model_id)
             .ok_or_else(|| AppError::NotFound(format!("unknown preset model '{model_id}'")))?;
 
-        let resolved_urls = resolve_model_download_urls(spec, network)?;
-        let url_refs: Vec<&str> = resolved_urls.iter().map(String::as_str).collect();
+        let targets = resolve_model_download_targets(spec, network)?;
         let client = build_download_client(network)?;
 
-        self.download_from_urls_with_client(
+        self.download_from_targets_with_client(
             &client,
             spec.id,
             spec.file_name,
             spec.expected_size_bytes,
-            &url_refs,
+            preset_min_valid_size_bytes(spec.expected_size_bytes),
+            &targets,
             true,
             on_progress,
         )
         .await?;
 
-        self.list_models()?
+        let mgr = self.clone();
+        let spec_id = spec.id.to_string();
+        let models = tokio::task::spawn_blocking(move || mgr.list_models())
+            .await
+            .map_err(|e| AppError::Internal(format!("list_models task failed: {e}")))??;
+        models
             .into_iter()
-            .find(|m| m.id == spec.id)
+            .find(|m| m.id == spec_id)
             .ok_or_else(|| AppError::NotFound(format!("model '{}' missing after download", spec.id)))
     }
 
@@ -597,12 +784,20 @@ impl ModelManager {
     where
         F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
     {
-        self.download_from_urls_with_client(
+        let targets: Vec<DownloadTarget> = urls
+            .iter()
+            .map(|&url| DownloadTarget {
+                url: url.to_string(),
+                source: None,
+            })
+            .collect();
+        self.download_from_targets_with_client(
             &self.client,
             model_id,
             file_name,
             expected_size_bytes,
-            urls,
+            0,
+            &targets,
             false,
             on_progress,
         )
@@ -610,21 +805,27 @@ impl ModelManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn download_from_urls_with_client<F>(
+    async fn download_from_targets_with_client<F>(
         &self,
         client: &reqwest::Client,
         model_id: &str,
         file_name: &str,
         expected_size_bytes: u64,
-        urls: &[&str],
+        min_valid_size_bytes: u64,
+        targets: &[DownloadTarget],
         verify_ggml_magic: bool,
         on_progress: F,
     ) -> AppResult<PathBuf>
     where
         F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
     {
-        if urls.is_empty() {
+        if targets.is_empty() {
             return Err(AppError::InvalidInput("no download URL provided".to_string()));
+        }
+        if !is_safe_model_file_name(file_name) {
+            return Err(AppError::InvalidInput(format!(
+                "非法模型文件名 '{file_name}'"
+            )));
         }
 
         let cancel_signal = CancelSignal::new();
@@ -649,51 +850,64 @@ impl ModelManager {
             model_id: model_id.to_string(),
         };
 
-        fs::create_dir_all(&self.models_dir)?;
+        let lock_dir = self.models_dir.clone();
+        let lock_file_name = file_name.to_string();
+        let lock_model_id = model_id.to_string();
+        let _file_lock = tokio::task::spawn_blocking(move || {
+            ModelFileLock::try_acquire(&lock_dir, &lock_file_name, &lock_model_id)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("file lock task failed: {e}")))??;
+
+        tokio::fs::create_dir_all(&self.models_dir).await?;
         let final_path = self.models_dir.join(file_name);
         let part_path = self.models_dir.join(format!("{file_name}.part"));
 
-        let existing_part = fs::metadata(&part_path)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        on_progress(ModelDownloadProgressEvent {
-            model_id: model_id.to_string(),
-            downloaded_bytes: existing_part,
-            total_bytes: expected_size_bytes,
-            status: ModelDownloadStatus::Starting,
-            error: None,
-        });
-
         let mut last_error: Option<String> = None;
+        let mut last_active_source: Option<ModelMirrorMode> = targets[0].source;
 
-        for (idx, &url) in urls.iter().enumerate() {
+        for (idx, target) in targets.iter().enumerate() {
+            let url = target.url.as_str();
+            let active_source = target.source;
+            last_active_source = active_source;
+            let safe_host = sanitize_url_for_log(url);
+
             if cancel_signal.is_cancelled() {
                 if cancel_signal.should_remove_part_on_cancel() {
-                    let _ = fs::remove_file(&part_path);
-                    remove_part_meta(&part_path);
+                    remove_part_and_meta_async(&part_path).await;
                 }
-                let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                let remaining_bytes = async_file_len(&part_path).await;
                 on_progress(ModelDownloadProgressEvent {
                     model_id: model_id.to_string(),
                     downloaded_bytes: remaining_bytes,
                     total_bytes: expected_size_bytes,
                     status: ModelDownloadStatus::Cancelled,
+                    active_source,
                     error: None,
                 });
                 return Err(AppError::Asr(format!("模型 '{model_id}' 下载已取消")));
             }
+
+            let existing_part = async_file_len(&part_path).await;
+            on_progress(ModelDownloadProgressEvent {
+                model_id: model_id.to_string(),
+                downloaded_bytes: existing_part,
+                total_bytes: expected_size_bytes,
+                status: ModelDownloadStatus::Starting,
+                active_source,
+                error: None,
+            });
 
             let attempt = self
                 .stream_single_url(
                     client,
                     model_id,
                     url,
+                    active_source,
                     &part_path,
                     &final_path,
                     expected_size_bytes,
+                    min_valid_size_bytes,
                     verify_ggml_magic,
                     &cancel_signal,
                     &on_progress,
@@ -702,20 +916,25 @@ impl ModelManager {
 
             match attempt {
                 Ok(path) => {
-                    info!(model_id, url, path = %path.display(), "Model download completed");
+                    info!(
+                        model_id,
+                        source_host = %safe_host,
+                        path = %path.display(),
+                        "Model download completed"
+                    );
                     return Ok(path);
                 }
                 Err(DownloadAttemptError::Cancelled) => {
                     if cancel_signal.should_remove_part_on_cancel() {
-                        let _ = fs::remove_file(&part_path);
-                        remove_part_meta(&part_path);
+                        remove_part_and_meta_async(&part_path).await;
                     }
-                    let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                    let remaining_bytes = async_file_len(&part_path).await;
                     on_progress(ModelDownloadProgressEvent {
                         model_id: model_id.to_string(),
                         downloaded_bytes: remaining_bytes,
                         total_bytes: expected_size_bytes,
                         status: ModelDownloadStatus::Cancelled,
+                        active_source,
                         error: None,
                     });
                     return Err(AppError::Asr(format!("模型 '{model_id}' 下载已取消")));
@@ -723,9 +942,9 @@ impl ModelManager {
                 Err(DownloadAttemptError::Failed(msg)) => {
                     warn!(
                         model_id,
-                        url,
+                        source_host = %safe_host,
                         attempt = idx + 1,
-                        total_urls = urls.len(),
+                        total_urls = targets.len(),
                         error = %msg,
                         "Model download attempt failed"
                     );
@@ -734,18 +953,38 @@ impl ModelManager {
             }
         }
 
-        let err_msg = last_error.unwrap_or_else(|| "unknown download error".to_string());
-        let downloaded_now = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        on_progress(ModelDownloadProgressEvent {
-            model_id: model_id.to_string(),
-            downloaded_bytes: downloaded_now,
-            total_bytes: expected_size_bytes,
-            status: ModelDownloadStatus::Failed,
-            error: Some(err_msg.clone()),
-        });
-        Err(AppError::Asr(format!(
-            "下载模型 '{model_id}' 失败: {err_msg}"
-        )))
+        match cancel_signal.resolve_failure() {
+            FailureResolution::Cancelled { remove_part } => {
+                if remove_part {
+                    remove_part_and_meta_async(&part_path).await;
+                }
+                let remaining_bytes = async_file_len(&part_path).await;
+                on_progress(ModelDownloadProgressEvent {
+                    model_id: model_id.to_string(),
+                    downloaded_bytes: remaining_bytes,
+                    total_bytes: expected_size_bytes,
+                    status: ModelDownloadStatus::Cancelled,
+                    active_source: last_active_source,
+                    error: None,
+                });
+                Err(AppError::Asr(format!("模型 '{model_id}' 下载已取消")))
+            }
+            FailureResolution::Failed => {
+                let err_msg = last_error.unwrap_or_else(|| "unknown download error".to_string());
+                let downloaded_now = async_file_len(&part_path).await;
+                on_progress(ModelDownloadProgressEvent {
+                    model_id: model_id.to_string(),
+                    downloaded_bytes: downloaded_now,
+                    total_bytes: expected_size_bytes,
+                    status: ModelDownloadStatus::Failed,
+                    active_source: last_active_source,
+                    error: Some(err_msg.clone()),
+                });
+                Err(AppError::Asr(format!(
+                    "下载模型 '{model_id}' 失败: {err_msg}"
+                )))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,9 +993,11 @@ impl ModelManager {
         client: &reqwest::Client,
         model_id: &str,
         url: &str,
+        active_source: Option<ModelMirrorMode>,
         part_path: &Path,
         final_path: &Path,
         expected_size_bytes: u64,
+        min_valid_size_bytes: u64,
         verify_ggml_magic: bool,
         cancel_signal: &CancelSignal,
         on_progress: &F,
@@ -764,8 +1005,12 @@ impl ModelManager {
     where
         F: Fn(ModelDownloadProgressEvent) + Send + Sync,
     {
-        // Allow one automatic reset-and-retry if a stale `.part` triggers HTTP 416 or bad Content-Range.
+        // Allow automatic restart from byte 0 if a stale `.part` triggers 416, conflicting ETag,
+        // or bad Content-Range.
         let mut allow_range = true;
+        let mut range_segments_completed: usize = 0;
+        let source_key = canonical_source_key(url);
+        let safe_host = sanitize_url_for_log(url);
 
         loop {
             let mut cancel_rx = cancel_signal.subscribe();
@@ -773,45 +1018,64 @@ impl ModelManager {
                 return Err(DownloadAttemptError::Cancelled);
             }
 
-            let part_meta = read_part_meta(part_path);
-            let mut existing_bytes = if allow_range {
-                fs::metadata(part_path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
-            // When switching mirror/URL without a strong ETag validator, reset `.part` so
-            // incompatible byte streams across floating `/resolve/main/` mirrors are never stitched.
+            let part_meta = read_part_meta_async(part_path).await;
+            let mut existing_bytes = async_file_len(part_path).await;
             let mut resume_etag: Option<String> = None;
+            let mut resume_prev_source: Option<String> = None;
+            let mut resume_prev_total: Option<u64> = None;
+
             if existing_bytes > 0 {
-                if let Some(ref meta) = part_meta {
-                    if meta.url != url && meta.etag.is_none() {
-                        warn!(
-                            model_id,
-                            prev_url = %meta.url,
-                            next_url = url,
-                            "Download URL switched without strong ETag; restarting from byte 0"
-                        );
-                        let _ = fs::remove_file(part_path);
-                        remove_part_meta(part_path);
-                        existing_bytes = 0;
-                    } else {
-                        resume_etag = meta.etag.clone();
+                let reset_reason: Option<&'static str> = if !allow_range {
+                    Some("full restart requested")
+                } else {
+                    match part_meta {
+                        None => Some("missing or corrupted .part.meta"),
+                        Some(ref meta) => {
+                            let valid_etag = meta
+                                .etag
+                                .as_deref()
+                                .filter(|e| is_strong_etag(e))
+                                .map(str::to_string);
+                            match valid_etag {
+                                None => Some("missing strong ETag in .part.meta"),
+                                Some(etag) => {
+                                    let oversized = match meta.total_bytes {
+                                        Some(prev_total) if prev_total > 0 => {
+                                            existing_bytes >= prev_total
+                                        }
+                                        _ => {
+                                            expected_size_bytes > 0
+                                                && existing_bytes >= expected_size_bytes
+                                        }
+                                    };
+                                    if oversized {
+                                        Some("existing .part size >= expected total")
+                                    } else {
+                                        resume_etag = Some(etag);
+                                        resume_prev_source = Some(meta.url.clone());
+                                        resume_prev_total = meta.total_bytes;
+                                        None
+                                    }
+                                }
+                            }
+                        }
                     }
+                };
+
+                if let Some(reason) = reset_reason {
+                    warn!(
+                        model_id,
+                        source_host = %safe_host,
+                        existing_bytes,
+                        reason,
+                        "Resetting unverified or stale .part file and downloading from byte 0"
+                    );
+                    remove_part_and_meta_async(part_path).await;
+                    existing_bytes = 0;
                 }
             }
 
-            let resume_offset = if expected_size_bytes > 0 && existing_bytes >= expected_size_bytes
-            {
-                0
-            } else {
-                existing_bytes
-            };
-
+            let resume_offset = existing_bytes;
             let mut req = client.get(url);
             if resume_offset > 0 {
                 req = req.header(RANGE, format!("bytes={resume_offset}-"));
@@ -823,18 +1087,18 @@ impl ModelManager {
             let response = tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel_rx) => return Err(DownloadAttemptError::Cancelled),
-                res = req.send() => res.map_err(|e| DownloadAttemptError::Failed(e.to_string()))?,
+                res = req.send() => res.map_err(|e| DownloadAttemptError::Failed(format_reqwest_error(e)))?,
             };
 
             let status = response.status();
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_offset > 0 {
                 warn!(
                     model_id,
+                    source_host = %safe_host,
                     resume_offset,
                     "Server returned 416 Range Not Satisfiable; clearing stale .part and restarting full download"
                 );
-                let _ = fs::remove_file(part_path);
-                remove_part_meta(part_path);
+                remove_part_and_meta_async(part_path).await;
                 allow_range = false;
                 continue;
             }
@@ -851,69 +1115,153 @@ impl ModelManager {
             }
 
             let response_etag = extract_strong_etag(response.headers());
-            let (is_partial, mut downloaded, total_bytes) =
+            let response_content_length = response.content_length();
+
+            let (is_partial, mut downloaded, progress_total, authoritative_total, expected_segment_len, mut file) =
                 if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     let parsed_range = response
                         .headers()
                         .get(CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_content_range);
-                    match parsed_range {
-                        Some((start, _end, authoritative_total)) if start == resume_offset => {
-                            (resume_offset > 0, resume_offset, authoritative_total)
-                        }
-                        _ if allow_range && resume_offset > 0 => {
+
+                    let Some((start, end, auth_total)) = parsed_range else {
+                        if allow_range && resume_offset > 0 {
                             warn!(
                                 model_id,
+                                source_host = %safe_host,
                                 resume_offset,
-                                "HTTP 206 missing or mismatched Content-Range; restarting full download"
+                                "HTTP 206 missing or invalid Content-Range; restarting full download"
                             );
-                            let _ = fs::remove_file(part_path);
-                            remove_part_meta(part_path);
+                            remove_part_and_meta_async(part_path).await;
                             allow_range = false;
                             continue;
                         }
-                        _ => {
-                            return Err(DownloadAttemptError::Failed(
-                                "HTTP 206 响应缺少合法 Content-Range 或起始偏移不匹配".to_string(),
-                            ));
+                        return Err(DownloadAttemptError::Failed(
+                            "HTTP 206 响应缺少合法 Content-Range".to_string(),
+                        ));
+                    };
+
+                    let segment_len = end - start + 1;
+                    let content_len_mismatch =
+                        response_content_length.is_some_and(|cl| cl != segment_len);
+                    let total_mismatch = resume_prev_total
+                        .filter(|&prev| prev > 0)
+                        .is_some_and(|prev| prev != auth_total);
+                    let same_source =
+                        resume_prev_source.as_deref() == Some(source_key.as_str());
+                    let etag_verified = match (resume_etag.as_deref(), response_etag.as_deref()) {
+                        (Some(expected_etag), Some(resp_etag)) => resp_etag == expected_etag,
+                        // Only keep prior strong ETag on confirmed same-source 206 when server omits ETag.
+                        (Some(_), None) => same_source,
+                        _ => false,
+                    };
+
+                    if resume_offset == 0
+                        || start != resume_offset
+                        || content_len_mismatch
+                        || total_mismatch
+                        || !etag_verified
+                    {
+                        if allow_range && resume_offset > 0 {
+                            warn!(
+                                model_id,
+                                source_host = %safe_host,
+                                resume_offset,
+                                start,
+                                same_source,
+                                etag_verified,
+                                total_mismatch,
+                                "HTTP 206 entity validation failed; clearing .part and restarting full download"
+                            );
+                            remove_part_and_meta_async(part_path).await;
+                            allow_range = false;
+                            continue;
+                        }
+                        return Err(DownloadAttemptError::Failed(
+                            "HTTP 206 续传实体校验失败（Content-Range 或 ETag 不一致）".to_string(),
+                        ));
+                    }
+
+                    if min_valid_size_bytes > 0 && auth_total < min_valid_size_bytes {
+                        remove_part_and_meta_async(part_path).await;
+                        return Err(DownloadAttemptError::Failed(format!(
+                            "服务端声明的模型体积异常过小（{auth_total} 字节，低于安全下限 {min_valid_size_bytes} 字节）"
+                        )));
+                    }
+
+                    let file = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(part_path)
+                        .await
+                        .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+
+                    // Only preserve `resume_etag` here after 206 identity confirmation.
+                    write_part_meta_async(
+                        part_path,
+                        &PartResumeMeta {
+                            url: source_key.clone(),
+                            etag: response_etag.or(resume_etag),
+                            total_bytes: Some(auth_total),
+                        },
+                    )
+                    .await;
+
+                    (
+                        true,
+                        resume_offset,
+                        auth_total,
+                        Some(auth_total),
+                        Some(segment_len),
+                        file,
+                    )
+                } else {
+                    if let Some(cl) = response_content_length {
+                        if min_valid_size_bytes > 0 && cl < min_valid_size_bytes {
+                            return Err(DownloadAttemptError::Failed(format!(
+                                "服务端返回的模型体积异常过小（{cl} 字节，低于安全下限 {min_valid_size_bytes} 字节）"
+                            )));
                         }
                     }
-                } else {
-                    let total = response.content_length().unwrap_or(expected_size_bytes);
-                    (false, 0, total)
+
+                    // For full `200 OK`: remove old `.part.meta` and truncate `.part` BEFORE
+                    // writing new metadata, and never inherit ETag from a previous source/attempt.
+                    remove_part_meta_async(part_path).await;
+                    let file = tokio::fs::File::create(part_path)
+                        .await
+                        .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+                    write_part_meta_async(
+                        part_path,
+                        &PartResumeMeta {
+                            url: source_key.clone(),
+                            etag: response_etag,
+                            total_bytes: response_content_length,
+                        },
+                    )
+                    .await;
+
+                    (
+                        false,
+                        0,
+                        response_content_length.unwrap_or(expected_size_bytes),
+                        response_content_length,
+                        response_content_length,
+                        file,
+                    )
                 };
 
-            write_part_meta(
-                part_path,
-                &PartResumeMeta {
-                    url: url.to_string(),
-                    etag: response_etag.or(resume_etag),
-                },
-            );
-
-            let mut file = if is_partial {
-                tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(part_path)
-                    .await
-                    .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?
-            } else {
-                tokio::fs::File::create(part_path)
-                    .await
-                    .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?
-            };
-
             let mut response = response;
+            let mut segment_received: u64 = 0;
             let mut last_emit = Instant::now();
             let mut last_emit_bytes = downloaded;
 
             on_progress(ModelDownloadProgressEvent {
                 model_id: model_id.to_string(),
                 downloaded_bytes: downloaded,
-                total_bytes,
+                total_bytes: progress_total,
                 status: ModelDownloadStatus::Downloading,
+                active_source,
                 error: None,
             });
 
@@ -929,17 +1277,28 @@ impl ModelManager {
                         drop(file);
                         return Err(DownloadAttemptError::Cancelled);
                     }
-                    chunk = response.chunk() => chunk.map_err(|e| DownloadAttemptError::Failed(e.to_string()))?,
+                    chunk = response.chunk() => chunk.map_err(|e| DownloadAttemptError::Failed(format_reqwest_error(e)))?,
                 };
 
                 let Some(bytes) = next_chunk else {
                     break;
                 };
 
+                let chunk_len = bytes.len() as u64;
+                if let Some(max_segment) = expected_segment_len {
+                    if segment_received.saturating_add(chunk_len) > max_segment {
+                        drop(file);
+                        return Err(DownloadAttemptError::Failed(format!(
+                            "下载响应超出声明分片长度（预期 {max_segment} 字节）"
+                        )));
+                    }
+                }
+
                 file.write_all(&bytes)
                     .await
                     .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
-                downloaded += bytes.len() as u64;
+                segment_received += chunk_len;
+                downloaded += chunk_len;
 
                 if last_emit.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS)
                     || downloaded.saturating_sub(last_emit_bytes) >= PROGRESS_THROTTLE_BYTES
@@ -949,8 +1308,9 @@ impl ModelManager {
                     on_progress(ModelDownloadProgressEvent {
                         model_id: model_id.to_string(),
                         downloaded_bytes: downloaded,
-                        total_bytes,
+                        total_bytes: progress_total,
                         status: ModelDownloadStatus::Downloading,
+                        active_source,
                         error: None,
                     });
                 }
@@ -961,34 +1321,72 @@ impl ModelManager {
                 return Err(DownloadAttemptError::Cancelled);
             }
 
-            on_progress(ModelDownloadProgressEvent {
-                model_id: model_id.to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                status: ModelDownloadStatus::Verifying,
-                error: None,
-            });
-
             file.flush()
                 .await
                 .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+
+            if is_partial {
+                let expected_seg = expected_segment_len.unwrap_or(0);
+                if segment_received != expected_seg {
+                    let _ = file.sync_all().await;
+                    drop(file);
+                    return Err(DownloadAttemptError::Failed(format!(
+                        "分片下载不完整（本段实收 {segment_received} / 预期 {expected_seg} 字节）"
+                    )));
+                }
+                if let Some(auth_total) = authoritative_total {
+                    if downloaded < auth_total {
+                        drop(file);
+                        range_segments_completed += 1;
+                        if range_segments_completed >= MAX_RANGE_SEGMENTS {
+                            return Err(DownloadAttemptError::Failed(
+                                "分片续传段数超过上限，下载未完成".to_string(),
+                            ));
+                        }
+                        allow_range = true;
+                        continue;
+                    }
+                }
+            }
+
+            on_progress(ModelDownloadProgressEvent {
+                model_id: model_id.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: progress_total.max(downloaded),
+                status: ModelDownloadStatus::Verifying,
+                active_source,
+                error: None,
+            });
+
             file.sync_all()
                 .await
                 .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
             drop(file);
 
-            if downloaded == 0 || (total_bytes > 0 && downloaded != total_bytes) {
+            if downloaded == 0 || authoritative_total.is_some_and(|total| downloaded != total) {
+                let expected_display = authoritative_total.unwrap_or(progress_total);
                 return Err(DownloadAttemptError::Failed(format!(
-                    "下载文件不完整（已写入 {downloaded} / 预期 {total_bytes} 字节）"
+                    "下载文件不完整（已写入 {downloaded} / 预期 {expected_display} 字节）"
+                )));
+            }
+
+            if min_valid_size_bytes > 0 && downloaded < min_valid_size_bytes {
+                remove_part_and_meta_async(part_path).await;
+                return Err(DownloadAttemptError::Failed(format!(
+                    "下载文件体积异常过小（已写入 {downloaded} 字节，低于预置模型安全下限 {min_valid_size_bytes} 字节），已清理临时文件"
                 )));
             }
 
             if verify_ggml_magic {
-                let valid = has_valid_ggml_magic(part_path)
+                let check_path = part_path.to_path_buf();
+                let valid = tokio::task::spawn_blocking(move || has_valid_ggml_magic(&check_path))
+                    .await
+                    .map_err(|e| {
+                        DownloadAttemptError::Failed(format!("模型文件头校验任务异常: {e}"))
+                    })?
                     .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
                 if !valid {
-                    let _ = fs::remove_file(part_path);
-                    remove_part_meta(part_path);
+                    remove_part_and_meta_async(part_path).await;
                     return Err(DownloadAttemptError::Failed(
                         "下载内容不是有效的 Whisper GGML 模型文件（文件头校验失败），已清理临时文件"
                             .to_string(),
@@ -996,14 +1394,35 @@ impl ModelManager {
                 }
             }
 
-            // Atomically check cancellation and rename `.part -> .bin`.
-            cancel_signal.commit_file(part_path, final_path)?;
+            // Transition `Running -> Committing` under the lock, then execute blocking rename
+            // on `spawn_blocking` without holding the `phase` mutex across filesystem I/O.
+            cancel_signal.begin_commit()?;
+            let src_part = part_path.to_path_buf();
+            let dst_final = final_path.to_path_buf();
+            let rename_res = tokio::task::spawn_blocking(move || {
+                fs::rename(&src_part, &dst_final)?;
+                remove_part_meta(&src_part);
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|e| {
+                cancel_signal.abort_commit();
+                DownloadAttemptError::Failed(format!("模型提交任务异常: {e}"))
+            })?;
+            match rename_res {
+                Ok(()) => cancel_signal.finish_commit(),
+                Err(e) => {
+                    cancel_signal.abort_commit();
+                    return Err(DownloadAttemptError::Failed(e.to_string()));
+                }
+            }
 
             on_progress(ModelDownloadProgressEvent {
                 model_id: model_id.to_string(),
                 downloaded_bytes: downloaded,
-                total_bytes: total_bytes.max(downloaded),
+                total_bytes: progress_total.max(downloaded),
                 status: ModelDownloadStatus::Completed,
+                active_source,
                 error: None,
             });
 
@@ -1074,6 +1493,8 @@ impl ModelManager {
                 target.file_name
             )));
         }
+
+        let _file_lock = ModelFileLock::try_acquire(&self.models_dir, &target.file_name, model_id)?;
 
         let file_path = self.models_dir.join(&target.file_name);
         let part_path = self.models_dir.join(format!("{}.part", target.file_name));
@@ -1259,22 +1680,41 @@ impl ModelManager {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DownloadTarget {
+    url: String,
+    source: Option<ModelMirrorMode>,
+}
+
 enum DownloadAttemptError {
     Cancelled,
     Failed(String),
 }
 
 pub fn rewrite_hf_url(official_url: &str, mirror_base: &str) -> AppResult<String> {
-    let trimmed_base = mirror_base.trim().trim_end_matches('/');
+    let trimmed_base = mirror_base.trim();
     if trimmed_base.is_empty() {
         return Err(AppError::InvalidInput("自定义镜像地址不能为空".to_string()));
     }
-    let parsed = url::Url::parse(trimmed_base).map_err(|err| {
-        AppError::InvalidInput(format!("自定义镜像地址无效（{trimmed_base}）: {err}"))
-    })?;
+    let mut parsed = url::Url::parse(trimmed_base)
+        .map_err(|err| AppError::InvalidInput(format!("自定义镜像地址格式无效: {err}")))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(AppError::InvalidInput(
             "自定义镜像地址必须以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+    if !parsed.has_host()
+        || trimmed_base
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.starts_with('/'))
+    {
+        return Err(AppError::InvalidInput(
+            "自定义镜像地址缺少有效主机名".to_string(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(AppError::InvalidInput(
+            "自定义镜像地址不能包含 #fragment 片段".to_string(),
         ));
     }
 
@@ -1282,25 +1722,47 @@ pub fn rewrite_hf_url(official_url: &str, mirror_base: &str) -> AppResult<String
         .strip_prefix(HF_OFFICIAL_ORIGIN)
         .or_else(|| official_url.strip_prefix(HF_MIRROR_ORIGIN))
         .unwrap_or(official_url);
-    if suffix.starts_with('/') {
-        Ok(format!("{trimmed_base}{suffix}"))
-    } else {
-        Ok(format!("{trimmed_base}/{suffix}"))
+
+    {
+        let mut segments = parsed.path_segments_mut().map_err(|_| {
+            AppError::InvalidInput("自定义镜像地址不支持路径拼接".to_string())
+        })?;
+        segments.pop_if_empty();
+        segments.extend(
+            suffix
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|seg| !seg.is_empty()),
+        );
     }
+
+    Ok(parsed.to_string())
 }
 
-pub fn resolve_model_download_urls(
+fn resolve_model_download_targets(
     spec: &PresetModelSpec,
     network: &ModelDownloadNetworkConfig,
-) -> AppResult<Vec<String>> {
+) -> AppResult<Vec<DownloadTarget>> {
     match network.model_mirror {
         ModelMirrorMode::Official => Ok(vec![
-            spec.download_url.to_string(),
-            spec.mirror_url.to_string(),
+            DownloadTarget {
+                url: spec.download_url.to_string(),
+                source: Some(ModelMirrorMode::Official),
+            },
+            DownloadTarget {
+                url: spec.mirror_url.to_string(),
+                source: Some(ModelMirrorMode::HfMirror),
+            },
         ]),
         ModelMirrorMode::HfMirror => Ok(vec![
-            spec.mirror_url.to_string(),
-            spec.download_url.to_string(),
+            DownloadTarget {
+                url: spec.mirror_url.to_string(),
+                source: Some(ModelMirrorMode::HfMirror),
+            },
+            DownloadTarget {
+                url: spec.download_url.to_string(),
+                source: Some(ModelMirrorMode::Official),
+            },
         ]),
         ModelMirrorMode::Custom => {
             let custom_base = network
@@ -1309,9 +1771,20 @@ pub fn resolve_model_download_urls(
                 .unwrap_or("")
                 .trim();
             let rewritten = rewrite_hf_url(spec.download_url, custom_base)?;
-            Ok(vec![rewritten])
+            Ok(vec![DownloadTarget {
+                url: rewritten,
+                source: Some(ModelMirrorMode::Custom),
+            }])
         }
     }
+}
+
+pub fn resolve_model_download_urls(
+    spec: &PresetModelSpec,
+    network: &ModelDownloadNetworkConfig,
+) -> AppResult<Vec<String>> {
+    resolve_model_download_targets(spec, network)
+        .map(|targets| targets.into_iter().map(|t| t.url).collect())
 }
 
 pub fn normalize_proxy_url(raw: &str) -> AppResult<String> {
@@ -1325,7 +1798,12 @@ pub fn normalize_proxy_url(raw: &str) -> AppResult<String> {
         format!("http://{trimmed}")
     };
     let parsed = url::Url::parse(&candidate)
-        .map_err(|err| AppError::InvalidInput(format!("代理地址格式无效（{trimmed}）: {err}")))?;
+        .map_err(|err| AppError::InvalidInput(format!("代理地址格式无效: {err}")))?;
+    if !parsed.has_host() {
+        return Err(AppError::InvalidInput(
+            "代理地址缺少有效主机名".to_string(),
+        ));
+    }
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => Ok(candidate),
         scheme => Err(AppError::InvalidInput(format!(
@@ -1349,8 +1827,9 @@ pub fn build_download_client(network: &ModelDownloadNetworkConfig) -> AppResult<
         }
         ProxyMode::Custom => {
             let proxy_url = normalize_proxy_url(network.custom_proxy_url.as_deref().unwrap_or(""))?;
-            let proxy = reqwest::Proxy::all(&proxy_url)
-                .map_err(|err| AppError::InvalidInput(format!("无效代理配置: {err}")))?;
+            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|err| {
+                AppError::InvalidInput(format!("无效代理配置: {}", format_reqwest_error(err)))
+            })?;
             builder = builder.no_proxy().proxy(proxy);
         }
     }
@@ -1545,19 +2024,30 @@ mod tests {
             .unwrap();
         let mgr = ModelManager::with_client(dir.path().join("models"), client).unwrap();
 
-        // 1. Truncated HTTP 206 (Content-Range declares 1000 total, server only sends 100..299)
-        let part_path = mgr.models_dir().join("trunc.bin.part");
-        fs::write(&part_path, vec![0xAAu8; 100]).unwrap();
-
+        // 1. Truncated HTTP 206 segment (Content-Range declares 200 bytes 100..299, server closes after 150)
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/trunc.bin");
+        let part_path = mgr.models_dir().join("trunc.bin.part");
+        fs::write(&part_path, vec![0xAAu8; 100]).unwrap();
+        fs::write(
+            part_meta_path(&part_path),
+            serde_json::to_vec(&PartResumeMeta {
+                url: canonical_source_key(&url),
+                etag: Some("\"v1\"".to_string()),
+                total_bytes: Some(1000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut req_buf = [0u8; 1024];
                 let _ = stream.read(&mut req_buf);
-                let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-299/1000\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
+                let header = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 100-299/1000\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(&[0xBBu8; 200]);
+                let _ = stream.write_all(&[0xBBu8; 150]);
             }
         });
 
@@ -1565,7 +2055,6 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let url = format!("http://{addr}/trunc.bin");
         let trunc_res = rt.block_on(mgr.download_from_urls("trunc", "trunc.bin", 1000, &[&url], |_| {}));
         server.join().unwrap();
         assert!(
@@ -1574,12 +2063,23 @@ mod tests {
         );
         assert!(!mgr.models_dir().join("trunc.bin").exists());
 
-        // 2. HTTP 416 on stale `.part` automatically deletes `.part` and retries full GET
-        let stale_part = mgr.models_dir().join("recover.bin.part");
-        fs::write(&stale_part, vec![0xFFu8; 500]).unwrap();
-
+        // 2. HTTP 416 on stale `.part` with valid metadata automatically deletes `.part` and retries full GET
         let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr2 = listener2.local_addr().unwrap();
+        let url2 = format!("http://{addr2}/recover.bin");
+        let stale_part = mgr.models_dir().join("recover.bin.part");
+        fs::write(&stale_part, vec![0xFFu8; 500]).unwrap();
+        fs::write(
+            part_meta_path(&stale_part),
+            serde_json::to_vec(&PartResumeMeta {
+                url: canonical_source_key(&url2),
+                etag: Some("\"stale\"".to_string()),
+                total_bytes: Some(1000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
         let server2 = std::thread::spawn(move || {
             // Request 1: Range header -> 416
             if let Ok((mut s1, _)) = listener2.accept() {
@@ -1594,19 +2094,275 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = s2.read(&mut buf);
                 let _ = s2.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 256\r\nConnection: close\r\n\r\n",
+                    b"HTTP/1.1 200 OK\r\nETag: \"fresh\"\r\nContent-Length: 256\r\nConnection: close\r\n\r\n",
                 );
                 let _ = s2.write_all(&[0x42u8; 256]);
             }
         });
 
-        let url2 = format!("http://{addr2}/recover.bin");
         let ok_path = rt
             .block_on(mgr.download_from_urls("recover", "recover.bin", 1000, &[&url2], |_| {}))
             .expect("416 should reset .part and succeed");
         drop(rt);
         server2.join().unwrap();
         assert_eq!(fs::metadata(&ok_path).unwrap().len(), 256);
+    }
+
+    #[test]
+    fn enforces_etag_validation_short_range_continuation_min_size_and_file_lock() {
+        let dir = tempdir().expect("tempdir");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mgr = ModelManager::with_client(dir.path().join("models"), client.clone()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Conflicting ETag on 206 immediately clears .part and restarts full 200 download,
+        // and valid short 206 segments continue resuming until complete.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/etag-check.bin");
+        let part_path = mgr.models_dir().join("etag-check.bin.part");
+        fs::write(&part_path, vec![0xAAu8; 100]).unwrap();
+        fs::write(
+            part_meta_path(&part_path),
+            serde_json::to_vec(&PartResumeMeta {
+                url: canonical_source_key(&url),
+                etag: Some("\"old-etag\"".to_string()),
+                total_bytes: Some(400),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server = std::thread::spawn(move || {
+            // Request 1: returns 206 with conflicting ETag -> client must reject & restart from 0
+            if let Ok((mut s1, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf);
+                let _ = s1.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nETag: \"new-etag\"\r\nContent-Range: bytes 100-399/400\r\nContent-Length: 300\r\nConnection: close\r\n\r\n",
+                );
+            }
+            // Request 2: full GET without Range -> returns 200 OK with fresh bytes
+            if let Ok((mut s2, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = s2.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    !req_text.to_ascii_lowercase().contains("range:"),
+                    "restart after conflicting ETag must not send Range header"
+                );
+                let _ = s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nETag: \"new-etag\"\r\nContent-Length: 200\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s2.write_all(&[0x55u8; 200]);
+            }
+        });
+
+        let final_path = rt
+            .block_on(mgr.download_from_urls("etag-check", "etag-check.bin", 400, &[&url], |_| {}))
+            .expect("conflicting ETag must cleanly restart full download");
+        server.join().unwrap();
+        assert_eq!(fs::read(&final_path).unwrap(), vec![0x55u8; 200]);
+
+        // 2. Valid short 206 range segments continue resuming until authoritative total.
+        let listener_seg = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_seg = listener_seg.local_addr().unwrap();
+        let url_seg = format!("http://{addr_seg}/segmented.bin");
+        let seg_part = mgr.models_dir().join("segmented.bin.part");
+        fs::write(&seg_part, vec![0x01u8; 100]).unwrap();
+        fs::write(
+            part_meta_path(&seg_part),
+            serde_json::to_vec(&PartResumeMeta {
+                url: canonical_source_key(&url_seg),
+                etag: Some("\"seg-v1\"".to_string()),
+                total_bytes: Some(300),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server_seg = std::thread::spawn(move || {
+            if let Ok((mut s1, _)) = listener_seg.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf);
+                let _ = s1.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes 100-199/300\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s1.write_all(&[0x02u8; 100]);
+            }
+            if let Ok((mut s2, _)) = listener_seg.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s2.read(&mut buf);
+                let _ = s2.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nETag: \"seg-v1\"\r\nContent-Range: bytes 200-299/300\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s2.write_all(&[0x03u8; 100]);
+            }
+        });
+
+        let seg_path = rt
+            .block_on(mgr.download_from_urls("segmented", "segmented.bin", 300, &[&url_seg], |_| {}))
+            .expect("valid short 206 segments should resume cleanly");
+        server_seg.join().unwrap();
+        let seg_bytes = fs::read(&seg_path).unwrap();
+        assert_eq!(seg_bytes.len(), 300);
+        assert_eq!(&seg_bytes[..100], &[0x01u8; 100]);
+        assert_eq!(&seg_bytes[100..200], &[0x02u8; 100]);
+        assert_eq!(&seg_bytes[200..300], &[0x03u8; 100]);
+
+        // 3. Preset minimum size floor rejects spoofed tiny 200 OK even with valid `lmgg` magic.
+        let listener_min = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_min = listener_min.local_addr().unwrap();
+        let url_min = format!("http://{addr_min}/tiny.bin");
+        let server_min = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener_min.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nlmgg0123456789ab",
+                );
+            }
+        });
+        let target = DownloadTarget {
+            url: url_min,
+            source: Some(ModelMirrorMode::Official),
+        };
+        let min_res = rt.block_on(mgr.download_from_targets_with_client(
+            &client,
+            "tiny-preset",
+            "tiny.bin",
+            10_000,
+            8_000,
+            &[target],
+            true,
+            |_| {},
+        ));
+        server_min.join().unwrap();
+        assert!(min_res.is_err());
+        assert!(!mgr.models_dir().join("tiny.bin").exists());
+
+        // 4. Cross-instance exclusive file lock blocks second instance operating on same model.
+        let _lock = ModelFileLock::try_acquire(mgr.models_dir(), "locked.bin", "locked")
+            .expect("first lock acquires");
+        let second = ModelFileLock::try_acquire(mgr.models_dir(), "locked.bin", "locked");
+        assert!(second.is_err(), "second lock on same model file must fail");
+
+        // 5. Cross-source 206 without matching ETag restarts cleanly from byte 0, and fallback
+        // updates `active_source` in progress events.
+        let listener_cross = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_cross = listener_cross.local_addr().unwrap();
+        let url_cross = format!("http://{addr_cross}/cross.bin");
+        let cross_part = mgr.models_dir().join("cross.bin.part");
+        fs::write(&cross_part, vec![0xCCu8; 80]).unwrap();
+        fs::write(
+            part_meta_path(&cross_part),
+            serde_json::to_vec(&PartResumeMeta {
+                url: "https://old-source.example/cross.bin".to_string(),
+                etag: Some("\"old-source-etag\"".to_string()),
+                total_bytes: Some(200),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let server_cross = std::thread::spawn(move || {
+            // Request 1: cross-source 206 omits ETag -> client cannot prove same entity, must restart from 0
+            if let Ok((mut s1, _)) = listener_cross.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf);
+                let _ = s1.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 80-199/200\r\nContent-Length: 120\r\nConnection: close\r\n\r\n",
+                );
+            }
+            // Request 2: full GET -> 200 OK without ETag; must not inherit old-source-etag
+            if let Ok((mut s2, _)) = listener_cross.accept() {
+                let mut buf = [0u8; 1024];
+                let n = s2.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    !req_text.to_ascii_lowercase().contains("range:"),
+                    "cross-source unverified 206 must restart full GET without Range"
+                );
+                let _ = s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 150\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s2.write_all(&[0x77u8; 150]);
+            }
+        });
+
+        let listener_fail = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_fail = listener_fail.local_addr().unwrap();
+        let url_fail = format!("http://{addr_fail}/cross.bin");
+        let server_fail = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener_fail.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let cross_events = Arc::new(Mutex::new(Vec::new()));
+        let cross_events_cb = Arc::clone(&cross_events);
+        let cross_targets = vec![
+            DownloadTarget {
+                url: url_fail,
+                source: Some(ModelMirrorMode::Official),
+            },
+            DownloadTarget {
+                url: url_cross,
+                source: Some(ModelMirrorMode::HfMirror),
+            },
+        ];
+        let cross_final = rt
+            .block_on(mgr.download_from_targets_with_client(
+                &client,
+                "cross-model",
+                "cross.bin",
+                200,
+                0,
+                &cross_targets,
+                false,
+                move |ev| {
+                    cross_events_cb.lock().unwrap().push(ev);
+                },
+            ))
+            .expect("fallback source should succeed with full restart");
+        server_fail.join().unwrap();
+        server_cross.join().unwrap();
+        assert_eq!(fs::read(&cross_final).unwrap(), vec![0x77u8; 150]);
+        let evs = cross_events.lock().unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| e.active_source == Some(ModelMirrorMode::Official)));
+        assert_eq!(
+            evs.last().and_then(|e| e.active_source),
+            Some(ModelMirrorMode::HfMirror)
+        );
+
+        // 6. Terminal state arbitration under `phase` mutex prevents cancel/fail & cancel/commit races.
+        let sig_cancel_first = CancelSignal::new();
+        assert!(sig_cancel_first.cancel(true));
+        assert_eq!(
+            sig_cancel_first.resolve_failure(),
+            FailureResolution::Cancelled { remove_part: true }
+        );
+
+        let sig_fail_first = CancelSignal::new();
+        assert_eq!(sig_fail_first.resolve_failure(), FailureResolution::Failed);
+        assert!(!sig_fail_first.cancel(true));
+
+        let sig_commit = CancelSignal::new();
+        assert!(sig_commit.begin_commit().is_ok());
+        assert!(!sig_commit.cancel(true));
+        sig_commit.finish_commit();
+        assert!(!sig_commit.cancel(true));
     }
 
     #[test]
@@ -1647,6 +2403,37 @@ mod tests {
             vec![
                 "https://mirror.example.org/hf/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin"
             ]
+        );
+
+        let custom_query_urls = resolve_model_download_urls(
+            spec,
+            &ModelDownloadNetworkConfig {
+                model_mirror: ModelMirrorMode::Custom,
+                custom_mirror_url: Some("https://mirror.example.org/hf?token=abc".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("custom query urls");
+        assert_eq!(
+            custom_query_urls,
+            vec![
+                "https://mirror.example.org/hf/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin?token=abc"
+            ]
+        );
+
+        assert!(rewrite_hf_url(spec.download_url, "https://mirror.example.org/hf#frag").is_err());
+        assert!(rewrite_hf_url(spec.download_url, "http:///missing-host").is_err());
+
+        let bad_proxy_err = normalize_proxy_url("http://user:supersecret@:badport")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !bad_proxy_err.contains("supersecret"),
+            "proxy error message must not echo raw credentials"
+        );
+        assert_eq!(
+            sanitize_url_for_log("https://user:secret@mirror.example.org:8443/path?token=xyz"),
+            "https://mirror.example.org:8443"
         );
 
         assert!(resolve_model_download_urls(

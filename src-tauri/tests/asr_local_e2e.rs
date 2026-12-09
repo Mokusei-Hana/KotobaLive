@@ -362,6 +362,7 @@ fn e2e_japanese_streaming_vad_whisper_glossary_and_hallucination() {
         compiled_vulkan: true,
         cuda_runtime_available: false,
         cuda_device_name: None,
+        cuda_unavailable_reason: None,
         vulkan_runtime_available: false,
         vulkan_device_index: None,
         vulkan_device_name: None,

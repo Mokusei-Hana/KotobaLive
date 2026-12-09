@@ -109,11 +109,30 @@ fn load_tray_icon(app: &AppHandle) -> Option<Image<'static>> {
 
 #[cfg(target_os = "windows")]
 fn resolve_windows_tray_icon_size() -> Option<(u32, u32)> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SM_CYSMICON};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetSystemMetrics, SM_CXSMICON, SM_CYSMICON,
+    };
 
-    // SAFETY: Standard Win32 read-only system metrics query for the primary taskbar tray icon size.
-    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
-    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    // SAFETY: Standard Win32 read-only queries against the shell taskbar window and DPI-aware metrics.
+    let (cx, cy) = unsafe {
+        let dpi_metrics = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null())
+            .map(|hwnd| GetDpiForWindow(hwnd))
+            .filter(|&dpi| dpi > 0)
+            .map(|dpi| {
+                (
+                    GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                    GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+                )
+            })
+            .filter(|&(w, h)| w > 0 && h > 0);
+
+        dpi_metrics
+            .unwrap_or_else(|| (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)))
+    };
     if cx <= 0 || cy <= 0 {
         return None;
     }

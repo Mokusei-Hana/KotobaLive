@@ -377,32 +377,63 @@ fn apply_windows_window_icons(window: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn show_windows_warning_dialog(title: &str, message: &str) {
+    use std::iter::once;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+
+    let title_wide: Vec<u16> = title.encode_utf16().chain(once(0)).collect();
+    let message_wide: Vec<u16> = message.encode_utf16().chain(once(0)).collect();
+    // SAFETY: Both UTF-16 buffers are NUL-terminated and remain valid for the duration of the call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut context = tauri::generate_context!();
-    let portable_data_dir = paths::detect_portable_data_dir();
-    if let Some(ref data_dir) = portable_data_dir {
-        let webview2_dir = data_dir.join("webview2");
-        if let Err(err) = std::fs::create_dir_all(&webview2_dir) {
-            eprintln!(
-                "Warning: failed to create portable WebView2 directory {}: {err}",
-                webview2_dir.display()
+    let portable_paths = match paths::probe_portable_startup() {
+        paths::PortableStartupProbe::Installed => None,
+        paths::PortableStartupProbe::PortableReady(p) => {
+            if let Some(ref webview2_dir) = p.webview2_dir {
+                // Explicitly set process-level WEBVIEW2_USER_DATA_FOLDER before Tauri/WebView2
+                // initializes so an inherited environment variable cannot override portable isolation.
+                std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", webview2_dir);
+                for window in &mut context.config_mut().app.windows {
+                    window.data_directory = Some(webview2_dir.clone());
+                }
+            }
+            Some(*p)
+        }
+        paths::PortableStartupProbe::PortableUnavailable { target_dir, reason } => {
+            let msg = format!(
+                "检测到便携模式标记，但便携目录不可访问或不可写：\n{}\n\n原因：{}\n\nKotobaLive 将回退到当前用户的默认数据目录运行（本次不启用便携隔离）。\n如需便携模式，请将程序移至具有写入权限的目录后重新启动。",
+                target_dir.display(),
+                reason
             );
+            eprintln!("Warning: {msg}");
+            #[cfg(target_os = "windows")]
+            show_windows_warning_dialog("KotobaLive - 便携目录不可写", &msg);
+            None
         }
-        for window in &mut context.config_mut().app.windows {
-            window.data_directory = Some(webview2_dir.clone());
-        }
-    }
+    };
 
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(overlay::handle_global_shortcut_event)
                 .build(),
         )
         .setup(move |app| {
-            let paths = if let Some(data_dir) = portable_data_dir {
-                AppPaths::from_data_dir_with_mode(data_dir, true)?
+            let paths = if let Some(portable) = portable_paths {
+                portable
             } else {
                 let data_dir = app.path().app_data_dir()?;
                 AppPaths::from_data_dir_with_mode(data_dir, false)?
@@ -649,13 +680,23 @@ pub fn run() {
             commands::dialog_pick_save_file,
         ])
         .build(context)
-        .expect("error while building KotobaLive")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
-                if !tray::is_shutdown_completed() {
-                    api.prevent_exit();
-                    tray::graceful_shutdown_and_exit_with_code(app.clone(), code.unwrap_or(0));
-                }
+    {
+        Ok(app) => app,
+        Err(err) => {
+            let msg = format!("KotobaLive 启动初始化失败：\n{err}");
+            eprintln!("{msg}");
+            #[cfg(target_os = "windows")]
+            show_windows_warning_dialog("KotobaLive - 启动失败", &msg);
+            return;
+        }
+    };
+
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+            if !tray::is_shutdown_completed() {
+                api.prevent_exit();
+                tray::graceful_shutdown_and_exit_with_code(app.clone(), code.unwrap_or(0));
             }
-        });
+        }
+    });
 }

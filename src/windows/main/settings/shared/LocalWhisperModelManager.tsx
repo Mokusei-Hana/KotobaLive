@@ -81,6 +81,63 @@ function formatBackendLabel(backend: string): string {
   }
 }
 
+function formatMirrorSourceLabel(source?: ModelMirrorMode): string {
+  switch (source) {
+    case "hf_mirror":
+      return "HF-Mirror";
+    case "custom":
+      return "自定义镜像";
+    case "official":
+    default:
+      return "官方源";
+  }
+}
+
+function validateCustomMirrorUrl(raw: string): string | null {
+  if (!raw) {
+    return "请填写自定义镜像前缀地址（例如 https://hf-mirror.com）";
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "自定义镜像地址必须以 http:// 或 https:// 开头";
+    }
+    if (!parsed.hostname || /^https?:\/\/\//i.test(raw)) {
+      return "自定义镜像地址缺少有效主机名";
+    }
+    if (parsed.hash) {
+      return "自定义镜像地址不能包含 #fragment 片段";
+    }
+    return null;
+  } catch {
+    return "自定义镜像地址格式无效（示例：https://hf-mirror.com）";
+  }
+}
+
+function validateCustomProxyUrl(raw: string): string | null {
+  if (!raw) {
+    return "请填写自定义代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）";
+  }
+  const candidate = raw.includes("://") ? raw : `http://${raw}`;
+  try {
+    const parsed = new URL(candidate);
+    if (
+      parsed.protocol !== "http:" &&
+      parsed.protocol !== "https:" &&
+      parsed.protocol !== "socks5:" &&
+      parsed.protocol !== "socks5h:"
+    ) {
+      return "代理地址协议仅支持 http://、https://、socks5:// 或 socks5h://";
+    }
+    if (!parsed.hostname) {
+      return "自定义代理地址缺少有效主机名";
+    }
+    return null;
+  } catch {
+    return "自定义代理地址格式无效（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）";
+  }
+}
+
 export function LocalWhisperModelManager({
   config,
   onPatchConfig,
@@ -98,6 +155,9 @@ export function LocalWhisperModelManager({
   const [failedDownloads, setFailedDownloads] = useState<Record<string, string>>(
     {},
   );
+  const [failedSources, setFailedSources] = useState<
+    Record<string, ModelMirrorMode>
+  >({});
   const [switchingMirrorModelId, setSwitchingMirrorModelId] = useState<
     string | null
   >(null);
@@ -109,8 +169,12 @@ export function LocalWhisperModelManager({
   const [importName, setImportName] = useState("");
   const [importing, setImporting] = useState(false);
 
-  const currentMirror: ModelMirrorMode = config.model_mirror ?? "official";
-  const currentProxyMode: ProxyMode = config.proxy_mode ?? "system";
+  const savedMirror: ModelMirrorMode = config.model_mirror ?? "official";
+  const savedProxyMode: ProxyMode = config.proxy_mode ?? "system";
+  const [mirrorModeDraft, setMirrorModeDraft] =
+    useState<ModelMirrorMode>(savedMirror);
+  const [proxyModeDraft, setProxyModeDraft] =
+    useState<ProxyMode>(savedProxyMode);
   const [customMirrorDraft, setCustomMirrorDraft] = useState(
     config.custom_mirror_url ?? "",
   );
@@ -169,6 +233,14 @@ export function LocalWhisperModelManager({
     },
     [],
   );
+
+  useEffect(() => {
+    setMirrorModeDraft(config.model_mirror ?? "official");
+  }, [config.model_mirror]);
+
+  useEffect(() => {
+    setProxyModeDraft(config.proxy_mode ?? "system");
+  }, [config.proxy_mode]);
 
   useEffect(() => {
     setCustomMirrorDraft(config.custom_mirror_url ?? "");
@@ -264,6 +336,12 @@ export function LocalWhisperModelManager({
             delete next[ev.model_id];
             return next;
           });
+          setFailedSources((prev) => {
+            if (!(ev.model_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[ev.model_id];
+            return next;
+          });
           void refreshAll();
           onNotice("模型下载并校验完成，可直接选用");
         } else if (ev.status === "cancelled") {
@@ -271,6 +349,12 @@ export function LocalWhisperModelManager({
         } else if (ev.status === "failed") {
           const reason = ev.error || "模型下载失败，请切换镜像源或检查代理设置";
           setFailedDownloads((prev) => ({ ...prev, [ev.model_id]: reason }));
+          if (ev.active_source) {
+            setFailedSources((prev) => ({
+              ...prev,
+              [ev.model_id]: ev.active_source as ModelMirrorMode,
+            }));
+          }
           onNotice(null, reason);
         }
       })
@@ -335,18 +419,25 @@ export function LocalWhisperModelManager({
   };
 
   const handleMirrorChange = async (mirror: ModelMirrorMode) => {
-    if (mirror === currentMirror) return;
+    if (mirror === mirrorModeDraft) return;
+    setMirrorModeDraft(mirror);
+    if (mirror === "custom") {
+      // Edit custom mirror mode + URL locally and submit atomically once validated.
+      return;
+    }
+    if (mirror === savedMirror) {
+      return;
+    }
     setSavingNetwork(true);
     try {
       await onPatchConfig({ model_mirror: mirror });
       const label =
         mirror === "hf_mirror"
           ? "HF-Mirror（国内镜像）"
-          : mirror === "custom"
-            ? "自定义镜像"
-            : "Hugging Face 官方源";
+          : "Hugging Face 官方源";
       onNotice(`模型下载源已切换为「${label}」`);
     } catch (err) {
+      setMirrorModeDraft(savedMirror);
       onNotice(null, `保存下载源失败：${parseAppError(err).message}`);
     } finally {
       setSavingNetwork(false);
@@ -354,18 +445,23 @@ export function LocalWhisperModelManager({
   };
 
   const handleProxyModeChange = async (proxyMode: ProxyMode) => {
-    if (proxyMode === currentProxyMode) return;
+    if (proxyMode === proxyModeDraft) return;
+    setProxyModeDraft(proxyMode);
+    if (proxyMode === "custom") {
+      // Edit custom proxy mode + URL locally and submit atomically once validated.
+      return;
+    }
+    if (proxyMode === savedProxyMode) {
+      return;
+    }
     setSavingNetwork(true);
     try {
       await onPatchConfig({ proxy_mode: proxyMode });
       const label =
-        proxyMode === "system"
-          ? "跟随系统代理"
-          : proxyMode === "none"
-            ? "直连（不使用代理）"
-            : "自定义代理";
+        proxyMode === "system" ? "跟随系统代理" : "直连（不使用代理）";
       onNotice(`下载代理模式已切换为「${label}」`);
     } catch (err) {
+      setProxyModeDraft(savedProxyMode);
       onNotice(null, `保存代理模式失败：${parseAppError(err).message}`);
     } finally {
       setSavingNetwork(false);
@@ -375,23 +471,34 @@ export function LocalWhisperModelManager({
   const handleSaveNetworkEndpoints = async () => {
     const trimmedMirror = customMirrorDraft.trim();
     const trimmedProxy = customProxyDraft.trim();
-    if (currentMirror === "custom" && !trimmedMirror) {
-      onNotice(null, "请填写自定义镜像前缀地址（例如 https://hf-mirror.com）");
-      return;
+    if (mirrorModeDraft === "custom") {
+      const mirrorErr = validateCustomMirrorUrl(trimmedMirror);
+      if (mirrorErr) {
+        onNotice(null, mirrorErr);
+        return;
+      }
     }
-    if (currentProxyMode === "custom" && !trimmedProxy) {
-      onNotice(
-        null,
-        "请填写自定义代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）",
-      );
-      return;
+    if (proxyModeDraft === "custom") {
+      const proxyErr = validateCustomProxyUrl(trimmedProxy);
+      if (proxyErr) {
+        onNotice(null, proxyErr);
+        return;
+      }
     }
+
+    const patch: ConfigPatch = {};
+    if (mirrorModeDraft === "custom") {
+      patch.model_mirror = "custom";
+      patch.custom_mirror_url = trimmedMirror;
+    }
+    if (proxyModeDraft === "custom") {
+      patch.proxy_mode = "custom";
+      patch.custom_proxy_url = trimmedProxy;
+    }
+
     setSavingNetwork(true);
     try {
-      await onPatchConfig({
-        custom_mirror_url: trimmedMirror || null,
-        custom_proxy_url: trimmedProxy || null,
-      });
+      await onPatchConfig(patch);
       onNotice("已保存模型下载网络配置");
     } catch (err) {
       onNotice(null, `保存下载网络配置失败：${parseAppError(err).message}`);
@@ -400,15 +507,31 @@ export function LocalWhisperModelManager({
     }
   };
 
-  const isCustomNetworkDirty =
-    (currentMirror === "custom" &&
-      customMirrorDraft.trim() !== (config.custom_mirror_url ?? "").trim()) ||
-    (currentProxyMode === "custom" &&
+  const hasUncommittedMirror =
+    mirrorModeDraft === "custom" &&
+    (savedMirror !== "custom" ||
+      customMirrorDraft.trim() !== (config.custom_mirror_url ?? "").trim());
+  const hasUncommittedProxy =
+    proxyModeDraft === "custom" &&
+    (savedProxyMode !== "custom" ||
       customProxyDraft.trim() !== (config.custom_proxy_url ?? "").trim());
+  const isCustomNetworkDirty = hasUncommittedMirror || hasUncommittedProxy;
+  const hasInvalidSavedCustomNetwork =
+    (savedMirror === "custom" && !(config.custom_mirror_url ?? "").trim()) ||
+    (savedProxyMode === "custom" && !(config.custom_proxy_url ?? "").trim());
+  const isNetworkActionBlocked =
+    savingNetwork || isCustomNetworkDirty || hasInvalidSavedCustomNetwork;
 
-  const handleStartDownload = async (model: LocalModelInfo) => {
+  const handleStartDownload = async (
+    model: LocalModelInfo,
+    overrideSource?: ModelMirrorMode,
+  ) => {
     if (!isTauriRuntime()) {
       onNotice("浏览器预览模式下不执行真实模型下载");
+      return;
+    }
+    if (!overrideSource && isNetworkActionBlocked) {
+      onNotice(null, "请先应用自定义下载源/代理设置后再开始下载");
       return;
     }
     const attempt = (downloadAttemptSeqRef.current.get(model.id) ?? 0) + 1;
@@ -421,6 +544,12 @@ export function LocalWhisperModelManager({
       delete next[model.id];
       return next;
     });
+    setFailedSources((prev) => {
+      if (!(model.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[model.id];
+      return next;
+    });
     setDownloads((prev) => ({
       ...prev,
       [model.id]: {
@@ -428,6 +557,7 @@ export function LocalWhisperModelManager({
         downloaded_bytes: 0,
         total_bytes: model.expected_size_bytes,
         status: "starting",
+        active_source: overrideSource ?? savedMirror,
       },
     }));
 
@@ -475,13 +605,17 @@ export function LocalWhisperModelManager({
     targetMirror: ModelMirrorMode,
   ) => {
     if (!isTauriRuntime()) return;
+    if (isNetworkActionBlocked) {
+      onNotice(null, "请先应用自定义下载源/代理设置后再切换续传");
+      return;
+    }
     if (switchingMirrorModelId === model.id) return;
     setSwitchingMirrorModelId(model.id);
     resumingModelsRef.current.add(model.id);
     try {
       const priorPromise = activeDownloadPromisesRef.current.get(model.id);
       const wasDownloading = Boolean(priorPromise || downloads[model.id]);
-      if (targetMirror !== currentMirror) {
+      if (targetMirror !== savedMirror) {
         await onPatchConfig({ model_mirror: targetMirror });
       }
       if (wasDownloading) {
@@ -521,7 +655,7 @@ export function LocalWhisperModelManager({
           ? "HF-Mirror 国内镜像"
           : "Hugging Face 官方源";
       onNotice(`已切换至${targetLabel}并尝试断点续传…`);
-      void handleStartDownload(model);
+      void handleStartDownload(model, targetMirror);
     } catch (err) {
       onNotice(null, `切换下载源续传失败：${parseAppError(err).message}`);
     } finally {
@@ -720,7 +854,7 @@ export function LocalWhisperModelManager({
               className="inline-flex items-center rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
             >
               {MIRROR_OPTIONS.map((opt) => {
-                const active = currentMirror === opt.value;
+                const active = mirrorModeDraft === opt.value;
                 return (
                   <button
                     key={opt.value}
@@ -752,7 +886,7 @@ export function LocalWhisperModelManager({
               className="inline-flex items-center rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
             >
               {PROXY_OPTIONS.map((opt) => {
-                const active = currentProxyMode === opt.value;
+                const active = proxyModeDraft === opt.value;
                 return (
                   <button
                     key={opt.value}
@@ -774,10 +908,10 @@ export function LocalWhisperModelManager({
           </div>
         </div>
 
-        {(currentMirror === "custom" || currentProxyMode === "custom") && (
+        {(mirrorModeDraft === "custom" || proxyModeDraft === "custom") && (
           <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] pt-2">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {currentMirror === "custom" && (
+              {mirrorModeDraft === "custom" && (
                 <Input
                   aria-label="自定义镜像前缀地址"
                   placeholder="自定义镜像前缀，如 https://hf-mirror.com"
@@ -790,7 +924,7 @@ export function LocalWhisperModelManager({
                   }}
                 />
               )}
-              {currentProxyMode === "custom" && (
+              {proxyModeDraft === "custom" && (
                 <Input
                   aria-label="自定义代理地址"
                   placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
@@ -806,7 +940,9 @@ export function LocalWhisperModelManager({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-[var(--text-muted)]">
-                支持 HTTP / HTTPS / SOCKS5 代理；切换下载源后再次点击下载自动断点续传
+                {isCustomNetworkDirty
+                  ? "自定义网络设置尚未应用，请点击「应用网络设置」后再开始下载"
+                  : "支持 HTTP / HTTPS / SOCKS5 代理；切换下载源后再次点击下载自动断点续传"}
               </span>
               <Button
                 size="sm"
@@ -899,6 +1035,21 @@ export function LocalWhisperModelManager({
                 : 0;
             const sizeBytes = model.size_bytes ?? model.expected_size_bytes;
 
+            const activeSource: ModelMirrorMode | undefined =
+              progress?.active_source;
+            const effectiveDownloadSource: ModelMirrorMode =
+              activeSource ?? savedMirror;
+            const switchTargetMirror: ModelMirrorMode | null =
+              effectiveDownloadSource === "hf_mirror"
+                ? "official"
+                : effectiveDownloadSource === "official"
+                  ? "hf_mirror"
+                  : null;
+            const lastFailedSource: ModelMirrorMode =
+              failedSources[model.id] ?? savedMirror;
+            const failedSwitchTarget: ModelMirrorMode =
+              lastFailedSource === "hf_mirror" ? "official" : "hf_mirror";
+
             return (
               <div
                 key={model.id}
@@ -931,10 +1082,11 @@ export function LocalWhisperModelManager({
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isDownloading ? (
                       <>
-                        {currentMirror !== "custom" && (
+                        {switchTargetMirror && (
                           <Button
                             size="sm"
                             variant="ghost"
+                            disabled={isNetworkActionBlocked}
                             loading={switchingMirrorModelId === model.id}
                             leftIcon={
                               <RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -942,13 +1094,11 @@ export function LocalWhisperModelManager({
                             onClick={() =>
                               void handleSwitchMirrorAndResume(
                                 model,
-                                currentMirror === "hf_mirror"
-                                  ? "official"
-                                  : "hf_mirror",
+                                switchTargetMirror,
                               )
                             }
                           >
-                            {currentMirror === "hf_mirror"
+                            {switchTargetMirror === "official"
                               ? "切官方续传"
                               : "切镜像续传"}
                           </Button>
@@ -994,6 +1144,7 @@ export function LocalWhisperModelManager({
                       <Button
                         size="sm"
                         variant="secondary"
+                        disabled={isNetworkActionBlocked}
                         leftIcon={
                           <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
                         }
@@ -1012,8 +1163,8 @@ export function LocalWhisperModelManager({
                         {progress.status === "verifying"
                           ? "正在校验模型完整性…"
                           : progress.status === "starting"
-                            ? "正在建立下载连接…"
-                            : "正在下载模型权重…"}
+                            ? `正在建立下载连接（${formatMirrorSourceLabel(effectiveDownloadSource)}）…`
+                            : `正在下载模型权重（${formatMirrorSourceLabel(effectiveDownloadSource)}）…`}
                       </span>
                       <span className="kl-font-mono">
                         {formatBytes(progress.downloaded_bytes)} /{" "}
@@ -1035,21 +1186,26 @@ export function LocalWhisperModelManager({
                       下载受阻：{failedDownloads[model.id]}
                     </span>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {currentMirror !== "hf_mirror" && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          loading={switchingMirrorModelId === model.id}
-                          onClick={() =>
-                            void handleSwitchMirrorAndResume(model, "hf_mirror")
-                          }
-                        >
-                          切换 HF-Mirror 续传
-                        </Button>
-                      )}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={isNetworkActionBlocked}
+                        loading={switchingMirrorModelId === model.id}
+                        onClick={() =>
+                          void handleSwitchMirrorAndResume(
+                            model,
+                            failedSwitchTarget,
+                          )
+                        }
+                      >
+                        {failedSwitchTarget === "official"
+                          ? "切换官方源续传"
+                          : "切换 HF-Mirror 续传"}
+                      </Button>
                       <Button
                         size="sm"
                         variant="ghost"
+                        disabled={isNetworkActionBlocked}
                         onClick={() => void handleStartDownload(model)}
                       >
                         重试续传

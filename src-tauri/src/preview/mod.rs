@@ -86,9 +86,9 @@ mod imp {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE,
-        GW_OWNER, WS_EX_TOOLWINDOW,
+        EnumChildWindows, EnumWindows, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+        IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
     };
     use windows_core::BOOL;
 
@@ -223,12 +223,21 @@ mod imp {
         current
     }
 
-    fn collect_related_pids(target_pid: u32) -> HashSet<u32> {
+    fn collect_related_pids_and_uwp_hosts(target_pid: u32) -> (HashSet<u32>, HashSet<u32>) {
         let mut pids = HashSet::new();
+        let mut uwp_host_pids = HashSet::new();
         pids.insert(target_pid);
         let snapshot = snapshot_processes();
+        for (&pid, info) in &snapshot {
+            if info
+                .exe_name
+                .eq_ignore_ascii_case("applicationframehost.exe")
+            {
+                uwp_host_pids.insert(pid);
+            }
+        }
         let Some(target_info) = snapshot.get(&target_pid) else {
-            return pids;
+            return (pids, uwp_host_pids);
         };
         let target_exe = target_info.exe_name.clone();
         let target_root = resolve_same_image_root_pid(target_pid, &target_exe, &snapshot);
@@ -241,11 +250,86 @@ mod imp {
                 pids.insert(pid);
             }
         }
-        pids
+        (pids, uwp_host_pids)
+    }
+
+    unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+
+    unsafe fn read_window_title(hwnd: HWND) -> String {
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; title_len as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied > 0 {
+            String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    unsafe fn window_area(hwnd: HWND) -> i64 {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let w = (rect.right - rect.left).max(0) as i64;
+            let h = (rect.bottom - rect.top).max(0) as i64;
+            w * h
+        } else {
+            0
+        }
+    }
+
+    struct UwpChildSearch<'a> {
+        target_pids: &'a HashSet<u32>,
+        matched: Option<(HWND, u32)>,
+    }
+
+    unsafe extern "system" fn enum_uwp_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam.0 as *mut UwpChildSearch<'_>);
+        let mut child_pid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut child_pid));
+        if child_pid != 0 && search.target_pids.contains(&child_pid) {
+            search.matched = Some((child, child_pid));
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    /// Inspects child windows of an `ApplicationFrameHost.exe` frame window to locate a hosted
+    /// UWP content window (e.g. `CoreWindow`) owned by one of `target_pids`.
+    unsafe fn find_uwp_content_child(
+        frame_hwnd: HWND,
+        target_pids: &HashSet<u32>,
+    ) -> Option<(HWND, u32)> {
+        let mut search = UwpChildSearch {
+            target_pids,
+            matched: None,
+        };
+        let _ = EnumChildWindows(
+            Some(frame_hwnd),
+            Some(enum_uwp_child_proc),
+            LPARAM(&mut search as *mut UwpChildSearch<'_> as isize),
+        );
+        search.matched
     }
 
     struct WindowCandidate {
         hwnd: HWND,
+        owner_pid: u32,
+        content_child: Option<(HWND, u32)>,
         title: String,
         minimized: bool,
         unowned: bool,
@@ -254,6 +338,7 @@ mod imp {
 
     struct EnumContext {
         pids: HashSet<u32>,
+        uwp_host_pids: HashSet<u32>,
         candidates: Vec<WindowCandidate>,
     }
 
@@ -261,7 +346,12 @@ mod imp {
         let ctx = &mut *(lparam.0 as *mut EnumContext);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || !ctx.pids.contains(&pid) {
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let is_direct_pid = ctx.pids.contains(&pid);
+        let is_uwp_host = !is_direct_pid && ctx.uwp_host_pids.contains(&pid);
+        if !is_direct_pid && !is_uwp_host {
             return BOOL(1);
         }
         if !IsWindowVisible(hwnd).as_bool() {
@@ -273,53 +363,34 @@ mod imp {
             return BOOL(1);
         }
 
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast::<c_void>(),
-            size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
+        if is_window_cloaked(hwnd) {
             return BOOL(1);
         }
 
-        let minimized = IsIconic(hwnd).as_bool();
-        let mut rect = RECT::default();
-        let area = if GetWindowRect(hwnd, &mut rect).is_ok() {
-            let w = (rect.right - rect.left).max(0) as i64;
-            let h = (rect.bottom - rect.top).max(0) as i64;
-            w * h
+        let content_child = if is_uwp_host {
+            match find_uwp_content_child(hwnd, &ctx.pids) {
+                Some(matched) => Some(matched),
+                None => return BOOL(1),
+            }
         } else {
-            0
+            None
         };
+
+        let minimized = IsIconic(hwnd).as_bool();
+        let area = window_area(hwnd);
         if !minimized && area < 64 * 64 {
             return BOOL(1);
         }
 
-        let title_len = GetWindowTextLengthW(hwnd);
-        let title = if title_len > 0 {
-            let mut buf = vec![0u16; title_len as usize + 1];
-            let copied = GetWindowTextW(hwnd, &mut buf);
-            if copied > 0 {
-                String::from_utf16_lossy(&buf[..copied as usize])
-                    .trim()
-                    .to_string()
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-
+        let title = read_window_title(hwnd);
         let unowned = GetWindow(hwnd, GW_OWNER)
             .map(|owner| owner.0.is_null())
             .unwrap_or(true);
 
         ctx.candidates.push(WindowCandidate {
             hwnd,
+            owner_pid: pid,
+            content_child,
             title,
             minimized,
             unowned,
@@ -329,8 +400,10 @@ mod imp {
     }
 
     fn find_main_window_for_pid(pid: u32) -> Option<WindowCandidate> {
+        let (pids, uwp_host_pids) = collect_related_pids_and_uwp_hosts(pid);
         let mut ctx = EnumContext {
-            pids: collect_related_pids(pid),
+            pids,
+            uwp_host_pids,
             candidates: Vec::new(),
         };
         unsafe {
@@ -355,46 +428,42 @@ mod imp {
             return None;
         }
         let hwnd = HWND(raw_hwnd as usize as *mut c_void);
-        let related_pids = collect_related_pids(pid);
 
-        // SAFETY: Validates that `hwnd` still exists, is visible, and belongs to the target process tree.
+        // SAFETY: Validates that `hwnd` exists, is visible and uncloaked, and belongs to `pid`
+        // (taking a ToolHelp snapshot only when `win_pid != pid`).
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 return None;
             }
+            if is_window_cloaked(hwnd) {
+                return None;
+            }
             let mut win_pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
-            if win_pid == 0 || !related_pids.contains(&win_pid) {
+            if win_pid == 0 {
                 return None;
             }
 
-            let minimized = IsIconic(hwnd).as_bool();
-            let mut rect = RECT::default();
-            let area = if GetWindowRect(hwnd, &mut rect).is_ok() {
-                let w = (rect.right - rect.left).max(0) as i64;
-                let h = (rect.bottom - rect.top).max(0) as i64;
-                w * h
-            } else {
-                0
-            };
-
-            let title_len = GetWindowTextLengthW(hwnd);
-            let title = if title_len > 0 {
-                let mut buf = vec![0u16; title_len as usize + 1];
-                let copied = GetWindowTextW(hwnd, &mut buf);
-                if copied > 0 {
-                    String::from_utf16_lossy(&buf[..copied as usize])
-                        .trim()
-                        .to_string()
-                } else {
-                    String::new()
+            let mut content_child = None;
+            if win_pid != pid {
+                let (related_pids, uwp_host_pids) = collect_related_pids_and_uwp_hosts(pid);
+                if !related_pids.contains(&win_pid) {
+                    if uwp_host_pids.contains(&win_pid) {
+                        content_child = Some(find_uwp_content_child(hwnd, &related_pids)?);
+                    } else {
+                        return None;
+                    }
                 }
-            } else {
-                String::new()
-            };
+            }
+
+            let minimized = IsIconic(hwnd).as_bool();
+            let area = window_area(hwnd);
+            let title = read_window_title(hwnd);
 
             Some(WindowCandidate {
                 hwnd,
+                owner_pid: win_pid,
+                content_child,
                 title,
                 minimized,
                 unowned: true,
@@ -420,6 +489,15 @@ mod imp {
         };
         if candidate.minimized {
             return encode_preview_packet(STATUS_MINIMIZED, 0, 0, &candidate.title, &[]);
+        }
+
+        // Skip unresponsive windows before allocating GDI surfaces or calling synchronous PrintWindow.
+        if unsafe { IsHungAppWindow(candidate.hwnd) }.as_bool()
+            || candidate
+                .content_child
+                .is_some_and(|(child_hwnd, _)| unsafe { IsHungAppWindow(child_hwnd) }.as_bool())
+        {
+            return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
         }
 
         let mut rect = RECT::default();
@@ -469,6 +547,20 @@ mod imp {
                 return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
             }
 
+            // Guard against HWND reuse between candidate resolution and PrintWindow completion.
+            let mut post_pid = 0u32;
+            GetWindowThreadProcessId(candidate.hwnd, Some(&mut post_pid));
+            if post_pid != candidate.owner_pid {
+                return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, "", &[]);
+            }
+            if let Some((child_hwnd, expected_child_pid)) = candidate.content_child {
+                let mut post_child_pid = 0u32;
+                GetWindowThreadProcessId(child_hwnd, Some(&mut post_child_pid));
+                if post_child_pid != expected_child_pid {
+                    return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, "", &[]);
+                }
+            }
+
             let dst_dc = MemDc(CreateCompatibleDC(Some(screen_dc.0)));
             if dst_dc.0.is_invalid() {
                 return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
@@ -481,14 +573,14 @@ mod imp {
             if dst_bmp.0.is_invalid() {
                 return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
             }
-            let _dst_sel = SelectedObject {
+            let dst_sel = SelectedObject {
                 dc: dst_dc.0,
                 prev: SelectObject(dst_dc.0, HGDIOBJ(dst_bmp.0 .0)),
             };
 
             let _ = SetStretchBltMode(dst_dc.0, HALFTONE);
             let _ = SetBrushOrgEx(dst_dc.0, 0, 0, None);
-            if !StretchBlt(
+            let blt_ok = StretchBlt(
                 dst_dc.0,
                 0,
                 0,
@@ -501,8 +593,10 @@ mod imp {
                 src_h as i32,
                 SRCCOPY,
             )
-            .as_bool()
-            {
+            .as_bool();
+            // Win32 GetDIBits requires the target HBITMAP to be unselected from any DC first.
+            drop(dst_sel);
+            if !blt_ok {
                 return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
             }
 
@@ -529,7 +623,7 @@ mod imp {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if scan_lines == 0 {
+            if scan_lines != dst_h as i32 {
                 return encode_preview_packet(STATUS_CAPTURE_FAILED, 0, 0, &candidate.title, &[]);
             }
 

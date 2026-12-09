@@ -12,7 +12,7 @@ on:
         default: "v0.1.0-preview"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -35,15 +35,69 @@ jobs:
 
       - name: Resolve release metadata
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_LABEL: ${{ inputs.tag_label }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
         run: |
           $ErrorActionPreference = "Stop"
-          $isTag = "${{ startsWith(github.ref, 'refs/tags/') }}" -eq "true"
-          $tag = if ($isTag) { "${{ github.ref_name }}" } else { "${{ inputs.tag_label || 'v0.1.0-preview' }}" }
+          $PSNativeCommandUseErrorActionPreference = $true
+          $isTag = ($env:EVENT_NAME -eq "push") -and ($env:REF_FULL -like "refs/tags/*")
+          $tag = if ($isTag) {
+            $env:REF_NAME
+          } elseif ([string]::IsNullOrWhiteSpace($env:INPUT_TAG_LABEL)) {
+            "v0.1.0-preview"
+          } else {
+            $env:INPUT_TAG_LABEL.Trim()
+          }
+
+          if (
+            [string]::IsNullOrWhiteSpace($tag) -or
+            $tag.Contains("`n") -or
+            $tag.Contains("`r") -or
+            $tag.Contains("..") -or
+            ($tag -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z')
+          ) {
+            throw "Invalid release tag label: must be a single-line safe filename token matching [A-Za-z0-9._-]."
+          }
+
           $version = $tag -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Derived release version is empty."
+          }
+
+          $tauriConf = Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $tauriVersion = "$($tauriConf.version)".Trim()
+          $cargoLines = Get-Content -Path "src-tauri/Cargo.toml"
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in $cargoLines) {
+            if ($line -match '^\s*\[(.+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1].Trim()
+              break
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($tauriVersion) -or [string]::IsNullOrWhiteSpace($cargoVersion)) {
+            throw "Failed to parse package version from src-tauri/tauri.conf.json ('$tauriVersion') or src-tauri/Cargo.toml ('$cargoVersion')."
+          }
+          if ($tauriVersion -ne $cargoVersion) {
+            throw "Version mismatch between src-tauri/tauri.conf.json ($tauriVersion) and src-tauri/Cargo.toml ($cargoVersion)."
+          }
+          if ($isTag -and ($version -ne $tauriVersion)) {
+            throw "Official release tag '$tag' (version '$version') does not match tauri.conf.json / Cargo.toml version '$tauriVersion'."
+          }
+
           "IS_TAG_RELEASE=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Release tag: $tag | Version: $version | Variant: ${{ matrix.variant }} | Publish: $isTag"
+          "APP_VERSION=$tauriVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release tag: $tag | Version: $version | AppVersion: $tauriVersion | Variant: $env:MATRIX_VARIANT | Publish: $isTag"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -80,11 +134,14 @@ jobs:
       - name: Configure CUDA build environment (CUDA variant only)
         if: matrix.variant == 'cuda'
         shell: pwsh
+        env:
+          CUDA_TOOLKIT_PATH: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $cudaPath = $env:CUDA_PATH
           if ([string]::IsNullOrWhiteSpace($cudaPath)) {
-            $cudaPath = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+            $cudaPath = $env:CUDA_TOOLKIT_PATH
           }
           if ([string]::IsNullOrWhiteSpace($cudaPath) -or -not (Test-Path $cudaPath)) {
             $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
@@ -262,19 +319,13 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify frontend & Rust before bundling
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          pnpm run typecheck
-          if ("${{ matrix.variant }}" -eq "cpu") {
-            Push-Location src-tauri
-            try {
-              cargo test
-            } finally {
-              Pop-Location
-            }
-          }
+      - name: Typecheck frontend
+        run: pnpm run typecheck
+
+      - name: Run Rust unit tests (CPU variant)
+        if: matrix.variant == 'cpu'
+        working-directory: src-tauri
+        run: cargo test
 
       - name: Stage CUDA runtime DLLs for NSIS & Portable packaging (CUDA variant only)
         if: matrix.variant == 'cuda'
@@ -319,6 +370,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if ("${{ matrix.variant }}" -eq "cuda") {
             pnpm tauri build --bundles nsis --features ${{ matrix.tauri_features }} --config src-tauri/tauri.cuda.conf.json
           } else {
@@ -329,7 +381,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:RELEASE_VERSION
+          $appVersion = $env:APP_VERSION
           $suffix = "${{ matrix.suffix }}"
           $variant = "${{ matrix.variant }}"
           $releaseDir = "src-tauri\target\release"
@@ -340,13 +394,15 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $distOut
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
 
-          # 1. Rename NSIS installer to variant-isolated filename
-          $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
-          if (-not $nsisExe) {
-            throw "Built NSIS installer (*-setup.exe) not found under $nsisDir"
+          # 1. Match exact versioned NSIS installer and rename to variant-isolated filename
+          $expectedNsisName = "KotobaLive_${appVersion}_x64-setup.exe"
+          $expectedNsisPath = Join-Path $nsisDir $expectedNsisName
+          if (-not (Test-Path $expectedNsisPath -PathType Leaf)) {
+            $foundFiles = (Get-ChildItem -Path $nsisDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ", "
+            throw "Expected NSIS installer '$expectedNsisName' not found under $nsisDir (found: $foundFiles)"
           }
           $renamedSetup = Join-Path $distOut "KotobaLive_${version}_x64-${suffix}-setup.exe"
-          Copy-Item -Path $nsisExe.FullName -Destination $renamedSetup -Force
+          Copy-Item -Path $expectedNsisPath -Destination $renamedSetup -Force
 
           # Verify VC++ CRT runtime DLLs, licenses, and (for CUDA) CUDA runtime DLLs are bundled inside the NSIS installer
           $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue)?.Source
@@ -445,20 +501,35 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Resolve release metadata
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_LABEL: ${{ inputs.tag_label }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          if [[ "${EVENT_NAME}" == "push" && "${REF_FULL}" == refs/tags/* ]]; then
             IS_TAG_RELEASE="true"
-            RELEASE_TAG="${GITHUB_REF_NAME}"
+            RELEASE_TAG="${REF_NAME}"
           else
             IS_TAG_RELEASE="false"
-            RELEASE_TAG="${{ inputs.tag_label || 'v0.1.0-preview' }}"
+            RELEASE_TAG="${INPUT_TAG_LABEL:-v0.1.0-preview}"
+          fi
+          if [[ "${RELEASE_TAG}" == *$'\n'* || "${RELEASE_TAG}" == *$'\r'* || "${RELEASE_TAG}" == *".."* || ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "ERROR: Invalid release tag label: must be a single-line safe filename token matching [A-Za-z0-9._-]." >&2
+            exit 1
           fi
           RELEASE_VERSION="${RELEASE_TAG#v}"
+          if [[ -z "${RELEASE_VERSION}" ]]; then
+            echo "ERROR: Derived release version is empty." >&2
+            exit 1
+          fi
           {
             echo "IS_TAG_RELEASE=${IS_TAG_RELEASE}"
             echo "RELEASE_TAG=${RELEASE_TAG}"
@@ -501,7 +572,7 @@ jobs:
           cat release-dist/SHA256SUMS.txt
 
       - name: Generate Release Notes
-        if: env.IS_TAG_RELEASE == 'true'
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && env.IS_TAG_RELEASE == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -515,10 +586,11 @@ jobs:
           | Build Variant | Installer (NSIS) | Portable (`.zip`) | Recommended For |
           | :--- | :--- | :--- | :--- |
           | **CPU Universal** | `KotobaLive___RELEASE_VERSION___x64-cpu-setup.exe` | `KotobaLive___RELEASE_VERSION___x64-cpu-portable.zip` | Works out of the box on all Windows 10/11 (x64 AVX2) PCs with zero GPU requirements |
-          | **CUDA Accelerated** | `KotobaLive___RELEASE_VERSION___x64-cuda-setup.exe` | `KotobaLive___RELEASE_VERSION___x64-cuda-portable.zip` | NVIDIA RTX 20 / 30 / 40 series GPUs — dramatically lowers local Whisper latency (bundles CUDA 12 runtime DLLs; only up-to-date NVIDIA drivers needed, no CUDA Toolkit required) |
+          | **CUDA Accelerated** | `KotobaLive___RELEASE_VERSION___x64-cuda-setup.exe` | `KotobaLive___RELEASE_VERSION___x64-cuda-portable.zip` | NVIDIA RTX 20 / 30 / 40 series GPUs (Compute Capability >= 7.5) — dramatically lowers local Whisper latency (bundles CUDA 12 runtime DLLs; older NVIDIA GPUs automatically fall back to CPU) |
 
           - **Installer (`*-setup.exe`)**: Current-user Windows installer (no admin privileges required). Stores data in `%APPDATA%\com.kotobalive.app\`.
           - **Portable (`*-portable.zip`)**: Extract-and-run archive bundled with a `portable` marker file. Stores all config, SQLite databases, downloaded Whisper models, audio clips, and WebView2 data inside `<folder>\data\`.
+          - **VC++ Runtime**: Microsoft Visual C++ 2015–2022 x64 CRT runtime DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) are bundled app-locally in both the installer and portable editions — no separate VC++ Redistributable installation required.
           - **WebView2 Runtime**: Pre-installed on Windows 11 and modern Windows 10. If missing on a stripped Windows image for the Portable edition, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 
           ### Highlights
@@ -537,7 +609,7 @@ jobs:
           sed -i "s|__RELEASE_TAG__|${RELEASE_TAG}|g; s|__RELEASE_VERSION__|${RELEASE_VERSION}|g" release-notes.md
 
       - name: Create or update GitHub Release with all 5 assets
-        if: env.IS_TAG_RELEASE == 'true'
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && env.IS_TAG_RELEASE == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -564,7 +636,7 @@ jobs:
           fi
 
       - name: Upload combined workflow_dispatch dry-run artifacts
-        if: env.IS_TAG_RELEASE != 'true'
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/') || env.IS_TAG_RELEASE != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: kotobalive-${{ env.RELEASE_TAG }}-windows-x64-all

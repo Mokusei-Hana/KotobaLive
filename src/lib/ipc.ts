@@ -296,17 +296,26 @@ function parseWindowPreviewPacket(buffer: ArrayBuffer): WindowPreviewFrame {
     4: "unsupported",
   };
   const status = statusMap[statusCode] ?? "capture_failed";
+  if (status !== "ok") {
+    return { status, width, height, title, rgba: null };
+  }
   const expectedRgbaLen = width * height * 4;
   if (
-    status !== "ok" ||
+    7 + titleLen > bytes.byteLength ||
+    width === 0 ||
+    height === 0 ||
     expectedRgbaLen === 0 ||
     bytes.byteLength < titleEnd + expectedRgbaLen
   ) {
-    return { status, width, height, title, rgba: null };
+    return {
+      status: "capture_failed",
+      width: 0,
+      height: 0,
+      title,
+      rgba: null,
+    };
   }
-  const rgba = new Uint8ClampedArray(
-    buffer.slice(titleEnd, titleEnd + expectedRgbaLen),
-  );
+  const rgba = new Uint8ClampedArray(buffer, titleEnd, expectedRgbaLen);
   return { status, width, height, title, rgba };
 }
 
@@ -784,6 +793,7 @@ export interface ModelDownloadProgressEvent {
   downloaded_bytes: number;
   total_bytes: number;
   status: ModelDownloadStatus;
+  active_source?: ModelMirrorMode;
   error?: string;
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AppWindow,
@@ -106,6 +106,33 @@ export function TargetWindowPreview({
       void unlistenFocus.then((fn) => fn());
     };
   }, [open]);
+
+  const clearCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      if (canvas.width > 0 && canvas.height > 0) {
+        const ctx = canvas.getContext("2d", { alpha: false });
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    imageDataRef.current = null;
+  }, []);
+
+  // Reset metadata to idle and wipe canvas whenever the preview target changes
+  // (retaining a frozen paused frame only while staying on the same target).
+  useLayoutEffect(() => {
+    clearCanvas();
+    setMeta((prev) =>
+      prev.status === "idle" &&
+      prev.title === "" &&
+      prev.width === 0 &&
+      prev.height === 0
+        ? prev
+        : { status: "idle", title: "", width: 0, height: 0 },
+    );
+  }, [clearCanvas, targetPid, targetHwnd]);
 
   const drawFrame = useCallback(
     (width: number, height: number, rgba: Uint8ClampedArray) => {

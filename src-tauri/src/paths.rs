@@ -1,9 +1,30 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::error::AppResult;
 
 pub const PORTABLE_MARKERS: [&str; 2] = ["portable", "portable.txt"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortableMarkerProbe {
+    /// No portable marker file exists next to the executable.
+    NotPresent,
+    /// A portable marker file exists; portable mode is requested.
+    Present,
+    /// Probing the marker failed with a non-NotFound I/O error (e.g. permission denied).
+    ProbeError { marker: &'static str, error: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum PortableStartupProbe {
+    /// Standard installed mode (no portable marker detected).
+    Installed,
+    /// Portable mode confirmed: all portable directories (including `webview2`) exist and are writable.
+    PortableReady(Box<AppPaths>),
+    /// Portable mode was requested or could not be probed, and cannot be used safely.
+    PortableUnavailable { target_dir: PathBuf, reason: String },
+}
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -19,12 +40,99 @@ pub struct AppPaths {
     pub logs_dir: PathBuf,
 }
 
+/// Probes whether an executable directory contains a portable mode marker file
+/// (`portable` or `portable.txt`), distinguishing missing markers from I/O or permission errors.
+pub fn probe_portable_marker(exe_dir: &Path) -> PortableMarkerProbe {
+    let mut first_error: Option<(&'static str, String)> = None;
+    for marker in PORTABLE_MARKERS {
+        match fs::metadata(exe_dir.join(marker)) {
+            Ok(meta) if meta.is_file() => return PortableMarkerProbe::Present,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some((marker, err.to_string()));
+                }
+            }
+        }
+    }
+    match first_error {
+        Some((marker, error)) => PortableMarkerProbe::ProbeError { marker, error },
+        None => PortableMarkerProbe::NotPresent,
+    }
+}
+
 /// Checks whether an executable directory contains a portable mode marker file
 /// (`portable` or `portable.txt`).
 pub fn has_portable_marker(exe_dir: &Path) -> bool {
-    PORTABLE_MARKERS
-        .iter()
-        .any(|marker| exe_dir.join(marker).is_file())
+    matches!(probe_portable_marker(exe_dir), PortableMarkerProbe::Present)
+}
+
+fn verify_dir_writable(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let probe_path = dir.join(format!(".kotobalive-write-probe-{}", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe_path)?;
+    drop(file);
+    let _ = fs::remove_file(&probe_path);
+    Ok(())
+}
+
+/// Performs pre-startup portable mode detection and writability verification relative to `exe_path`
+/// before Tauri initializes windows or WebView2.
+pub fn probe_portable_startup_from_exe(exe_path: &Path) -> PortableStartupProbe {
+    let Some(exe_dir) = exe_path.parent() else {
+        return PortableStartupProbe::Installed;
+    };
+
+    match probe_portable_marker(exe_dir) {
+        PortableMarkerProbe::NotPresent => PortableStartupProbe::Installed,
+        PortableMarkerProbe::ProbeError { marker, error } => {
+            PortableStartupProbe::PortableUnavailable {
+                target_dir: exe_dir.join(marker),
+                reason: error,
+            }
+        }
+        PortableMarkerProbe::Present => {
+            let data_dir = exe_dir.join("data");
+            let paths = match AppPaths::from_data_dir_with_mode(data_dir.clone(), true) {
+                Ok(p) => p,
+                Err(err) => {
+                    return PortableStartupProbe::PortableUnavailable {
+                        target_dir: data_dir,
+                        reason: err.to_string(),
+                    };
+                }
+            };
+            if let Err(err) = verify_dir_writable(&paths.data_dir) {
+                return PortableStartupProbe::PortableUnavailable {
+                    target_dir: paths.data_dir,
+                    reason: err.to_string(),
+                };
+            }
+            if let Some(ref webview2_dir) = paths.webview2_dir {
+                if let Err(err) = verify_dir_writable(webview2_dir) {
+                    return PortableStartupProbe::PortableUnavailable {
+                        target_dir: webview2_dir.clone(),
+                        reason: err.to_string(),
+                    };
+                }
+            }
+            PortableStartupProbe::PortableReady(Box::new(paths))
+        }
+    }
+}
+
+/// Performs pre-startup portable mode detection and writability verification relative to
+/// `std::env::current_exe()`.
+pub fn probe_portable_startup() -> PortableStartupProbe {
+    match std::env::current_exe() {
+        Ok(exe_path) => probe_portable_startup_from_exe(&exe_path),
+        Err(_) => PortableStartupProbe::Installed,
+    }
 }
 
 /// Resolves the portable data root (`<exe_dir>/data`) from an executable path
@@ -169,5 +277,42 @@ mod tests {
             resolve_data_dir(Some(&fake_exe), default_root.path().to_path_buf());
         assert!(!is_portable);
         assert_eq!(resolved, default_root.path());
+    }
+
+    #[test]
+    fn startup_probe_verifies_writable_portable_dir_and_leaves_no_probe_file() {
+        let exe_root = tempdir().expect("create exe temp dir");
+        let fake_exe = exe_root.path().join("KotobaLive.exe");
+        fs::write(exe_root.path().join("portable.txt"), b"").expect("create portable marker");
+
+        match probe_portable_startup_from_exe(&fake_exe) {
+            PortableStartupProbe::PortableReady(paths) => {
+                assert!(paths.is_portable);
+                assert_eq!(paths.data_dir, exe_root.path().join("data"));
+                let wv2 = paths.webview2_dir.expect("webview2 dir");
+                assert!(wv2.is_dir());
+                let probe_name = format!(".kotobalive-write-probe-{}", std::process::id());
+                assert!(!paths.data_dir.join(&probe_name).exists());
+                assert!(!wv2.join(&probe_name).exists());
+            }
+            other => panic!("expected PortableReady, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_probe_reports_unavailable_when_portable_dir_cannot_be_created() {
+        let exe_root = tempdir().expect("create exe temp dir");
+        let fake_exe = exe_root.path().join("KotobaLive.exe");
+        fs::write(exe_root.path().join("portable"), b"").expect("create portable marker");
+        // Occupy `data` with a regular file so portable directory creation fails cleanly.
+        fs::write(exe_root.path().join("data"), b"blocked").expect("create blocking file");
+
+        match probe_portable_startup_from_exe(&fake_exe) {
+            PortableStartupProbe::PortableUnavailable { target_dir, reason } => {
+                assert_eq!(target_dir, exe_root.path().join("data"));
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected PortableUnavailable, got {other:?}"),
+        }
     }
 }

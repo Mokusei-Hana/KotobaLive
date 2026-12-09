@@ -10,6 +10,8 @@ use crate::error::{AppError, AppResult};
 
 static WHISPER_LOGGING_INIT: Once = Once::new();
 
+const MIN_CUDA_COMPUTE_CAPABILITY: (i32, i32) = (7, 5);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActiveBackendInfo {
     pub requested: String, // "auto" | "cuda" | "vulkan" | "cpu"
@@ -26,6 +28,7 @@ pub struct BackendProbe {
     pub compiled_vulkan: bool,
     pub cuda_runtime_available: bool,
     pub cuda_device_name: Option<String>,
+    pub cuda_unavailable_reason: Option<String>,
     pub vulkan_runtime_available: bool,
     pub vulkan_device_index: Option<i32>,
     pub vulkan_device_name: Option<String>,
@@ -57,13 +60,15 @@ impl BackendProbe {
                 compiled_vulkan,
                 cuda_runtime_available: false,
                 cuda_device_name: None,
+                cuda_unavailable_reason: None,
                 vulkan_runtime_available: false,
                 vulkan_device_index: None,
                 vulkan_device_name: None,
             };
         }
 
-        let (cuda_runtime_available, cuda_device_name) = probe_cuda_runtime(compiled_cuda);
+        let (cuda_runtime_available, cuda_device_name, cuda_unavailable_reason) =
+            probe_cuda_runtime(compiled_cuda);
         let (vulkan_runtime_available, vulkan_device_index, vulkan_device_name) =
             probe_vulkan_runtime();
 
@@ -73,6 +78,7 @@ impl BackendProbe {
             compiled_vulkan,
             cuda_runtime_available,
             cuda_device_name,
+            cuda_unavailable_reason,
             vulkan_runtime_available,
             vulkan_device_index,
             vulkan_device_name,
@@ -126,11 +132,11 @@ pub fn resolve_backend(preference: LocalComputeBackend, probe: &BackendProbe) ->
                 );
             }
             if !probe.cuda_runtime_available {
-                return cpu_fallback(
-                    requested,
-                    &probe.cpu_name,
-                    "未检测到可用的 NVIDIA CUDA 驱动或运行库，已自动回退至 CPU",
-                );
+                let reason = probe
+                    .cuda_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("未检测到可用的 NVIDIA CUDA 驱动或运行库，已自动回退至 CPU");
+                return cpu_fallback(requested, &probe.cpu_name, reason);
             }
             BackendDecision {
                 use_gpu: true,
@@ -216,7 +222,9 @@ pub fn resolve_backend(preference: LocalComputeBackend, probe: &BackendProbe) ->
                 };
             }
 
-            let reason = if probe.compiled_cuda || probe.compiled_vulkan {
+            let reason = if probe.compiled_cuda && probe.cuda_unavailable_reason.is_some() {
+                probe.cuda_unavailable_reason.clone()
+            } else if probe.compiled_cuda || probe.compiled_vulkan {
                 Some("未检测到可用的 GPU 推理设备或运行库，已自动回退至 CPU".to_string())
             } else {
                 Some("当前构建为 CPU 通用兼容基线（未编译 CUDA/Vulkan 后端），使用 CPU 推理".to_string())
@@ -520,17 +528,30 @@ fn missing_compiled_cuda_runtime_dlls() -> Vec<&'static str> {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct CudaDriverDeviceInfo {
+    device_name: String,
+    compute_capability: (i32, i32),
+}
+
+fn is_supported_cuda_compute_capability(major: i32, minor: i32) -> bool {
+    (major, minor) >= MIN_CUDA_COMPUTE_CAPABILITY
+}
+
 /// Dynamically probes `nvcuda.dll` via CUDA Driver API (`cuInit`, `cuDeviceGetCount`,
-/// `cuDeviceGet`, `cuDeviceGetName`) to confirm at least one usable CUDA device exists
-/// and retrieve device 0's real name.
+/// `cuDeviceGet`, `cuDeviceGetAttribute`, `cuDeviceGetName`) to confirm device 0 is usable,
+/// inspect its compute capability, and retrieve its real name.
 #[cfg(target_os = "windows")]
-fn probe_cuda_device_via_driver() -> Option<String> {
+fn probe_cuda_device_via_driver() -> Option<CudaDriverDeviceInfo> {
     use std::ffi::{CStr, OsStr};
     use std::os::raw::{c_char, c_int, c_uint};
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+    const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
     let wide: Vec<u16> = OsStr::new("nvcuda.dll")
         .encode_wide()
@@ -542,11 +563,13 @@ fn probe_cuda_device_via_driver() -> Option<String> {
             return None;
         };
 
-        let result = (|| -> Option<String> {
+        let result = (|| -> Option<CudaDriverDeviceInfo> {
             type CuInit = unsafe extern "system" fn(c_uint) -> c_int;
             type CuDeviceGetCount = unsafe extern "system" fn(*mut c_int) -> c_int;
             type CuDeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> c_int;
             type CuDeviceGetName = unsafe extern "system" fn(*mut c_char, c_int, c_int) -> c_int;
+            type CuDeviceGetAttribute =
+                unsafe extern "system" fn(*mut c_int, c_int, c_int) -> c_int;
 
             let cu_init: CuInit = std::mem::transmute(GetProcAddress(
                 module,
@@ -564,6 +587,9 @@ fn probe_cuda_device_via_driver() -> Option<String> {
                 module,
                 PCSTR(c"cuDeviceGetName".as_ptr().cast()),
             )?);
+            let cu_device_get_attribute: CuDeviceGetAttribute = std::mem::transmute(
+                GetProcAddress(module, PCSTR(c"cuDeviceGetAttribute".as_ptr().cast()))?,
+            );
 
             if cu_init(0) != 0 {
                 return None;
@@ -574,19 +600,41 @@ fn probe_cuda_device_via_driver() -> Option<String> {
             }
             let mut dev: c_int = 0;
             if cu_device_get(&mut dev, 0) != 0 {
-                return Some("NVIDIA CUDA GPU".to_string());
+                return None;
             }
+
+            let mut major: c_int = 0;
+            let mut minor: c_int = 0;
+            if cu_device_get_attribute(
+                &mut major,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                dev,
+            ) != 0
+                || cu_device_get_attribute(
+                    &mut minor,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                    dev,
+                ) != 0
+            {
+                return None;
+            }
+
+            let mut device_name = "NVIDIA CUDA GPU".to_string();
             let mut name_buf = [0 as c_char; 256];
             if cu_device_get_name(name_buf.as_mut_ptr(), name_buf.len() as c_int, dev) == 0 {
                 name_buf[255] = 0;
                 if let Ok(name) = CStr::from_ptr(name_buf.as_ptr()).to_str() {
                     let trimmed = name.trim();
                     if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
+                        device_name = trimmed.to_string();
                     }
                 }
             }
-            Some("NVIDIA CUDA GPU".to_string())
+
+            Some(CudaDriverDeviceInfo {
+                device_name,
+                compute_capability: (major, minor),
+            })
         })();
 
         let _ = FreeLibrary(module);
@@ -595,18 +643,36 @@ fn probe_cuda_device_via_driver() -> Option<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn probe_cuda_device_via_driver() -> Option<String> {
+fn probe_cuda_device_via_driver() -> Option<CudaDriverDeviceInfo> {
     None
 }
 
-fn probe_cuda_runtime(compiled_cuda: bool) -> (bool, Option<String>) {
-    let Some(gpu_name) = probe_cuda_device_via_driver() else {
-        return (false, None);
+fn probe_cuda_runtime(compiled_cuda: bool) -> (bool, Option<String>, Option<String>) {
+    let Some(device) = probe_cuda_device_via_driver() else {
+        return (false, None, None);
     };
-    if compiled_cuda && !missing_compiled_cuda_runtime_dlls().is_empty() {
-        return (false, None);
+    let (major, minor) = device.compute_capability;
+    if !is_supported_cuda_compute_capability(major, minor) {
+        let reason = format!(
+            "检测到 NVIDIA GPU（{}，计算能力 {}.{}），低于当前 CUDA 构建最低要求（{}.{} / RTX 20 系列及以上），已自动回退至 CPU",
+            device.device_name,
+            major,
+            minor,
+            MIN_CUDA_COMPUTE_CAPABILITY.0,
+            MIN_CUDA_COMPUTE_CAPABILITY.1
+        );
+        warn!(
+            device = %device.device_name,
+            compute_capability_major = major,
+            compute_capability_minor = minor,
+            "Skipping unsupported CUDA GPU compute capability"
+        );
+        return (false, Some(device.device_name), Some(reason));
     }
-    (true, Some(gpu_name))
+    if compiled_cuda && !missing_compiled_cuda_runtime_dlls().is_empty() {
+        return (false, Some(device.device_name), None);
+    }
+    (true, Some(device.device_name), None)
 }
 
 fn probe_vulkan_runtime() -> (bool, Option<i32>, Option<String>) {
@@ -731,6 +797,7 @@ mod tests {
             compiled_vulkan,
             cuda_runtime_available: has_gpu,
             cuda_device_name: has_gpu.then(|| "NVIDIA GeForce RTX 4070 Ti SUPER".to_string()),
+            cuda_unavailable_reason: None,
             vulkan_runtime_available: has_gpu,
             vulkan_device_index: has_gpu.then_some(0),
             vulkan_device_name: has_gpu.then(|| "NVIDIA GeForce RTX 4070 Ti SUPER".to_string()),
@@ -767,5 +834,39 @@ mod tests {
         assert!(!dual_vk.use_gpu);
         assert_eq!(dual_vk.info.active, "cpu");
         assert!(dual_vk.info.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn enforces_minimum_cuda_compute_capability_and_reports_clear_fallback() {
+        assert!(!is_supported_cuda_compute_capability(6, 1));
+        assert!(!is_supported_cuda_compute_capability(7, 0));
+        assert!(is_supported_cuda_compute_capability(7, 5));
+        assert!(is_supported_cuda_compute_capability(8, 6));
+        assert!(is_supported_cuda_compute_capability(8, 9));
+
+        let mut old_gpu_probe = sample_probe(true, false, false);
+        old_gpu_probe.cuda_device_name = Some("NVIDIA GeForce GTX 1080 Ti".to_string());
+        old_gpu_probe.cuda_unavailable_reason = Some(
+            "检测到 NVIDIA GPU（NVIDIA GeForce GTX 1080 Ti，计算能力 6.1），低于当前 CUDA 构建最低要求（7.5 / RTX 20 系列及以上），已自动回退至 CPU"
+                .to_string(),
+        );
+
+        let auto_decision = resolve_backend(LocalComputeBackend::Auto, &old_gpu_probe);
+        assert!(!auto_decision.use_gpu);
+        assert_eq!(auto_decision.info.active, "cpu");
+        assert!(auto_decision
+            .info
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("6.1") && r.contains("7.5")));
+
+        let cuda_decision = resolve_backend(LocalComputeBackend::Cuda, &old_gpu_probe);
+        assert!(!cuda_decision.use_gpu);
+        assert_eq!(cuda_decision.info.active, "cpu");
+        assert!(cuda_decision
+            .info
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("GTX 1080 Ti")));
     }
 }
