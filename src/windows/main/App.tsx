@@ -9,6 +9,7 @@ import {
   type ScenePreset,
   type ShortcutSettings,
   type ShortcutUpdateResult,
+  type SubtitleDisplayMode,
   type ThemeMode,
   ipc,
   parseAppError,
@@ -159,6 +160,7 @@ export function MainApp({
     patchConfigAtomic,
     setThemeAtomic,
     patchOverlayAtomic,
+    setTranslationModeAtomic,
     upsertScenePresetAtomic,
     deleteScenePresetAtomic,
     upsertTranslationProviderAtomic,
@@ -265,10 +267,36 @@ export function MainApp({
       })
       .catch(() => () => {});
 
+    const unlistenOpenSettings = ipc
+      .onMainOpenSettingsSection((section) => {
+        if (disposed) return;
+        const valid: SettingsSectionId[] = [
+          "appearance",
+          "asr",
+          "translation",
+          "dictionaries",
+          "system",
+        ];
+        const target = valid.includes(section as SettingsSectionId)
+          ? (section as SettingsSectionId)
+          : "translation";
+        setSettingsSection(target);
+        setActiveTab("settings");
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
     return () => {
       disposed = true;
       void unlistenVis.then((fn) => fn());
       void unlistenLock.then((fn) => fn());
+      void unlistenOpenSettings.then((fn) => fn());
     };
   }, [
     applyRemoteOverlayLocked,
@@ -640,6 +668,38 @@ export function MainApp({
     }
   }, [canWriteConfig, localConfig, patchOverlayAtomic, setNotice]);
 
+  const handleDisplayModeChange = useCallback(
+    (display_mode: SubtitleDisplayMode) => {
+      if (!canWriteConfig) {
+        setNotice(null, "配置尚未加载完成，请稍候再切换字幕模式");
+        return;
+      }
+      if (isTauriRuntime()) {
+        void setTranslationModeAtomic(display_mode)
+          .then((saved) => setLocalConfig(saved))
+          .catch(() => {
+            // Error already surfaced via store notice.
+          });
+      } else {
+        const base = useAppStore.getState().config ?? localConfigRef.current;
+        const next: AppConfig = {
+          ...base,
+          translation: {
+            ...base.translation,
+            enabled: display_mode !== "original_only",
+          },
+          overlay: {
+            ...base.overlay,
+            display_mode,
+          },
+        };
+        setLocalConfig(next);
+        useAppStore.setState({ config: next });
+      }
+    },
+    [canWriteConfig, setNotice, setTranslationModeAtomic],
+  );
+
   const handleSetOverlayVisible = useCallback(
     async (visible: boolean) => {
       if (!isTauriRuntime()) {
@@ -822,6 +882,7 @@ export function MainApp({
         resolvedThemeMode={resolvedMode}
         onCycleTheme={handleCycleTheme}
         onToggleFurigana={handleToggleFurigana}
+        onDisplayModeChange={handleDisplayModeChange}
         overlayVisible={overlayVisible}
         overlayLocked={overlayLocked}
         onToggleOverlayVisible={handleToggleOverlayVisible}
@@ -831,15 +892,14 @@ export function MainApp({
         liveView={
           <LiveSessionView
             config={effectiveConfig}
-            glossaryProfiles={profiles}
             runtime={runtime}
-            overlayVisible={overlayVisible}
-            overlayLocked={overlayLocked}
-            onToggleOverlayVisible={handleToggleOverlayVisible}
-            onToggleOverlayLocked={handleToggleOverlayLocked}
             onToggleFurigana={handleToggleFurigana}
+            onDisplayModeChange={handleDisplayModeChange}
             onNavigatePresets={() => setActiveTab("presets")}
             onNavigateSettings={() => openSettingsSection("appearance")}
+            onNavigateTranslationSettings={() =>
+              openSettingsSection("translation")
+            }
             onNavigateDictionarySettings={() =>
               openSettingsSection("dictionaries")
             }

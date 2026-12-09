@@ -419,6 +419,27 @@ mod tests {
     }
 
     #[test]
+    fn hover_state_machine_auto_hides_across_33ms_stationary_ticks() {
+        let mut sm = HoverStateMachine::new(LEAVE_DEBOUNCE);
+        let t0 = Instant::now();
+
+        assert_eq!(sm.update(true, false, t0), Some(true));
+        assert!(sm.is_hovered());
+
+        // Cursor moves outside and stays completely stationary across 30Hz ticks.
+        let mut exited_at_tick = None;
+        for step in 1..=10 {
+            let now = t0 + Duration::from_millis(step * 33);
+            if let Some(false) = sm.update(false, false, now) {
+                exited_at_tick = Some(step);
+                break;
+            }
+        }
+        assert_eq!(exited_at_tick, Some(5));
+        assert!(!sm.is_hovered());
+    }
+
+    #[test]
     fn clamp_bounds_recovers_disconnected_monitor_and_clamps_edges() {
         let primary = MonitorRect {
             x: 0,

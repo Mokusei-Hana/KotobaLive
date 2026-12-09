@@ -17,7 +17,7 @@ export function ProcessLoopbackFallbackDialog({
     <Dialog
       open={dialog.open}
       onClose={onClose}
-      title="无法启用单应用进程音频回环"
+      title="无法仅捕获单个软件的声音"
       description={dialog.reason}
       footer={
         <>
@@ -25,7 +25,7 @@ export function ProcessLoopbackFallbackDialog({
             取消（保持不捕获）
           </Button>
           <Button variant="primary" onClick={onConfirmFallback}>
-            确认切换至整机系统音频回环
+            改用电脑全部声音
           </Button>
         </>
       }
@@ -39,7 +39,7 @@ export function ProcessLoopbackFallbackDialog({
           <p className="leading-relaxed">{dialog.notice}</p>
         </div>
         <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-          KotobaLive 不会在未经确认的情况下静默扩大音频捕获范围。确认后主控台将持续显示「整机回环（已降级）」状态徽标。
+          KotobaLive 不会在未经确认的情况下静默扩大录音范围。确认后顶部将持续显示「全部声音」提示。
         </p>
       </div>
     </Dialog>

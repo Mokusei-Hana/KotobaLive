@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  type SubtitleDisplayMode,
-  type SubtitleEvent,
-  type TranslationDeltaEvent,
-  ipc,
+import type {
+  SubtitleDisplayMode,
+  SubtitleEvent,
+  TranslationDeltaEvent,
 } from "@/lib/ipc";
+import {
+  applyDeltaToSubtitle,
+  isTranslationDeltaEvent,
+  upsertSubtitleItem,
+} from "@/lib/liveSubtitleSync";
+import { useLiveSubtitleSync } from "@/lib/useLiveSubtitleSync";
 
 const MAX_STORED_UTTERANCES = 30;
 
@@ -175,35 +180,7 @@ export function upsertSubtitleEvent(
   items: SubtitleEvent[],
   incoming: SubtitleEvent,
 ): SubtitleEvent[] {
-  const existingIdx = items.findIndex(
-    (item) => item.utterance_id === incoming.utterance_id,
-  );
-  const prev = existingIdx >= 0 ? items[existingIdx] : undefined;
-  if (prev) {
-    const merged: SubtitleEvent = {
-      ...incoming,
-      translation: incoming.translation ?? prev.translation,
-      translation_streaming:
-        incoming.translation !== null
-          ? incoming.translation_streaming
-          : prev.translation_streaming,
-    };
-    const next = items.slice();
-    next[existingIdx] = merged;
-    return next;
-  }
-
-  const next = [...items, incoming];
-  if (next.length > MAX_STORED_UTTERANCES) {
-    return next.slice(next.length - MAX_STORED_UTTERANCES);
-  }
-  return next;
-}
-
-function isTranslationDeltaEvent(
-  payload: TranslationDeltaEvent | SubtitleEvent,
-): payload is TranslationDeltaEvent {
-  return "full_text" in payload && "is_done" in payload;
+  return upsertSubtitleItem(items, incoming, new Map(), MAX_STORED_UTTERANCES);
 }
 
 export function applyTranslationEvent(
@@ -213,7 +190,6 @@ export function applyTranslationEvent(
   if (!isTranslationDeltaEvent(payload)) {
     return upsertSubtitleEvent(items, payload);
   }
-
   const existingIdx = items.findIndex(
     (item) => item.utterance_id === payload.utterance_id,
   );
@@ -221,39 +197,19 @@ export function applyTranslationEvent(
   if (!prev) {
     return items;
   }
-  const nextTranslation = payload.full_text
-    ? payload.full_text
-    : prev.translation;
-  const nextStage =
-    payload.is_done && !payload.error && nextTranslation
-      ? "translated"
-      : prev.stage;
-
   const next = items.slice();
-  next[existingIdx] = {
-    ...prev,
-    stage: nextStage,
-    translation: nextTranslation,
-    translation_streaming: !payload.is_done && !payload.error,
-  };
+  next[existingIdx] = applyDeltaToSubtitle(prev, payload);
   return next;
 }
 
 export function selectVisibleSubtitles(
   items: SubtitleEvent[],
   maxLines: number,
-  displayMode: SubtitleDisplayMode,
+  _displayMode: SubtitleDisplayMode,
 ): SubtitleEvent[] {
   const count = Math.max(1, Math.min(3, Math.round(maxLines)));
-  if (displayMode === "translated_only") {
-    const translated = items.filter(
-      (item) => Boolean(item.translation?.trim()) || item.translation_streaming,
-    );
-    if (translated.length > 0) {
-      return translated.slice(-count);
-    }
-    return items.slice(-1);
-  }
+  // Always align with the latest `count` utterances so overlay never lags behind main window
+  // on an older translated sentence while waiting for the latest translation.
   return items.slice(-count);
 }
 
@@ -262,6 +218,7 @@ export interface SubtitleStreamState {
   hasLiveSubtitles: boolean;
   pendingCount: number;
   clearSubtitles: () => void;
+  refreshSnapshot: () => Promise<void>;
 }
 
 interface FrozenSubtitleSnapshot {
@@ -269,13 +226,40 @@ interface FrozenSubtitleSnapshot {
   wasStandby: boolean;
 }
 
-export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
-  const [liveItems, setLiveItems] = useState<SubtitleEvent[]>([]);
+export function useSubtitleStream(
+  isFrozen: boolean,
+  onClearedOrSessionReset?: () => void,
+): SubtitleStreamState {
   const [frozenSnapshot, setFrozenSnapshot] =
     useState<FrozenSubtitleSnapshot | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
 
   const isFrozenRef = useRef(isFrozen);
+  const onClearedExternalRef = useRef(onClearedOrSessionReset);
+  onClearedExternalRef.current = onClearedOrSessionReset;
+
+  const handleLiveEventApplied = useCallback(() => {
+    if (isFrozenRef.current) {
+      setPendingCount((c) => c + 1);
+    }
+  }, []);
+
+  const handleCleared = useCallback(() => {
+    setFrozenSnapshot(null);
+    setPendingCount(0);
+    onClearedExternalRef.current?.();
+  }, []);
+
+  const {
+    items: liveItems,
+    clearSubtitles: clearLiveBackend,
+    refreshSnapshot,
+  } = useLiveSubtitleSync({
+    maxItems: MAX_STORED_UTTERANCES,
+    onLiveEventApplied: handleLiveEventApplied,
+    onCleared: handleCleared,
+  });
+
   const liveItemsRef = useRef<SubtitleEvent[]>(liveItems);
   liveItemsRef.current = liveItems;
 
@@ -296,45 +280,11 @@ export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
     }
   }, [isFrozen]);
 
-  useEffect(() => {
-    if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
-      return;
-    }
-
-    let disposed = false;
-
-    const unlistenUpdate = ipc
-      .onSubtitleUpdate((event) => {
-        if (disposed) return;
-        setLiveItems((prev) => upsertSubtitleEvent(prev, event));
-        if (isFrozenRef.current) {
-          setPendingCount((c) => c + 1);
-        }
-      })
-      .catch(() => () => {});
-
-    const unlistenTranslation = ipc
-      .onSubtitleTranslation((event) => {
-        if (disposed) return;
-        setLiveItems((prev) => applyTranslationEvent(prev, event));
-        if (isFrozenRef.current) {
-          setPendingCount((c) => c + 1);
-        }
-      })
-      .catch(() => () => {});
-
-    return () => {
-      disposed = true;
-      void unlistenUpdate.then((fn) => fn());
-      void unlistenTranslation.then((fn) => fn());
-    };
-  }, []);
-
   const clearSubtitles = useCallback(() => {
-    setLiveItems([]);
     setFrozenSnapshot(null);
     setPendingCount(0);
-  }, []);
+    void clearLiveBackend();
+  }, [clearLiveBackend]);
 
   const isFrozenStandby = isFrozen && frozenSnapshot?.wasStandby === true;
   const hasLiveSubtitles = !isFrozenStandby && liveItems.length > 0;
@@ -350,5 +300,6 @@ export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
     hasLiveSubtitles,
     pendingCount,
     clearSubtitles,
+    refreshSnapshot,
   };
 }

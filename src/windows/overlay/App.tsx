@@ -24,10 +24,12 @@ import {
   type OverlaySettings,
   type OverlaySettingsPatch,
   type ShortcutSettings,
+  type SubtitleDisplayMode,
   type SubtitleEvent,
   type SubtitleToken,
   ipc,
 } from "@/lib/ipc";
+import { needsTranslationApiKey } from "@/lib/translationEndpoint";
 import {
   OverlayControlBar,
   type SelectedOverlayToken,
@@ -157,6 +159,8 @@ export function OverlayApp({
   const [fallbackOverlay, setFallbackOverlay] =
     useState<OverlaySettings>(DEFAULT_OVERLAY);
   const [hovered, setHovered] = useState(false);
+  const [toolbarDismissedForHover, setToolbarDismissedForHover] =
+    useState(false);
   const [locked, setLocked] = useState(false);
   const [manuallyPaused, setManuallyPaused] = useState(false);
   const [activeLookup, setActiveLookup] = useState<ActiveOverlayLookup | null>(
@@ -174,6 +178,9 @@ export function OverlayApp({
   const lastReportedRectsRef = useRef<LogicalRect[]>([]);
   const rectsInFlightRef = useRef(false);
   const pendingRectsRef = useRef<LogicalRect[] | null>(null);
+  const rectsRetryTimerRef = useRef<number | null>(null);
+  const hoverEventSeqRef = useRef(0);
+  const refreshSubtitlesRef = useRef<() => Promise<void>>(async () => {});
   const resizingRef = useRef(false);
   const activeResizeCleanupRef = useRef<((save: boolean) => void) | null>(null);
   const lockNoticeTimerRef = useRef<number | null>(null);
@@ -477,60 +484,84 @@ export function OverlayApp({
     }
 
     let disposed = false;
+    const unlisteners: Array<() => void> = [];
 
-    void Promise.all([ipc.configGet(), ipc.overlayGetState()])
-      .then(([cfg, state]) => {
+    void (async () => {
+      try {
+        const [uHover, uLock, uVis] = await Promise.all([
+          ipc.onOverlayHoverState((ev) => {
+            if (disposed) return;
+            hoverEventSeqRef.current += 1;
+            setHovered(ev.hovered);
+            if (!ev.hovered) {
+              setToolbarDismissedForHover(false);
+            }
+          }),
+          ipc.onOverlayLockState((ev) => {
+            if (disposed) return;
+            hoverEventSeqRef.current += 1;
+            setLocked(ev.locked);
+            if (ev.locked) {
+              activeResizeCleanupRef.current?.(false);
+              setHovered(false);
+              setToolbarDismissedForHover(false);
+              closeLookup();
+            }
+            showTransientLockNotice(
+              ev.locked ? "已锁定防误触（鼠标可穿透）" : "已解锁（移上可点词）",
+            );
+          }),
+          ipc.onOverlayVisibility((visible) => {
+            if (disposed) return;
+            if (!visible) {
+              hoverEventSeqRef.current += 1;
+              activeResizeCleanupRef.current?.(false);
+              setHovered(false);
+              setToolbarDismissedForHover(false);
+              closeLookup();
+            } else {
+              const seqBeforeShow = hoverEventSeqRef.current;
+              setToolbarDismissedForHover(false);
+              void refreshSubtitlesRef.current();
+              void ipc
+                .overlayGetState()
+                .then((st) => {
+                  if (disposed) return;
+                  boundsCacheRef.current = st.bounds;
+                  setLocked(st.locked);
+                  if (hoverEventSeqRef.current === seqBeforeShow) {
+                    setHovered(st.hovered);
+                  }
+                })
+                .catch(() => {});
+            }
+          }),
+        ]);
+
+        if (disposed) {
+          uHover();
+          uLock();
+          uVis();
+          return;
+        }
+        unlisteners.push(uHover, uLock, uVis);
+
+        const seqBeforeInit = hoverEventSeqRef.current;
+        const [cfg, state] = await Promise.all([
+          ipc.configGet(),
+          ipc.overlayGetState(),
+        ]);
         if (disposed) return;
         applyConfirmedConfig(cfg, false);
         setLocked(state.locked);
-        setHovered(state.hovered);
         boundsCacheRef.current = state.bounds;
-      })
-      .catch(() => {});
-
-    const unlistenHover = ipc
-      .onOverlayHoverState((ev) => {
-        if (!disposed) {
-          setHovered(ev.hovered);
+        if (hoverEventSeqRef.current === seqBeforeInit) {
+          setHovered(state.hovered);
         }
-      })
-      .catch(() => () => {});
-
-    const unlistenLock = ipc
-      .onOverlayLockState((ev) => {
-        if (disposed) return;
-        setLocked(ev.locked);
-        if (ev.locked) {
-          activeResizeCleanupRef.current?.(false);
-          setHovered(false);
-          closeLookup();
-        }
-        showTransientLockNotice(
-          ev.locked ? "已锁定全穿透" : "已解锁智能悬停",
-        );
-      })
-      .catch(() => () => {});
-
-    const unlistenVisibility = ipc
-      .onOverlayVisibility((visible) => {
-        if (disposed) return;
-        if (!visible) {
-          activeResizeCleanupRef.current?.(false);
-          setHovered(false);
-          closeLookup();
-        } else {
-          void ipc
-            .overlayGetState()
-            .then((st) => {
-              if (!disposed) {
-                boundsCacheRef.current = st.bounds;
-                setLocked(st.locked);
-              }
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => () => {});
+      } catch {
+        // Ignore transient init errors; listeners recover on next event.
+      }
+    })();
 
     return () => {
       disposed = true;
@@ -538,9 +569,13 @@ export function OverlayApp({
       if (lockNoticeTimerRef.current !== null) {
         window.clearTimeout(lockNoticeTimerRef.current);
       }
-      void unlistenHover.then((fn) => fn());
-      void unlistenLock.then((fn) => fn());
-      void unlistenVisibility.then((fn) => fn());
+      if (rectsRetryTimerRef.current !== null) {
+        window.clearTimeout(rectsRetryTimerRef.current);
+        rectsRetryTimerRef.current = null;
+      }
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, [applyConfirmedConfig, closeLookup, isTauri, showTransientLockNotice]);
 
@@ -582,16 +617,30 @@ export function OverlayApp({
   const overlay = config?.overlay ?? fallbackOverlay;
   const shortcuts = config?.shortcuts ?? DEFAULT_SHORTCUTS;
 
-  const isHoverToolbarVisible = hovered && !locked && activeLookup === null;
+  const isHoverToolbarVisible =
+    hovered && !locked && activeLookup === null && !toolbarDismissedForHover;
   const isFrozen =
-    (hovered && !locked) ||
+    (hovered && !locked && !toolbarDismissedForHover) ||
     manuallyPaused ||
     activeLookup !== null ||
     popoverRects.length > 0 ||
     externalInteractiveRects.length > 0;
 
-  const { displayItems, hasLiveSubtitles, pendingCount } =
-    useSubtitleStream(isFrozen);
+  useEffect(() => {
+    if (!isHoverToolbarVisible) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setToolbarDismissedForHover(true);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isHoverToolbarVisible]);
+
+  const { displayItems, hasLiveSubtitles, pendingCount, refreshSnapshot } =
+    useSubtitleStream(isFrozen, closeLookup);
+  refreshSubtitlesRef.current = refreshSnapshot;
 
   const visibleItems = useMemo(
     () =>
@@ -619,11 +668,20 @@ export function OverlayApp({
         lastReportedRectsRef.current = next;
       })
       .catch(() => {
-        // Leave lastReportedRectsRef unchanged so the next layout tick retries.
+        // Re-queue failed snapshot if no newer layout rects superseded it, then retry briefly.
+        if (pendingRectsRef.current === null) {
+          pendingRectsRef.current = next;
+        }
+        if (rectsRetryTimerRef.current === null) {
+          rectsRetryTimerRef.current = window.setTimeout(() => {
+            rectsRetryTimerRef.current = null;
+            flushInteractiveRects();
+          }, 160);
+        }
       })
       .finally(() => {
         rectsInFlightRef.current = false;
-        if (pendingRectsRef.current !== null) {
+        if (pendingRectsRef.current !== null && rectsRetryTimerRef.current === null) {
           flushInteractiveRects();
         }
       });
@@ -790,6 +848,40 @@ export function OverlayApp({
     overlay.display_mode,
     overlay.show_furigana,
   ]);
+
+  const setTranslationMode = useCallback(
+    async (display_mode: SubtitleDisplayMode) => {
+      setFallbackOverlay((prev) => ({ ...prev, display_mode }));
+      setConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              translation: {
+                ...prev.translation,
+                enabled: display_mode !== "original_only",
+              },
+              overlay: {
+                ...prev.overlay,
+                display_mode,
+              },
+            }
+          : prev,
+      );
+      if (!isTauri) return;
+      try {
+        const saved = await ipc.subtitleSetTranslationMode(display_mode);
+        applyConfirmedConfig(saved, false);
+      } catch {
+        void ipc
+          .configGet()
+          .then((fresh) => {
+            applyConfirmedConfig(fresh, true, true);
+          })
+          .catch(() => {});
+      }
+    },
+    [applyConfirmedConfig, isTauri],
+  );
 
   const patchOverlayConfig = useCallback(
     async (patch: OverlaySettingsPatch) => {
@@ -1111,7 +1203,10 @@ export function OverlayApp({
         if (!isTauri && !locked) setHovered(true);
       }}
       onMouseLeave={() => {
-        if (!isTauri) setHovered(false);
+        if (!isTauri) {
+          setHovered(false);
+          setToolbarDismissedForHover(false);
+        }
       }}
     >
       {/* Floating minimal hover micro-toolbar */}
@@ -1124,11 +1219,17 @@ export function OverlayApp({
         manuallyPaused={manuallyPaused}
         pendingCount={pendingCount}
         isStandby={!hasLiveSubtitles}
+        missingApiKey={config ? needsTranslationApiKey(config) : false}
+        onOpenTranslationSettings={() => {
+          if (isTauri) {
+            void ipc.mainOpenSettingsSection("translation").catch(() => {});
+          }
+        }}
         selectedToken={selectedControlToken}
         onClearSelectedToken={closeLookup}
         onStartDrag={handleStartDrag}
         onChangeDisplayMode={(display_mode) =>
-          void patchOverlayConfig({ display_mode })
+          void setTranslationMode(display_mode)
         }
         onToggleFurigana={() =>
           void patchOverlayConfig({ show_furigana: !overlay.show_furigana })
@@ -1141,6 +1242,7 @@ export function OverlayApp({
             setLocked(true);
           }
         }}
+        onDismissToolbar={() => setToolbarDismissedForHover(true)}
         onHideOverlay={() => {
           if (isTauri) {
             void ipc.overlayToggleVisibility(false).catch(() => {});

@@ -40,7 +40,7 @@ use crate::dictionary::{
     AiExplainDeltaEvent, DictImportProgressEvent, DictionaryEventSink, DictionaryService,
 };
 use crate::glossary::GlossaryStore;
-use crate::nlp::{build_subtitle_event, global_analyzer};
+use crate::nlp::{build_subtitle_event, global_analyzer, LiveSubtitleStore};
 use crate::overlay::OverlayManager;
 use crate::paths::AppPaths;
 use crate::storage::{NewSessionInput, NewUtteranceInput, StorageService};
@@ -59,6 +59,7 @@ pub struct AppState {
     pub translation: Arc<TranslationService>,
     pub dictionary: Arc<DictionaryService>,
     pub overlay: Arc<OverlayManager>,
+    pub live_subtitles: Arc<LiveSubtitleStore>,
     _log_guard: Mutex<Option<WorkerGuard>>,
 }
 
@@ -80,11 +81,14 @@ impl AudioEventSink for TauriAudioEventSink {
 struct TauriTranslationEventSink {
     app: AppHandle,
     storage: Arc<StorageService>,
+    live_subtitles: Arc<LiveSubtitleStore>,
 }
 
 impl TranslationEventSink for TauriTranslationEventSink {
     fn on_delta(&self, event: TranslationDeltaEvent) {
-        let _ = self.app.emit("subtitle:translation", &event);
+        if let Some(versioned) = self.live_subtitles.apply_translation(&event) {
+            let _ = self.app.emit("subtitle:translation", &versioned);
+        }
         if event.is_done && event.error.is_none() && !event.full_text.trim().is_empty() {
             self.storage
                 .enqueue_translation_update(event.utterance_id, event.full_text);
@@ -113,6 +117,7 @@ struct TauriAsrEventSink {
     audio: Arc<dyn AudioCapture>,
     storage: Arc<StorageService>,
     translation: Arc<TranslationService>,
+    live_subtitles: Arc<LiveSubtitleStore>,
 }
 
 impl TauriAsrEventSink {
@@ -122,6 +127,7 @@ impl TauriAsrEventSink {
         audio: Arc<dyn AudioCapture>,
         storage: Arc<StorageService>,
         translation: Arc<TranslationService>,
+        live_subtitles: Arc<LiveSubtitleStore>,
     ) -> Self {
         Self {
             app,
@@ -130,6 +136,7 @@ impl TauriAsrEventSink {
             audio,
             storage,
             translation,
+            live_subtitles,
         }
     }
 
@@ -187,6 +194,9 @@ impl TauriAsrEventSink {
         });
 
         *guard = Some(session_id.clone());
+        drop(guard);
+        let cleared = self.live_subtitles.begin_session(session_id.clone());
+        let _ = self.app.emit("subtitle:cleared", &cleared);
         session_id
     }
 
@@ -222,7 +232,10 @@ impl TauriAsrEventSink {
         if !event.text_ja.trim().is_empty() {
             let session_id = self.ensure_active_session(None);
             let subtitle = build_subtitle_event(session_id.clone(), &event);
-            let _ = self.app.emit("subtitle:update", &subtitle);
+            let tokens_for_storage = subtitle.tokens.clone();
+            if let Some(committed) = self.live_subtitles.upsert_subtitle(subtitle) {
+                let _ = self.app.emit("subtitle:update", &committed);
+            }
             if event.stage == AsrStage::Final {
                 self.storage.enqueue_final_utterance(
                     NewUtteranceInput {
@@ -231,7 +244,7 @@ impl TauriAsrEventSink {
                         timestamp_ms: event.timestamp_ms,
                         duration_ms: event.duration_ms,
                         text_ja: event.text_ja.clone(),
-                        tokens: subtitle.tokens,
+                        tokens: tokens_for_storage,
                         translation: None,
                         created_at: now_unix_ms(),
                     },
@@ -457,9 +470,11 @@ pub fn run() {
                 app: app.handle().clone(),
             });
             let audio = create_audio_capture(audio_sink);
+            let live_subtitles = Arc::new(LiveSubtitleStore::new());
             let translation_sink = Arc::new(TauriTranslationEventSink {
                 app: app.handle().clone(),
                 storage: storage.clone(),
+                live_subtitles: live_subtitles.clone(),
             });
             let translation = Arc::new(TranslationService::new(
                 config.clone(),
@@ -482,6 +497,7 @@ pub fn run() {
                 audio.clone(),
                 storage.clone(),
                 translation.clone(),
+                live_subtitles.clone(),
             ));
             let asr = Arc::new(AsrManager::new(
                 paths.models_dir.clone(),
@@ -523,6 +539,7 @@ pub fn run() {
                 translation,
                 dictionary,
                 overlay: overlay.clone(),
+                live_subtitles,
                 _log_guard: Mutex::new(log_guard),
             });
 
@@ -634,6 +651,10 @@ pub fn run() {
             commands::asr_switch_provider,
             commands::asr_test_cloud_connection,
             commands::nlp_analyze_japanese,
+            commands::subtitle_get_live_snapshot,
+            commands::subtitle_clear_live,
+            commands::subtitle_set_translation_mode,
+            commands::main_open_settings_section,
             commands::translate_test_profile,
             commands::translate_test_endpoint,
             commands::translate_list_presets,

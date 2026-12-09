@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::asr::{parse_asr_provider_kind, ActiveBackendInfo, ConnectionTestResult, LocalModelInfo};
 use crate::audio::{
@@ -21,7 +21,7 @@ use crate::glossary::{
     CreateGlossaryProfileInput, GlossaryEntry, GlossaryFormat, GlossaryImportResult,
     GlossaryProfile, UpdateGlossaryProfileInput, UpsertGlossaryEntryInput,
 };
-use crate::nlp::{analyze_japanese, SubtitleToken};
+use crate::nlp::{analyze_japanese, LiveSubtitleSnapshot, SubtitleClearEvent, SubtitleToken};
 use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState, ShortcutSyncFailure};
 use crate::storage::{
     AudioCacheStats, AudioClipData, ExportFormat, ExportSessionResult, SessionSummary,
@@ -1124,6 +1124,77 @@ pub async fn nlp_analyze_japanese(text: String) -> AppResult<Vec<SubtitleToken>>
     tauri::async_runtime::spawn_blocking(move || analyze_japanese(&text))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn subtitle_get_live_snapshot(
+    state: State<'_, AppState>,
+) -> AppResult<LiveSubtitleSnapshot> {
+    Ok(state.live_subtitles.snapshot())
+}
+
+#[tauri::command]
+pub async fn subtitle_clear_live(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<SubtitleClearEvent> {
+    let cleared = state.live_subtitles.clear();
+    let _ = app.emit("subtitle:cleared", &cleared);
+    Ok(cleared)
+}
+
+/// Atomically switches subtitle display mode (`original_only` / `bilingual` / `translated_only`)
+/// together with `translation.enabled` so both windows and the backend translation service stay
+/// strictly synchronized. When translation turns on, automatically backfills the latest finalized
+/// untranslated utterance so users see immediate feedback.
+#[tauri::command]
+pub async fn subtitle_set_translation_mode(
+    state: State<'_, AppState>,
+    display_mode: SubtitleDisplayMode,
+) -> AppResult<AppConfig> {
+    let should_enable_translation = !matches!(display_mode, SubtitleDisplayMode::OriginalOnly);
+    let store = state.config.clone();
+    let config = tauri::async_runtime::spawn_blocking(move || {
+        let updated = store.update_with_if_changed(|cfg| {
+            let mut changed = false;
+            if cfg.overlay.display_mode != display_mode {
+                cfg.overlay.display_mode = display_mode;
+                changed = true;
+            }
+            if cfg.translation.enabled != should_enable_translation {
+                cfg.translation.enabled = should_enable_translation;
+                changed = true;
+            }
+            changed
+        })?;
+        match updated {
+            Some(cfg) => Ok(cfg),
+            None => store.get(),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))??;
+
+    if should_enable_translation {
+        if let Some((utterance_id, text_ja)) = state.live_subtitles.latest_untranslated_final() {
+            state
+                .translation
+                .enqueue_final_utterance(utterance_id, text_ja);
+        }
+    }
+
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn main_open_settings_section(app: AppHandle, section: String) -> AppResult<()> {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    let _ = app.emit("main:open-settings-section", section);
+    Ok(())
 }
 
 #[tauri::command]

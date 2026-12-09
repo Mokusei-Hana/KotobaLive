@@ -63,8 +63,9 @@ pub fn resolve_effective_realtime_config(cfg: &AppConfig) -> EffectiveRealtimeCo
         .iter()
         .find(|p| p.id == cfg.active_scene_preset_id);
 
-    let enabled =
-        cfg.translation.enabled && active_preset.map(|p| p.translation_enabled).unwrap_or(true);
+    // `cfg.translation.enabled` is the runtime single source of truth; scene preset
+    // `translation_enabled` only seeds it when activating a preset.
+    let enabled = cfg.translation.enabled;
 
     let mut profile = cfg.translation.realtime_model.clone();
     let mut target_language = cfg.translation.target_language.clone();
@@ -1116,6 +1117,16 @@ mod tests {
         assert_eq!(fallback.profile.api_key, "sk-global");
         assert_eq!(fallback.profile.model, "gpt-4o-mini");
         assert_eq!(fallback.target_language, "zh-CN");
+
+        // Runtime `cfg.translation.enabled` is not silently blocked by a scene preset's seed flag.
+        if let Some(idol) = cfg.scene_presets.iter_mut().find(|p| p.id == "idol_live") {
+            idol.translation_enabled = false;
+        }
+        cfg.active_scene_preset_id = "idol_live".to_string();
+        cfg.translation.enabled = true;
+        let still_enabled = resolve_effective_realtime_config(&cfg);
+        assert!(still_enabled.enabled);
+        assert_eq!(still_enabled.profile.model, "deepseek-chat-v3");
     }
 
     #[test]

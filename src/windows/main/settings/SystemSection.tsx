@@ -50,7 +50,7 @@ const SHORTCUT_ITEMS: readonly {
   },
   {
     key: "toggle_click_through_lock",
-    label: "锁定 / 解锁全穿透模式",
+    label: "防误触锁定（鼠标穿过字幕）",
     description: "专注观演或无边框全屏游戏时一键锁定，完全防止鼠标误触",
   },
   {
@@ -208,7 +208,7 @@ function normalizeRecordedKey(event: KeyboardEvent): string | null {
 
 const SHORTCUT_ACTION_LABELS: Readonly<Record<string, string>> = {
   toggle_overlay: "显示/隐藏悬浮窗",
-  toggle_click_through_lock: "锁定/解锁全穿透",
+  toggle_click_through_lock: "防误触锁定",
   toggle_capture: "开始/停止实时捕获",
 };
 
@@ -425,7 +425,7 @@ export function SystemSection({
       ) {
         onNotice(
           null,
-          "Ctrl+Shift+M 为窗口内收折伴随条保留热键，请换一组全局组合键",
+          "Ctrl+Shift+M 为窗口内切换迷你模式的保留快捷键，请换一组组合键",
         );
         return;
       }

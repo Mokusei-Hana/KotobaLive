@@ -10,6 +10,7 @@ import {
   type ScenePreset,
   type ShortcutSettings,
   type ShortcutUpdateResult,
+  type SubtitleDisplayMode,
   type ThemeMode,
   type VocabStats,
   ipc,
@@ -71,6 +72,9 @@ interface AppStoreState {
   patchConfigAtomic: (patch: ConfigPatch) => Promise<AppConfig>;
   setThemeAtomic: (theme: ThemeMode) => Promise<AppConfig>;
   patchOverlayAtomic: (patch: OverlaySettingsPatch) => Promise<AppConfig>;
+  setTranslationModeAtomic: (
+    displayMode: SubtitleDisplayMode,
+  ) => Promise<AppConfig>;
   upsertScenePresetAtomic: (
     preset: ScenePreset,
     activate: boolean,
@@ -309,7 +313,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                 },
               }
             : state.config,
-          statusMessage: actual ? "悬浮窗已锁定全穿透" : "悬浮窗已恢复智能悬停",
+          statusMessage: actual
+            ? "悬浮窗已锁定防误触（鼠标直接穿透）"
+            : "悬浮窗已解锁（移到字幕上可点词操作）",
           errorMessage: null,
         }));
       } catch (err) {
@@ -356,6 +362,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     patchOverlayAtomic: async (patch) => {
       try {
         const saved = await ipc.overlayPatchSettings(patch);
+        return commitConfirmedConfig(saved, { errorMessage: null });
+      } catch (err) {
+        const msg = formatError(err);
+        set({ errorMessage: msg });
+        throw err;
+      }
+    },
+
+    setTranslationModeAtomic: async (displayMode) => {
+      try {
+        const saved = await ipc.subtitleSetTranslationMode(displayMode);
         return commitConfirmedConfig(saved, { errorMessage: null });
       } catch (err) {
         const msg = formatError(err);

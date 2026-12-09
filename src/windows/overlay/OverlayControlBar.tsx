@@ -1,5 +1,6 @@
-import type { RefObject } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import {
+  ChevronDown,
   EyeOff,
   GripHorizontal,
   Lock,
@@ -29,6 +30,8 @@ export interface OverlayControlBarProps {
   manuallyPaused: boolean;
   pendingCount: number;
   isStandby: boolean;
+  missingApiKey?: boolean;
+  onOpenTranslationSettings?: () => void;
   selectedToken: SelectedOverlayToken | null;
   onClearSelectedToken: () => void;
   onStartDrag: () => void;
@@ -36,6 +39,7 @@ export interface OverlayControlBarProps {
   onToggleFurigana: () => void;
   onTogglePause: () => void;
   onLockClickThrough: () => void;
+  onDismissToolbar: () => void;
   onHideOverlay: () => void;
 }
 
@@ -44,9 +48,9 @@ const MODE_OPTIONS: readonly {
   shortLabel: string;
   title: string;
 }[] = [
-  { value: "original_only", shortLabel: "原", title: "仅显示日语原文" },
-  { value: "bilingual", shortLabel: "双", title: "显示双语字幕" },
-  { value: "translated_only", shortLabel: "译", title: "仅显示译文" },
+  { value: "original_only", shortLabel: "原文", title: "仅显示日语原文（关闭实时翻译）" },
+  { value: "bilingual", shortLabel: "双语", title: "开启实时双语翻译（日文 + 中文）" },
+  { value: "translated_only", shortLabel: "译文", title: "仅显示中文译文" },
 ];
 
 export function OverlayControlBar({
@@ -58,6 +62,8 @@ export function OverlayControlBar({
   manuallyPaused,
   pendingCount,
   isStandby,
+  missingApiKey = false,
+  onOpenTranslationSettings,
   selectedToken,
   onClearSelectedToken,
   onStartDrag,
@@ -65,14 +71,26 @@ export function OverlayControlBar({
   onToggleFurigana,
   onTogglePause,
   onLockClickThrough,
+  onDismissToolbar,
   onHideOverlay,
 }: OverlayControlBarProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Prevent hidden toolbar controls from receiving keyboard Tab focus.
+  useEffect(() => {
+    const el = containerRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (el) {
+      el.inert = !visible;
+    }
+  }, [visible]);
+
   const activeAccentClass = overlay.use_accent_highlight
     ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]"
     : "bg-[var(--bg-subtle)] text-[var(--text-primary)] border-[var(--border-strong)]";
 
   return (
     <div
+      ref={containerRef}
       aria-hidden={!visible}
       className={`pointer-events-none flex w-full items-center justify-between gap-2 pb-2 transition-[opacity,transform] duration-[140ms] ease-[var(--ease-out)] ${
         visible
@@ -143,7 +161,7 @@ export function OverlayControlBar({
               : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           }`}
         >
-          仮
+          注音
         </button>
 
         {/* Pause / Resume scroll */}
@@ -173,13 +191,24 @@ export function OverlayControlBar({
         {/* Lock click-through */}
         <button
           type="button"
-          title={`锁定全穿透防误触（${shortcuts.toggle_click_through_lock} 解锁）`}
-          aria-label="锁定全穿透"
+          title={`防误触锁定：鼠标点击直接穿过字幕（按 ${shortcuts.toggle_click_through_lock} 解锁）`}
+          aria-label="防误触锁定"
           onClick={onLockClickThrough}
           className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
         >
           <Lock className="h-3 w-3" strokeWidth={1.5} />
-          <span className="hidden sm:inline">锁定</span>
+          <span className="hidden sm:inline">防误触</span>
+        </button>
+
+        {/* Dismiss toolbar for current hover */}
+        <button
+          type="button"
+          title="收起工具栏（按 Esc 也可收起，移出鼠标再悬停恢复）"
+          aria-label="收起工具栏"
+          onClick={onDismissToolbar}
+          className="inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+        >
+          <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
 
         {/* Hide overlay */}
@@ -225,9 +254,18 @@ export function OverlayControlBar({
               <X className="h-2.5 w-2.5" strokeWidth={1.8} />
             </button>
           </div>
+        ) : missingApiKey && onOpenTranslationSettings ? (
+          <button
+            type="button"
+            onClick={onOpenTranslationSettings}
+            title="打开主窗口设置翻译 API 密钥"
+            className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--status-warn)_45%,transparent)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] font-medium text-[var(--status-warn)] shadow-[var(--shadow-dock)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)]"
+          >
+            <span>未填翻译密钥 · 去设置</span>
+          </button>
         ) : isStandby ? (
           <span className="inline-flex h-[26px] items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] text-[var(--text-secondary)] shadow-[var(--shadow-dock)]">
-            待机预览 · 点击单词可查词
+            预览效果 · 点击词语可查词
           </span>
         ) : null}
       </div>

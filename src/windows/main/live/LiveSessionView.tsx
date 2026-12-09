@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BookMarked,
+  Check,
+  ChevronDown,
+  KeyRound,
   MonitorPlay,
-  Play,
   Radio,
   Settings,
-  Sparkles,
+  SlidersHorizontal,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   type AnchorRectLike,
@@ -14,24 +16,25 @@ import {
   type WordLookupSavePayload,
   type WordLookupSentenceContext,
 } from "@/components";
-import { Badge, Button, EmptyState, IconButton } from "@/design-system";
+import { Button, EmptyState, IconButton, Popover } from "@/design-system";
 import type {
   AppConfig,
-  GlossaryProfile,
+  ScenePreset,
   SubtitleDisplayMode,
   SubtitleEvent,
   SubtitleToken,
 } from "@/lib/ipc";
+import {
+  needsTranslationApiKey,
+  resolveEffectiveTranslationEndpoint,
+} from "@/lib/translationEndpoint";
 import {
   type WorkbenchRuntime,
   getProcessOptionKey,
   getScenePresetIcon,
   parseProcessOptionKey,
 } from "../layout";
-import {
-  LiveControlDock,
-  type WorkbenchDisplayModeOverride,
-} from "./LiveControlDock";
+import { LiveControlDock } from "./LiveControlDock";
 import {
   type ActiveWorkbenchTokenSelection,
   VirtualizedSubtitleList,
@@ -47,15 +50,12 @@ interface ActiveLookupState {
 
 export interface LiveSessionViewProps {
   config: AppConfig;
-  glossaryProfiles: GlossaryProfile[];
   runtime: WorkbenchRuntime;
-  overlayVisible: boolean;
-  overlayLocked: boolean;
-  onToggleOverlayVisible: () => void;
-  onToggleOverlayLocked: () => void;
   onToggleFurigana: () => void;
+  onDisplayModeChange: (mode: SubtitleDisplayMode) => void;
   onNavigatePresets: () => void;
   onNavigateSettings: () => void;
+  onNavigateTranslationSettings: () => void;
   onNavigateDictionarySettings?: () => void;
   /** Optional T12 vocabulary save handler forwarded to WordLookupPopover. */
   onSaveVocab?: (
@@ -92,26 +92,42 @@ function anchorRectsEqual(a: AnchorRectLike, b: AnchorRectLike): boolean {
 
 export function LiveSessionView({
   config,
-  glossaryProfiles,
   runtime,
-  overlayVisible,
-  overlayLocked,
-  onToggleOverlayVisible,
-  onToggleOverlayLocked,
   onToggleFurigana,
+  onDisplayModeChange,
   onNavigatePresets,
   onNavigateSettings,
+  onNavigateTranslationSettings,
   onNavigateDictionarySettings,
   onSaveVocab,
   isSavedVocab,
 }: LiveSessionViewProps) {
-  const [localDisplayMode, setLocalDisplayMode] =
-    useState<WorkbenchDisplayModeOverride>("follow");
   const [activeLookup, setActiveLookup] = useState<ActiveLookupState | null>(
     null,
   );
   const selectedAnchorElRef = useRef<HTMLElement | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [sceneMenuOpen, setSceneMenuOpen] = useState(false);
+  const [keyNoticeDismissed, setKeyNoticeDismissed] = useState(false);
+
+  // Dismiss any open word lookup popover whenever live subtitles are cleared or session resets.
+  useEffect(() => {
+    selectedAnchorElRef.current = null;
+    setActiveLookup(null);
+  }, [runtime.clearEpoch]);
+
+  const missingApiKey = useMemo(() => needsTranslationApiKey(config), [config]);
+  const effectiveEndpoint = useMemo(
+    () => resolveEffectiveTranslationEndpoint(config),
+    [config],
+  );
+
+  // Re-show gentle API key guidance if user explicitly turns translation back on or switches endpoint.
+  useEffect(() => {
+    if (!missingApiKey) {
+      setKeyNoticeDismissed(false);
+    }
+  }, [missingApiKey, effectiveEndpoint.baseUrl]);
 
   const isProcessPreviewEligible =
     (runtime.audioStatus.running && runtime.audioStatus.active_mode
@@ -185,10 +201,10 @@ export function LiveSessionView({
     runtime.selectedPid,
   ]);
 
-  const effectiveDisplayMode: SubtitleDisplayMode =
-    localDisplayMode === "follow"
-      ? config.overlay.display_mode
-      : localDisplayMode;
+  const hasPreviewTarget =
+    isProcessPreviewEligible && previewTarget.pid !== null;
+
+  const effectiveDisplayMode: SubtitleDisplayMode = config.overlay.display_mode;
 
   const activePreset = useMemo(
     () =>
@@ -198,9 +214,12 @@ export function LiveSessionView({
     [config.active_scene_preset_id, config.scene_presets],
   );
 
-  const activeGlossary = useMemo(
-    () => glossaryProfiles.find((g) => g.is_active) ?? null,
-    [glossaryProfiles],
+  const handleApplyScene = useCallback(
+    (preset: ScenePreset) => {
+      setSceneMenuOpen(false);
+      void runtime.applyScenePreset(preset).catch(() => {});
+    },
+    [runtime],
   );
 
   const handleTokenClick = useCallback(
@@ -333,7 +352,6 @@ export function LiveSessionView({
 
   const sentenceContext: WordLookupSentenceContext | null = useMemo(() => {
     if (!activeLookup) return null;
-    // Always pull freshest utterance text/translation in case streaming translation completed.
     const latest =
       runtime.subtitles.find(
         (u) => u.utterance_id === activeLookup.utterance.utterance_id,
@@ -372,78 +390,123 @@ export function LiveSessionView({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Subtle Session Context Strip */}
+      {/* Minimal Subtle Subtitle Micro-Bar: Scene Selector + Furigana | Conditional Preview + Clear */}
       <div className="mx-auto flex w-full max-w-4xl shrink-0 items-center justify-between gap-2 px-5 pt-3 text-xs">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Badge
-            tone="accent"
-            icon={<ActivePresetIcon className="h-3 w-3" strokeWidth={1.6} />}
+        <div className="flex min-w-0 items-center gap-2">
+          <Popover
+            open={sceneMenuOpen}
+            onClose={() => setSceneMenuOpen(false)}
+            align="left"
+            className="!min-w-[210px] !p-1.5"
+            trigger={
+              <button
+                type="button"
+                onClick={() => setSceneMenuOpen((v) => !v)}
+                title="切换使用场景（自动匹配对应样式与术语）"
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,border-color] duration-[130ms] hover:border-[var(--border-strong)] cursor-pointer"
+              >
+                <ActivePresetIcon
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]"
+                  strokeWidth={1.6}
+                />
+                <span className="max-w-[120px] truncate">
+                  {activePreset?.name ?? "偶像直播"}
+                </span>
+                <ChevronDown
+                  className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
+                  strokeWidth={1.6}
+                />
+              </button>
+            }
           >
-            {activePreset?.name ?? "偶像直播"}
-          </Badge>
+            <div className="flex flex-col gap-0.5">
+              <p className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                使用场景
+              </p>
+              {config.scene_presets.map((preset) => {
+                const Icon = getScenePresetIcon(preset.icon);
+                const isActive = preset.id === activePreset?.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleApplyScene(preset)}
+                    className={`flex items-center justify-between gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] cursor-pointer ${
+                      isActive
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                        : "text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                    }`}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                      <span className="truncate">{preset.name}</span>
+                    </span>
+                    {isActive && (
+                      <Check
+                        className="h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.8}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+              <div className="my-1 h-px bg-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  setSceneMenuOpen(false);
+                  onNavigatePresets();
+                }}
+                className="flex items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>管理场景与术语库…</span>
+              </button>
+            </div>
+          </Popover>
 
-          {activeGlossary ? (
-            <button
-              type="button"
-              onClick={onNavigatePresets}
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-colors duration-[130ms] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
-              title="查看或编辑当前关联术语库"
-            >
-              <BookMarked className="h-3 w-3 text-[var(--accent-text)]" strokeWidth={1.5} />
-              <span className="max-w-[160px] truncate">{activeGlossary.name}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onNavigatePresets}
-              className="text-[11.5px] text-[var(--text-muted)] transition-colors duration-[130ms] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              未绑定术语库
-            </button>
-          )}
-
-          {runtime.audioStatus.running && runtime.audioStatus.target_label && (
-            <span className="truncate text-[11.5px] text-[var(--text-muted)]">
-              · {runtime.audioStatus.target_label}
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            aria-expanded={previewOpen}
-            onClick={() => setPreviewOpen((v) => !v)}
+            aria-pressed={config.overlay.show_furigana}
+            onClick={onToggleFurigana}
             title={
-              isProcessPreviewEligible
-                ? previewOpen
-                  ? "收起目标窗口画面预览"
-                  : "展开目标窗口画面预览（低开销）"
-                : "目标窗口画面预览（仅单应用捕获模式可用）"
+              config.overlay.show_furigana
+                ? "当前已开启日语汉字读音标注（点击关闭，同步至悬浮窗）"
+                : "点击在日语汉字上方显示平假名读音（同步至悬浮窗）"
             }
-            className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-[background-color,border-color,color] duration-[130ms] cursor-pointer ${
-              previewOpen
-                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
-                : isProcessPreviewEligible
-                  ? "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                  : "border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+            className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-[background-color,border-color,color] duration-[130ms] cursor-pointer ${
+              config.overlay.show_furigana
+                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             }`}
           >
-            <MonitorPlay className="h-3 w-3 shrink-0" strokeWidth={1.5} />
-            <span>{previewOpen ? "收起预览" : "画面预览"}</span>
+            <span>假名注音</span>
           </button>
+        </div>
 
-          <span className="kl-tabular text-[11.5px] text-[var(--text-muted)]">
-            {runtime.sessionUtteranceCount > 0
-              ? `本次会话 ${runtime.sessionUtteranceCount} 句`
-              : "点击任意日语词可查词"}
-          </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {hasPreviewTarget && (
+            <button
+              type="button"
+              aria-expanded={previewOpen}
+              onClick={() => setPreviewOpen((v) => !v)}
+              title={previewOpen ? "收起目标窗口画面预览" : "展开目标窗口画面预览"}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-[background-color,border-color,color] duration-[130ms] cursor-pointer ${
+                previewOpen
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <MonitorPlay className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+              <span>{previewOpen ? "收起预览" : "窗口预览"}</span>
+            </button>
+          )}
 
           {runtime.subtitles.length > 0 && (
             <IconButton
               size="sm"
-              aria-label="清空当前实时字幕列表"
-              title="清空当前列表（不影响已入库历史）"
+              aria-label="清空当前字幕列表"
+              title="清空当前列表（不影响已保存的历史记录）"
               onClick={() => {
                 setActiveLookup(null);
                 runtime.clearSubtitles();
@@ -480,71 +543,74 @@ export function LiveSessionView({
       ) : (
         <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 items-center justify-center px-5 py-6">
           <EmptyState
-            className="w-full max-w-lg"
+            className="w-full max-w-md"
             icon={<Radio className="h-4 w-4" strokeWidth={1.5} />}
             title={
               runtime.audioStatus.running
-                ? "正在监听音频，等待语音输入…"
-                : "准备就绪，随时开始实时字幕"
+                ? "正在监听声音，等待说话…"
+                : "准备就绪"
             }
             description={
               runtime.audioStatus.running
-                ? "检测到语音后将自动呈现带假名标注的日语原文与实时中文译文，点击任意词语即可离线查词或 AI 语境解析。"
-                : "在下方选择音源（指定应用 / 整机系统音频 / 麦克风）与场景预设，点击「开始实时字幕」即可启动。"
+                ? "检测到人声后会自动显示字幕；点击任意日语词可查词义与读音。"
+                : "在下方选好声音来源和字幕翻译模式，点击「开始字幕」即可开始。"
             }
             action={
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {!runtime.audioStatus.running && (
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={runtime.captureBusy}
-                    leftIcon={<Play className="h-3.5 w-3.5" strokeWidth={1.6} />}
-                    onClick={() => void runtime.startCapture()}
-                  >
-                    立即开始
-                  </Button>
-                )}
-                {!config.appearance.onboarding_completed && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    leftIcon={
-                      <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    }
-                    onClick={onNavigateSettings}
-                  >
-                    前往首次配置 / 设置
-                  </Button>
-                )}
+              !config.appearance.onboarding_completed ? (
                 <Button
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
                   leftIcon={
-                    <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
                   }
-                  onClick={onNavigatePresets}
+                  onClick={onNavigateSettings}
                 >
-                  配置预设与术语
+                  前往初始配置
                 </Button>
-              </div>
+              ) : undefined
             }
           />
         </div>
       )}
 
-      {/* Bottom Floating Control Dock */}
+      {/* Gentle non-blocking guidance when bilingual translation is enabled without an API key */}
+      {missingApiKey && !keyNoticeDismissed && (
+        <div className="shrink-0 px-4 pt-1">
+          <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_10%,transparent)] px-3 py-2 text-xs text-[var(--text-primary)]">
+            <div className="flex min-w-0 items-center gap-2">
+              <KeyRound
+                className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
+                strokeWidth={1.6}
+              />
+              <span className="truncate">
+                已开启字幕翻译，填写「{effectiveEndpoint.name}」的 API 密钥后即可自动显示译文（本地模型无需密钥）
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={onNavigateTranslationSettings}
+              >
+                去设置翻译
+              </Button>
+              <IconButton
+                size="sm"
+                aria-label="关闭提示"
+                onClick={() => setKeyNoticeDismissed(true)}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+              </IconButton>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Single-Row Consumer Control Dock */}
       <LiveControlDock
         config={config}
         runtime={runtime}
-        overlayVisible={overlayVisible}
-        overlayLocked={overlayLocked}
-        onToggleOverlayVisible={onToggleOverlayVisible}
-        onToggleOverlayLocked={onToggleOverlayLocked}
-        onToggleFurigana={onToggleFurigana}
-        localDisplayMode={localDisplayMode}
-        onLocalDisplayModeChange={setLocalDisplayMode}
-        onOpenPresetsTab={onNavigatePresets}
+        onDisplayModeChange={onDisplayModeChange}
       />
 
       {/* Cross-Window Unified Word Lookup Popover (Workbench Mode) */}

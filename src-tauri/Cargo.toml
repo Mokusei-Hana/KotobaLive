@@ -1,6 +1,6 @@
 [package]
 name = "kotobalive"
-version = "0.1.0"
+version = "0.1.1"
 description = "KotobaLive - AI real-time Japanese subtitle and immersive language learning desktop app"
 authors = ["KotobaLive Contributors"]
 edition = "2021"

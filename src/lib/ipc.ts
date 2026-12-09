@@ -235,6 +235,7 @@ export interface AudioProcessSession {
   display_name: string;
   is_active: boolean;
   has_audio_session?: boolean;
+  icon_data_url?: string | null;
 }
 
 export interface AudioLevelEvent {
@@ -346,6 +347,9 @@ export interface SubtitleEvent {
   translation: string | null;
   translation_streaming: boolean;
   has_audio_clip: boolean;
+  live_revision?: number;
+  clear_epoch?: number;
+  session_utterance_count?: number;
 }
 
 export interface TranslationDeltaEvent {
@@ -354,6 +358,23 @@ export interface TranslationDeltaEvent {
   full_text: string;
   is_done: boolean;
   error: string | null;
+  live_revision?: number;
+  clear_epoch?: number;
+}
+
+export interface LiveSubtitleSnapshot {
+  revision: number;
+  clear_epoch: number;
+  session_id: string | null;
+  session_utterance_count: number;
+  items: SubtitleEvent[];
+}
+
+export interface SubtitleClearEvent {
+  live_revision: number;
+  clear_epoch: number;
+  session_id: string | null;
+  session_utterance_count: number;
 }
 
 export type TranslationRole = "realtime" | "explain";
@@ -925,6 +946,21 @@ export const ipc = {
     listen<TranslationDeltaEvent | SubtitleEvent>("subtitle:translation", (e) =>
       handler(e.payload),
     ),
+  onSubtitleCleared: (
+    handler: (event: SubtitleClearEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<SubtitleClearEvent>("subtitle:cleared", (e) => handler(e.payload)),
+  subtitleGetLiveSnapshot: () =>
+    invoke<LiveSubtitleSnapshot>("subtitle_get_live_snapshot"),
+  subtitleClearLive: () => invoke<SubtitleClearEvent>("subtitle_clear_live"),
+  subtitleSetTranslationMode: (displayMode: SubtitleDisplayMode) =>
+    invoke<AppConfig>("subtitle_set_translation_mode", { displayMode }),
+  mainOpenSettingsSection: (section: string) =>
+    invoke<void>("main_open_settings_section", { section }),
+  onMainOpenSettingsSection: (
+    handler: (section: string) => void,
+  ): Promise<UnlistenFn> =>
+    listen<string>("main:open-settings-section", (e) => handler(e.payload)),
   onShortcutToggleCapture: (handler: () => void): Promise<UnlistenFn> =>
     listen<void>("shortcut:toggle-capture", () => handler()),
 

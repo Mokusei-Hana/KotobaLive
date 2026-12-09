@@ -49,9 +49,9 @@ export interface ScenePresetsViewProps {
 
 const AUDIO_MODE_OPTIONS = [
   { value: "", label: "沿用当前音源（不强制切换）" },
-  { value: "process", label: "指定应用（进程回环）" },
-  { value: "system", label: "整机系统音频（Loopback）" },
-  { value: "microphone", label: "麦克风输入" },
+  { value: "process", label: "指定软件" },
+  { value: "system", label: "电脑全部声音" },
+  { value: "microphone", label: "麦克风" },
 ];
 
 const ASR_OVERRIDE_OPTIONS = [
@@ -752,7 +752,7 @@ export function ScenePresetsView({
                   onChange={(lock_click_through_on_start) =>
                     patchDraft({ lock_click_through_on_start })
                   }
-                  label="启动捕获时自动锁定悬浮窗全穿透"
+                  label="开始字幕时自动开启悬浮窗防误触锁定"
                   description="适合专注观看或全屏无边框游戏，避免鼠标误触字幕条（可用全局热键随时解锁）"
                 />
               </div>

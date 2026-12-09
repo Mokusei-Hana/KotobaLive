@@ -11,10 +11,10 @@ import {
   type AudioSourceMode,
   type ScenePreset,
   type SubtitleEvent,
-  type TranslationDeltaEvent,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
+import { useLiveSubtitleSync } from "@/lib/useLiveSubtitleSync";
 import {
   type AudioSourceKind,
   isTauriRuntime,
@@ -22,15 +22,7 @@ import {
 } from "./types";
 
 const MAX_WORKBENCH_UTTERANCES = 2000;
-const MAX_PENDING_TRANSLATIONS = 128;
-const MAX_RETIRED_SESSIONS = 32;
 export const DEFAULT_DEVICE_OPTION = "__default__";
-
-const STAGE_RANK: Record<SubtitleEvent["stage"], number> = {
-  partial: 0,
-  final: 1,
-  translated: 2,
-};
 
 function decodeBase64ToBlobUrl(base64: string, mimeType: string): string {
   const binary = window.atob(base64);
@@ -117,152 +109,13 @@ export interface WorkbenchRuntime {
   asrBackend: ActiveBackendInfo | null;
   subtitles: SubtitleEvent[];
   sessionUtteranceCount: number;
+  clearEpoch: number;
   clearSubtitles: () => void;
   playingUtteranceId: string | null;
   togglePlayAudioClip: (utteranceId: string) => Promise<void>;
   stopAudioPlayback: () => void;
   applyScenePreset: (preset: ScenePreset) => Promise<void>;
   syncActivatedScenePreset: (preset: ScenePreset) => Promise<void>;
-}
-
-function isTranslationDeltaEvent(
-  payload: TranslationDeltaEvent | SubtitleEvent,
-): payload is TranslationDeltaEvent {
-  return "full_text" in payload && "is_done" in payload;
-}
-
-function applyDeltaToSubtitle(
-  prev: SubtitleEvent,
-  payload: TranslationDeltaEvent,
-): SubtitleEvent {
-  const nextTranslation = payload.full_text
-    ? payload.full_text
-    : prev.translation;
-  const nextStage: SubtitleEvent["stage"] =
-    payload.is_done && !payload.error && nextTranslation
-      ? "translated"
-      : prev.stage;
-  return {
-    ...prev,
-    stage:
-      STAGE_RANK[nextStage] >= STAGE_RANK[prev.stage] ? nextStage : prev.stage,
-    translation: nextTranslation,
-    translation_streaming: !payload.is_done && !payload.error,
-  };
-}
-
-function upsertWorkbenchSubtitle(
-  items: SubtitleEvent[],
-  incoming: SubtitleEvent,
-  pendingTranslations: Map<string, TranslationDeltaEvent>,
-): SubtitleEvent[] {
-  const existingIdx = items.findIndex(
-    (item) => item.utterance_id === incoming.utterance_id,
-  );
-  const prev = existingIdx >= 0 ? items[existingIdx] : undefined;
-  if (prev) {
-    // Enforce monotonic stage progression (`partial` -> `final` -> `translated`) so late
-    // partial events never overwrite finalized text/tokens or completed translations.
-    const prevRank = STAGE_RANK[prev.stage];
-    const incomingRank = STAGE_RANK[incoming.stage];
-    let merged: SubtitleEvent;
-    if (incomingRank < prevRank) {
-      merged = {
-        ...prev,
-        translation: prev.translation ?? incoming.translation,
-        has_audio_clip: prev.has_audio_clip || incoming.has_audio_clip,
-      };
-    } else {
-      merged = {
-        ...incoming,
-        stage: incomingRank > prevRank ? incoming.stage : prev.stage,
-        translation: incoming.translation ?? prev.translation,
-        translation_streaming:
-          incoming.translation !== null
-            ? incoming.translation_streaming
-            : prev.translation_streaming,
-        has_audio_clip: incoming.has_audio_clip || prev.has_audio_clip,
-      };
-    }
-
-    const pending = pendingTranslations.get(incoming.utterance_id);
-    if (pending) {
-      pendingTranslations.delete(incoming.utterance_id);
-      merged = applyDeltaToSubtitle(merged, pending);
-    }
-
-    const next = items.slice();
-    next[existingIdx] = merged;
-    return next;
-  }
-
-  // Drop late-arriving evicted utterances whose timestamp predates the current 2000-item window.
-  if (
-    items.length >= MAX_WORKBENCH_UTTERANCES &&
-    items[0] &&
-    incoming.timestamp_ms < items[0].timestamp_ms
-  ) {
-    return items;
-  }
-
-  let toInsert = incoming;
-  const pending = pendingTranslations.get(incoming.utterance_id);
-  if (pending) {
-    pendingTranslations.delete(incoming.utterance_id);
-    toInsert = applyDeltaToSubtitle(toInsert, pending);
-  }
-
-  // Keep chronological order by `timestamp_ms` (fast O(1) append in the normal in-order case).
-  const last = items[items.length - 1];
-  let next: SubtitleEvent[];
-  if (!last || toInsert.timestamp_ms >= last.timestamp_ms) {
-    next = [...items, toInsert];
-  } else {
-    let insertIdx = items.length;
-    while (insertIdx > 0 && items[insertIdx - 1]!.timestamp_ms > toInsert.timestamp_ms) {
-      insertIdx -= 1;
-    }
-    next = items.slice();
-    next.splice(insertIdx, 0, toInsert);
-  }
-
-  if (next.length > MAX_WORKBENCH_UTTERANCES) {
-    return next.slice(next.length - MAX_WORKBENCH_UTTERANCES);
-  }
-  return next;
-}
-
-function applyWorkbenchTranslation(
-  items: SubtitleEvent[],
-  payload: TranslationDeltaEvent | SubtitleEvent,
-  pendingTranslations: Map<string, TranslationDeltaEvent>,
-): SubtitleEvent[] {
-  if (!isTranslationDeltaEvent(payload)) {
-    return upsertWorkbenchSubtitle(items, payload, pendingTranslations);
-  }
-
-  const existingIdx = items.findIndex(
-    (item) => item.utterance_id === payload.utterance_id,
-  );
-  const prev = existingIdx >= 0 ? items[existingIdx] : undefined;
-  if (!prev) {
-    // Buffer early translation deltas that arrive slightly before `subtitle:update`.
-    if (
-      !pendingTranslations.has(payload.utterance_id) &&
-      pendingTranslations.size >= MAX_PENDING_TRANSLATIONS
-    ) {
-      const oldestKey = pendingTranslations.keys().next().value;
-      if (oldestKey !== undefined) {
-        pendingTranslations.delete(oldestKey);
-      }
-    }
-    pendingTranslations.set(payload.utterance_id, payload);
-    return items;
-  }
-
-  const next = items.slice();
-  next[existingIdx] = applyDeltaToSubtitle(prev, payload);
-  return next;
 }
 
 export function useWorkbenchRuntime({
@@ -307,8 +160,6 @@ export function useWorkbenchRuntime({
   const [asrConnection, setAsrConnection] =
     useState<AsrConnectionStatusEvent | null>(null);
   const [asrBackend, setAsrBackend] = useState<ActiveBackendInfo | null>(null);
-  const [subtitles, setSubtitles] = useState<SubtitleEvent[]>([]);
-  const [sessionUtteranceCount, setSessionUtteranceCount] = useState(0);
   const [playingUtteranceId, setPlayingUtteranceId] = useState<string | null>(
     null,
   );
@@ -331,14 +182,6 @@ export function useWorkbenchRuntime({
   selectedInputIdRef.current = selectedInputId;
   const selectedPidRef = useRef(selectedPid);
   selectedPidRef.current = selectedPid;
-
-  // Session isolation & early translation buffering.
-  const activeSessionIdRef = useRef<string | null>(null);
-  const retiredSessionIdsRef = useRef<Set<string>>(new Set());
-  const sessionUtteranceIdsRef = useRef<Set<string>>(new Set());
-  const pendingTranslationsRef = useRef<Map<string, TranslationDeltaEvent>>(
-    new Map(),
-  );
 
   // Serialized scene preset application queue.
   const presetApplySeqRef = useRef(0);
@@ -365,6 +208,17 @@ export function useWorkbenchRuntime({
     }
     setPlayingUtteranceId(null);
   }, []);
+
+  // Shared backend-authoritative live subtitle stream (decoupled from capture control lifecycle).
+  const {
+    items: subtitles,
+    sessionUtteranceCount,
+    clearEpoch,
+    clearSubtitles: clearLiveSubtitlesBackend,
+  } = useLiveSubtitleSync({
+    maxItems: MAX_WORKBENCH_UTTERANCES,
+    onCleared: stopAudioPlayback,
+  });
 
   const applyPendingPresetAudioModeIfIdle = useCallback(() => {
     const pending = pendingPresetAudioModeRef.current;
@@ -517,10 +371,10 @@ export function useWorkbenchRuntime({
     ) {
       setFallbackDialog({
         open: true,
-        reason: `当前 Windows 版本（Build ${caps.os_build}）不支持单应用进程音频回环（需 Windows 10 Build 20348 及以上）。`,
+        reason: `当前 Windows 版本（Build ${caps.os_build}）不支持仅捕获单个软件的声音（需 Windows 11 或 Win10 Build 20348 及以上）。`,
         notice:
           caps.fallback_notice ??
-          "确认后将切换为「整机系统音频回环」，捕获范围将扩展为所选输出设备的全部系统音频（含浏览器、播放器与系统提示音）。",
+          "确认后将改为捕获「电脑全部声音」，范围包含所选扬声器/耳机的全部输出声音（含浏览器、播放器与系统提示音）。",
       });
       return;
     }
@@ -569,7 +423,7 @@ export function useWorkbenchRuntime({
           reason: parsed.message,
           notice:
             parsed.fallback_notice ??
-            "确认后将降级为「整机系统音频回环」，捕获范围将扩展为所选输出设备的全部系统音频。",
+            "确认后将改为捕获「电脑全部声音」，范围包含所选输出设备的全部系统声音。",
         });
       } else {
         onNotice(null, parsed.message);
@@ -616,13 +470,13 @@ export function useWorkbenchRuntime({
       } catch (asrErr) {
         await rollbackCaptureOnAsrFailure(
           asrErr,
-          "识别引擎启动失败，已自动取消整机回环降级：",
+          "识别引擎启动失败，已自动取消捕获：",
         );
         return;
       }
 
       onNotice(
-        `已按确认降级至整机系统回环 · ${next.target_label ?? "默认输出设备"}`,
+        `已切换为捕获电脑全部声音 · ${next.target_label ?? "默认输出设备"}`,
       );
     } catch (err) {
       const parsed = parseAppError(err);
@@ -731,63 +585,6 @@ export function useWorkbenchRuntime({
       setAsrBackend(info);
     });
 
-    const unlistenSubtitle = registerListener(ipc.onSubtitleUpdate, (ev) => {
-      const incomingSession = ev.session_id?.trim() || "";
-      if (incomingSession) {
-        if (retiredSessionIdsRef.current.has(incomingSession)) {
-          // Drop late events belonging to an already-retired previous session.
-          return;
-        }
-        if (
-          activeSessionIdRef.current !== null &&
-          activeSessionIdRef.current !== incomingSession
-        ) {
-          // New capture session started: retire old session and reset live view cleanly.
-          retiredSessionIdsRef.current.add(activeSessionIdRef.current);
-          if (retiredSessionIdsRef.current.size > MAX_RETIRED_SESSIONS) {
-            const oldest = retiredSessionIdsRef.current.values().next().value;
-            if (oldest !== undefined) {
-              retiredSessionIdsRef.current.delete(oldest);
-            }
-          }
-          activeSessionIdRef.current = incomingSession;
-          sessionUtteranceIdsRef.current.clear();
-          pendingTranslationsRef.current.clear();
-          sessionUtteranceIdsRef.current.add(ev.utterance_id);
-          setSessionUtteranceCount(1);
-          setSubtitles([ev]);
-          return;
-        }
-        if (activeSessionIdRef.current === null) {
-          activeSessionIdRef.current = incomingSession;
-        }
-      }
-
-      if (!sessionUtteranceIdsRef.current.has(ev.utterance_id)) {
-        sessionUtteranceIdsRef.current.add(ev.utterance_id);
-        setSessionUtteranceCount(sessionUtteranceIdsRef.current.size);
-      }
-      setSubtitles((prev) =>
-        upsertWorkbenchSubtitle(prev, ev, pendingTranslationsRef.current),
-      );
-    });
-
-    const unlistenTranslation = registerListener(
-      ipc.onSubtitleTranslation,
-      (ev) => {
-        if (
-          !isTranslationDeltaEvent(ev) &&
-          ev.session_id &&
-          retiredSessionIdsRef.current.has(ev.session_id)
-        ) {
-          return;
-        }
-        setSubtitles((prev) =>
-          applyWorkbenchTranslation(prev, ev, pendingTranslationsRef.current),
-        );
-      },
-    );
-
     const unlistenShortcutToggle = ipc
       .onShortcutToggleCapture(() => {
         if (!disposed) {
@@ -883,8 +680,6 @@ export function useWorkbenchRuntime({
       void unlistenStatus.then((fn) => fn());
       void unlistenAsrConn.then((fn) => fn());
       void unlistenAsrBackend.then((fn) => fn());
-      void unlistenSubtitle.then((fn) => fn());
-      void unlistenTranslation.then((fn) => fn());
       void unlistenShortcutToggle.then((fn) => fn());
       void unlistenTrayStart.then((fn) => fn());
       void unlistenTrayPreset.then((fn) => fn());
@@ -901,11 +696,8 @@ export function useWorkbenchRuntime({
 
   const clearSubtitles = useCallback(() => {
     stopAudioPlayback();
-    sessionUtteranceIdsRef.current.clear();
-    pendingTranslationsRef.current.clear();
-    setSessionUtteranceCount(0);
-    setSubtitles([]);
-  }, [stopAudioPlayback]);
+    void clearLiveSubtitlesBackend();
+  }, [clearLiveSubtitlesBackend, stopAudioPlayback]);
 
   const togglePlayAudioClip = useCallback(
     async (utteranceId: string) => {
@@ -1090,6 +882,7 @@ export function useWorkbenchRuntime({
     asrBackend,
     subtitles,
     sessionUtteranceCount,
+    clearEpoch,
     clearSubtitles,
     playingUtteranceId,
     togglePlayAudioClip,

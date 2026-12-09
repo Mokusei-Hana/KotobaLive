@@ -51,19 +51,22 @@ function formatClockTime(timestampMs: number): string {
 function estimateRowHeight(
   item: SubtitleEvent,
   displayMode: SubtitleDisplayMode,
+  showFurigana: boolean,
 ): number {
   const showOrig = displayMode !== "translated_only";
   const showTrans =
     displayMode !== "original_only" &&
     (Boolean(item.translation) || item.translation_streaming);
-  const basePadding = 26;
+  const basePadding = 28;
+  const origLineH = showFurigana ? 38 : 31;
   const origLines = showOrig
-    ? Math.max(1, Math.ceil((item.text_ja?.length || 12) / 34))
+    ? Math.max(1, Math.ceil((item.text_ja?.length || 12) / 30))
     : 0;
+  const transLineH = displayMode === "translated_only" ? 30 : 25;
   const transLines = showTrans
-    ? Math.max(1, Math.ceil((item.translation?.length || 18) / 38))
+    ? Math.max(1, Math.ceil((item.translation?.length || 18) / 34))
     : 0;
-  return basePadding + origLines * 32 + transLines * 22;
+  return basePadding + origLines * origLineH + transLines * transLineH;
 }
 
 function binarySearchStart(offsets: number[], scrollTop: number): number {
@@ -210,14 +213,14 @@ export function VirtualizedSubtitleList({
       const item = items[i]!;
       const h =
         measuredHeightsRef.current.get(item.utterance_id) ??
-        estimateRowHeight(item, displayMode);
+        estimateRowHeight(item, displayMode, showFurigana);
       offsets[i + 1] = offsets[i]! + h;
     }
     return {
       offsets,
       totalHeight: offsets[count] ?? 0,
     };
-  }, [displayMode, items, measureVersion]);
+  }, [displayMode, items, measureVersion, showFurigana]);
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
@@ -430,13 +433,11 @@ export function VirtualizedSubtitleList({
                 >
                   <article
                     data-utterance-id={utterance.utterance_id}
-                    className={`group flex items-start gap-3 border-b border-[var(--border-subtle)] py-3 transition-colors duration-[130ms] ${
-                      isPartial ? "opacity-80" : ""
-                    }`}
+                    className="group flex items-start gap-2.5 border-b border-[var(--border-subtle)] py-3.5 transition-colors duration-[130ms]"
                   >
-                    {/* Left meta: timestamp + audio clip replay */}
-                    <div className="flex w-[64px] shrink-0 flex-col items-end gap-1 pt-1">
-                      <time className="kl-tabular kl-font-mono text-[11px] leading-none text-[var(--text-muted)]">
+                    {/* Left meta: compact timestamp + audio clip replay */}
+                    <div className="flex w-[54px] shrink-0 flex-col items-end gap-1 pt-1.5">
+                      <time className="kl-tabular kl-font-mono text-[10.5px] leading-none text-[var(--text-muted)] opacity-75">
                         {formatClockTime(utterance.timestamp_ms)}
                       </time>
 
@@ -445,7 +446,7 @@ export function VirtualizedSubtitleList({
                           size="sm"
                           active={isPlaying}
                           aria-label={
-                            isPlaying ? "停止原声回放" : "回放该句原声切片"
+                            isPlaying ? "停止原声回放" : "回放该句原声"
                           }
                           title={isPlaying ? "停止回放" : "回放原声"}
                           onClick={() =>
@@ -454,7 +455,7 @@ export function VirtualizedSubtitleList({
                           className={`!h-6 !w-6 ${
                             isPlaying
                               ? ""
-                              : "opacity-65 group-hover:opacity-100"
+                              : "opacity-55 group-hover:opacity-100"
                           }`}
                         >
                           {isPlaying ? (
@@ -472,7 +473,9 @@ export function VirtualizedSubtitleList({
                         <div className="flex flex-wrap items-baseline gap-2">
                           <div
                             data-workbench-subtitle-tokens
-                            className={`text-[16px] font-medium tracking-[-0.005em] ${
+                            className={`text-[18.5px] font-medium tracking-[-0.005em] ${
+                              showFurigana ? "leading-[1.85]" : "leading-[1.55]"
+                            } ${
                               showTranslatedFallbackOriginal
                                 ? "text-[var(--text-muted)]"
                                 : "text-[var(--text-primary)]"
@@ -497,7 +500,7 @@ export function VirtualizedSubtitleList({
                                 }
                               />
                             ) : (
-                              <span className="kl-font-jp leading-[1.72]">
+                              <span className="kl-font-jp">
                                 {utterance.text_ja}
                               </span>
                             )}
@@ -514,12 +517,18 @@ export function VirtualizedSubtitleList({
                       )}
 
                       {showTranslation && (
-                        <p className="mt-1 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
-                          {utterance.translation || "翻译中…"}
+                        <p
+                          className={`mt-1.5 leading-relaxed ${
+                            displayMode === "translated_only"
+                              ? "text-[18px] font-medium text-[var(--text-primary)]"
+                              : "text-[15.5px] text-[var(--text-primary)] opacity-85"
+                          }`}
+                        >
+                          {utterance.translation || "正在翻译…"}
                           {utterance.translation_streaming && (
                             <span
                               aria-hidden="true"
-                              className="ml-1 inline-block h-3 w-[2px] align-middle bg-[var(--accent-solid)] opacity-75"
+                              className="ml-1 inline-block h-3.5 w-[2px] align-middle bg-[var(--accent-solid)] opacity-75"
                             />
                           )}
                         </p>

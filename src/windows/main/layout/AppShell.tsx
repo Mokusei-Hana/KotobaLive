@@ -15,6 +15,7 @@ import {
   Eye,
   EyeOff,
   History,
+  Languages,
   Lock,
   Maximize2,
   Mic,
@@ -44,7 +45,11 @@ import {
   type SegmentedTabItem,
 } from "@/design-system";
 import type { ResolvedThemeMode } from "@/design-system";
-import type { AppConfig, ScenePreset, ThemeMode } from "@/lib/ipc";
+import type {
+  AppConfig,
+  SubtitleDisplayMode,
+  ThemeMode,
+} from "@/lib/ipc";
 import {
   type AudioSourceKind,
   type MainNavTab,
@@ -61,6 +66,7 @@ export interface AppShellProps {
   resolvedThemeMode: ResolvedThemeMode;
   onCycleTheme: () => void;
   onToggleFurigana: () => void;
+  onDisplayModeChange: (mode: SubtitleDisplayMode) => void;
   overlayVisible: boolean;
   overlayLocked: boolean;
   onToggleOverlayVisible: () => void;
@@ -89,52 +95,43 @@ function getThemeLabel(theme: ThemeMode, resolved: ResolvedThemeMode): string {
   return theme === "dark" ? "主题：深色模式" : "主题：浅色模式";
 }
 
-function getAsrSummary(
-  config: AppConfig,
+function getConnectionAlert(
   runtime: WorkbenchRuntime,
-  activePreset: ScenePreset | undefined,
-): { label: string; tone: "live" | "warn" | "danger" | "neutral" } {
-  const effectiveProvider =
-    activePreset?.asr_provider_override ?? config.asr.provider;
-
-  let providerLabel = "Whisper";
-  if (effectiveProvider === "deepgram") {
-    providerLabel = "Deepgram";
-  } else if (effectiveProvider === "openai_compat") {
-    providerLabel = "OpenAI ASR";
-  } else if (runtime.asrBackend?.active) {
-    providerLabel = `Whisper · ${runtime.asrBackend.active.toUpperCase()}`;
-  }
-
+): { label: string; tone: "warn" | "danger" } | null {
   const connState = runtime.asrConnection?.state;
   if (connState === "error") {
-    return { label: `${providerLabel} · 异常`, tone: "danger" };
+    return { label: "识别连接异常", tone: "danger" };
   }
   if (connState === "reconnecting" || connState === "connecting") {
-    return { label: `${providerLabel} · 连接中`, tone: "warn" };
+    return { label: "识别连接中…", tone: "warn" };
   }
-  if (runtime.audioStatus.running) {
-    return {
-      label: config.translation.enabled
-        ? `${providerLabel} · 译文开`
-        : `${providerLabel} · 仅原文`,
-      tone: "live",
-    };
-  }
-  return {
-    label: config.translation.enabled
-      ? `${providerLabel} · 译文就绪`
-      : `${providerLabel} · 原文模式`,
-    tone: "neutral",
-  };
+  return null;
+}
+
+function getDisplayModeShortLabel(
+  mode: SubtitleDisplayMode,
+  translationEnabled: boolean,
+): string {
+  if (!translationEnabled || mode === "original_only") return "原文";
+  if (mode === "translated_only") return "译文";
+  return "双语";
+}
+
+function nextDisplayMode(
+  mode: SubtitleDisplayMode,
+  translationEnabled: boolean,
+): SubtitleDisplayMode {
+  if (!translationEnabled || mode === "original_only") return "bilingual";
+  if (mode === "bilingual") return "translated_only";
+  return "original_only";
 }
 
 function getSourceShortLabel(kind: AudioSourceKind): string {
   switch (kind) {
     case "process_loopback":
-      return "指定应用";
+      return "指定软件";
     case "system_device":
-      return "整机音频";
+      return "电脑声音";
     case "microphone":
       return "麦克风";
   }
@@ -159,6 +156,7 @@ export function AppShell({
   resolvedThemeMode,
   onCycleTheme,
   onToggleFurigana,
+  onDisplayModeChange,
   overlayVisible,
   overlayLocked,
   onToggleOverlayVisible,
@@ -316,9 +314,9 @@ export function AppShell({
     [dueReviewCount],
   );
 
-  const asrSummary = useMemo(
-    () => getAsrSummary(config, runtime, activePreset),
-    [activePreset, config, runtime],
+  const connectionAlert = useMemo(
+    () => getConnectionAlert(runtime),
+    [runtime],
   );
 
   const latestSubtitle =
@@ -488,7 +486,7 @@ export function AppShell({
 
             {runtime.audioStatus.degraded_from_process && (
               <Badge tone="warn" className="inline-flex shrink-0">
-                整机回环
+                电脑声音
               </Badge>
             )}
           </div>
@@ -520,14 +518,40 @@ export function AppShell({
             ) : (
               <p className="truncate text-xs text-[var(--text-muted)]">
                 {runtime.audioStatus.running
-                  ? "正在监听音频，等待语音输入…"
-                  : "伴随控制条已就绪 · 点击开始实时字幕"}
+                  ? "正在监听声音，等待说话…"
+                  : "迷你模式已就绪 · 点击开始字幕"}
               </p>
             )}
           </div>
 
-          {/* Right: Furigana + Overlay + Lock + Expand */}
+          {/* Right: Translation Mode + Furigana + Overlay + Lock + Expand */}
           <div className="flex shrink-0 items-center gap-1">
+            <Button
+              size="sm"
+              variant="secondary"
+              active={
+                config.translation.enabled &&
+                config.overlay.display_mode !== "original_only"
+              }
+              disabled={!configReady}
+              leftIcon={<Languages className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              onClick={() =>
+                onDisplayModeChange(
+                  nextDisplayMode(
+                    config.overlay.display_mode,
+                    config.translation.enabled,
+                  ),
+                )
+              }
+              title="点击切换字幕翻译模式（原文 / 双语 / 译文）"
+              className="!px-2"
+            >
+              {getDisplayModeShortLabel(
+                config.overlay.display_mode,
+                config.translation.enabled,
+              )}
+            </Button>
+
             <Button
               size="sm"
               variant="secondary"
@@ -536,20 +560,20 @@ export function AppShell({
               onClick={onToggleFurigana}
               title={
                 config.overlay.show_furigana
-                  ? "当前已开启假名标注（点击隐藏）"
-                  : "当前已隐藏假名标注（点击开启）"
+                  ? "当前已开启假名注音（点击隐藏）"
+                  : "当前已隐藏假名注音（点击开启）"
               }
-              className="!px-2 kl-font-jp"
+              className="!px-2"
             >
-              仮
+              注音
             </Button>
 
             <IconButton
               size="sm"
               subtle
               active={overlayVisible}
-              aria-label={overlayVisible ? "隐藏悬浮窗" : "显示悬浮窗"}
-              title={`${overlayVisible ? "隐藏悬浮窗" : "显示悬浮窗"}（${config.shortcuts.toggle_overlay}）`}
+              aria-label={overlayVisible ? "隐藏悬浮字幕" : "显示悬浮字幕"}
+              title={`${overlayVisible ? "隐藏悬浮字幕" : "显示悬浮字幕"}（${config.shortcuts.toggle_overlay}）`}
               onClick={onToggleOverlayVisible}
             >
               {overlayVisible ? (
@@ -563,8 +587,8 @@ export function AppShell({
               size="sm"
               subtle
               active={overlayLocked}
-              aria-label={overlayLocked ? "解除全穿透锁定" : "锁定悬浮窗穿透"}
-              title={`${overlayLocked ? "已锁定全穿透（点击恢复智能悬停）" : "智能悬停模式（点击锁定穿透）"}（${config.shortcuts.toggle_click_through_lock}）`}
+              aria-label={overlayLocked ? "解除防误触锁定" : "锁定防误触（鼠标穿过字幕）"}
+              title={`${overlayLocked ? "已锁定防误触：鼠标点击穿过字幕（点击解锁）" : "允许点词操作（点击锁定防误触）"}（${config.shortcuts.toggle_click_through_lock}）`}
               onClick={onToggleOverlayLocked}
             >
               {overlayLocked ? (
@@ -580,9 +604,9 @@ export function AppShell({
               active
               leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
               onClick={toggleCompanionMode}
-              title="展开标准工作台（Ctrl+Shift+M）"
+              title="展开完整主窗口（Ctrl+Shift+M）"
             >
-              <span className="hidden sm:inline">展开主窗</span>
+              <span className="hidden sm:inline">展开</span>
             </Button>
           </div>
         </div>
@@ -608,7 +632,7 @@ export function AppShell({
           />
           {runtime.audioStatus.degraded_from_process && (
             <Badge tone="warn" className="inline-flex shrink-0">
-              整机回环
+              全部声音
             </Badge>
           )}
         </div>
@@ -622,20 +646,22 @@ export function AppShell({
           items={navItems}
         />
 
-        {/* Right: Concise Runtime Status + Theme + Overlay + Companion Collapse */}
+        {/* Right: Alert (if any) + Theme + Overlay + Lock + Mini Mode */}
         <div className="flex min-w-0 items-center justify-end gap-1.5">
-          <Badge
-            tone={asrSummary.tone}
-            className="hidden xl:inline-flex max-w-[176px] truncate"
-          >
-            {asrSummary.label}
-          </Badge>
+          {connectionAlert && (
+            <Badge
+              tone={connectionAlert.tone}
+              className="hidden xl:inline-flex max-w-[140px] truncate"
+            >
+              {connectionAlert.label}
+            </Badge>
+          )}
 
           <IconButton
             size="sm"
             subtle
             disabled={!configReady}
-            aria-label="切换主题模式"
+            aria-label="切换浅色/深色主题"
             title={getThemeLabel(config.theme, resolvedThemeMode)}
             onClick={onCycleTheme}
           >
@@ -652,8 +678,8 @@ export function AppShell({
             size="sm"
             subtle
             active={overlayVisible}
-            aria-label={overlayVisible ? "隐藏悬浮字幕窗" : "显示悬浮字幕窗"}
-            title={`${overlayVisible ? "隐藏悬浮窗" : "显示悬浮窗"}（${config.shortcuts.toggle_overlay}）`}
+            aria-label={overlayVisible ? "隐藏悬浮字幕" : "显示悬浮字幕"}
+            title={`${overlayVisible ? "隐藏悬浮字幕" : "显示悬浮字幕"}（${config.shortcuts.toggle_overlay}）`}
             onClick={onToggleOverlayVisible}
           >
             {overlayVisible ? (
@@ -667,8 +693,8 @@ export function AppShell({
             size="sm"
             subtle
             active={overlayLocked}
-            aria-label={overlayLocked ? "解除悬浮窗锁定穿透" : "锁定悬浮窗穿透"}
-            title={`${overlayLocked ? "已锁定全穿透" : "智能悬停模式"}（${config.shortcuts.toggle_click_through_lock}）`}
+            aria-label={overlayLocked ? "解除防误触锁定" : "锁定防误触（鼠标穿过字幕）"}
+            title={`${overlayLocked ? "已锁定防误触：鼠标直接穿过字幕（点击解锁）" : "允许点词操作（点击锁定防误触）"}（${config.shortcuts.toggle_click_through_lock}）`}
             onClick={onToggleOverlayLocked}
           >
             {overlayLocked ? (
@@ -683,10 +709,10 @@ export function AppShell({
             variant="secondary"
             leftIcon={<Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
             onClick={toggleCompanionMode}
-            title="收折为伴随控制条（Ctrl+Shift+M）"
+            title="切换为迷你控制条（Ctrl+Shift+M）"
             className="ml-0.5"
           >
-            <span className="hidden lg:inline">收折为伴随条</span>
+            <span className="hidden lg:inline">迷你模式</span>
           </Button>
         </div>
       </header>

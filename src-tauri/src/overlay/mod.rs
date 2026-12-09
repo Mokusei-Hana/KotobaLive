@@ -862,8 +862,8 @@ impl OverlayManager {
 
             let is_hit = point_in_logical_rects(cursor_phys, (win_pos.x, win_pos.y), scale, &rects);
             let button_down = platform::is_primary_mouse_button_down();
-            let mut candidate_sm = sm.clone();
-            if let Some(next_hovered) = candidate_sm.update(is_hit, button_down, Instant::now()) {
+            let prev_sm = sm.clone();
+            if let Some(next_hovered) = sm.update(is_hit, button_down, Instant::now()) {
                 let window_op_lock = Arc::clone(&self.window_op_lock);
                 let inner = Arc::clone(&self.inner);
                 let app_apply = app.clone();
@@ -903,14 +903,13 @@ impl OverlayManager {
                 .unwrap_or(HoverApplyOutcome::Retry);
 
                 match apply_outcome {
-                    HoverApplyOutcome::Applied => {
-                        sm = candidate_sm;
-                    }
+                    HoverApplyOutcome::Applied => {}
                     HoverApplyOutcome::Stale => {
                         let _ = sm.reset();
                     }
                     HoverApplyOutcome::Retry => {
-                        // Keep previous `sm` state so the next 33ms tick retries the OS call.
+                        // Roll back only the failed transition so the next 33ms tick retries the OS call.
+                        sm = prev_sm;
                     }
                 }
             }

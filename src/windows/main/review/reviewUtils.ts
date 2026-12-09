@@ -83,10 +83,10 @@ export function formatSourceModeLabel(sourceMode: string): string {
   switch (sourceMode) {
     case "process_loopback":
     case "process":
-      return "进程回环";
+      return "指定软件";
     case "system_device":
     case "system":
-      return "整机回环";
+      return "电脑全部声音";
     case "microphone":
       return "麦克风";
     default:

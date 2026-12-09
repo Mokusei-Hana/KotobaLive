@@ -171,7 +171,7 @@ export function AppearanceSection({
             主题模式与推色
           </h2>
           <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            主控台、伴随条与悬浮字幕窗跨窗口即时同步，推色自动经 OKLCH 对比度护栏平衡。
+            主窗口、迷你模式与悬浮字幕实时同步配色，自动保持清晰可读。
           </p>
         </div>
 

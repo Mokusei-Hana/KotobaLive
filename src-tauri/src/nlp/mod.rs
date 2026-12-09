@@ -1,4 +1,7 @@
 pub mod align;
+pub mod live_buffer;
+
+pub use live_buffer::{LiveSubtitleSnapshot, LiveSubtitleStore, SubtitleClearEvent};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -32,6 +35,12 @@ pub struct SubtitleEvent {
     pub translation: Option<String>,
     pub translation_streaming: bool,
     pub has_audio_clip: bool,
+    #[serde(default)]
+    pub live_revision: u64,
+    #[serde(default)]
+    pub clear_epoch: u64,
+    #[serde(default)]
+    pub session_utterance_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +182,9 @@ pub fn build_subtitle_event(session_id: String, output: &AsrOutputEvent) -> Subt
         translation: None,
         translation_streaming: false,
         has_audio_clip: output.has_audio_clip,
+        live_revision: 0,
+        clear_epoch: 0,
+        session_utterance_count: 0,
     }
 }
 

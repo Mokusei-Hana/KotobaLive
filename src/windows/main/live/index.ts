@@ -5,7 +5,6 @@ export {
 export {
   LiveControlDock,
   type LiveControlDockProps,
-  type WorkbenchDisplayModeOverride,
 } from "./LiveControlDock";
 export {
   VirtualizedSubtitleList,

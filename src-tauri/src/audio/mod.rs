@@ -1,6 +1,8 @@
 pub mod capabilities;
 pub mod resampler;
 #[cfg(target_os = "windows")]
+pub(crate) mod windows_icon;
+#[cfg(target_os = "windows")]
 pub mod windows_wasapi;
 
 use std::sync::Arc;
@@ -62,6 +64,8 @@ pub struct AudioProcessSession {
     pub is_active: bool,
     #[serde(default)]
     pub has_audio_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

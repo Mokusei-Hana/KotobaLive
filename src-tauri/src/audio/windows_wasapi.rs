@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::mem::{size_of, ManuallyDrop};
+use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
@@ -1873,6 +1874,7 @@ struct AudioSessionSummary {
 #[derive(Debug, Clone)]
 struct VisibleAppWindow {
     hwnd: u64,
+    raw_pid: u32,
     root_pid: u32,
     process_name: String,
     title: String,
@@ -2058,6 +2060,7 @@ fn merge_audio_sessions_and_windows(
                 display_name: win.title,
                 is_active,
                 has_audio_session,
+                icon_data_url: None,
             },
         ));
     }
@@ -2081,6 +2084,7 @@ fn merge_audio_sessions_and_windows(
                 display_name,
                 is_active: info.is_active,
                 has_audio_session: true,
+                icon_data_url: None,
             },
         ));
     }
@@ -2194,30 +2198,54 @@ fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
         }
     }
 
-    Ok(merge_audio_sessions_and_windows(
-        audio_sessions,
-        visible_windows,
-    ))
+    let hwnd_raw_pids: HashMap<u64, u32> = visible_windows
+        .iter()
+        .map(|w| (w.hwnd, w.raw_pid))
+        .collect();
+    let live_pids: HashSet<u32> = snapshot.keys().copied().collect();
+
+    let mut merged = merge_audio_sessions_and_windows(audio_sessions, visible_windows);
+    crate::audio::windows_icon::populate_process_icons(
+        &mut merged,
+        &hwnd_raw_pids,
+        &live_pids,
+        query_process_image_path,
+    );
+    Ok(merged)
+}
+
+fn query_process_image_path(pid: u32) -> Option<OsString> {
+    let handle =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let mut buf = vec![0u16; 1024];
+    for _ in 0..2 {
+        let mut len = buf.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(
+                handle.raw(),
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok()
+        {
+            if len == 0 {
+                return None;
+            }
+            return Some(OsString::from_wide(&buf[..len as usize]));
+        }
+        buf.resize(4096, 0);
+    }
+    None
 }
 
 fn query_process_image_name(pid: u32) -> Option<String> {
-    let handle = OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
-    let mut buf = vec![0u16; 1024];
-    let mut len = buf.len() as u32;
-    unsafe {
-        QueryFullProcessImageNameW(
-            handle.raw(),
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .ok()?;
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let full = query_process_image_path(pid)?;
     let file_name = Path::new(&full)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or(full);
+        .unwrap_or_else(|| full.to_string_lossy().into_owned());
     Some(file_name)
 }
 
@@ -2395,6 +2423,7 @@ fn collect_visible_app_windows(
         }
         result.push(VisibleAppWindow {
             hwnd: win.hwnd,
+            raw_pid: win.pid,
             root_pid,
             process_name,
             title: win.title,
@@ -2477,18 +2506,21 @@ mod tests {
         let visible_windows = vec![
             VisibleAppWindow {
                 hwnd: 0x1001,
+                raw_pid: 28928,
                 root_pid: 28928,
                 process_name: "chrome.exe".to_string(),
                 title: "YouTube Live - Google Chrome".to_string(),
             },
             VisibleAppWindow {
                 hwnd: 0x1002,
+                raw_pid: 28928,
                 root_pid: 28928,
                 process_name: "chrome.exe".to_string(),
                 title: "Bilibili 直播 - Google Chrome".to_string(),
             },
             VisibleAppWindow {
                 hwnd: 0x2001,
+                raw_pid: 9999,
                 root_pid: 9999,
                 process_name: "explorer.exe".to_string(),
                 title: "文件资源管理器".to_string(),
@@ -2514,5 +2546,66 @@ mod tests {
             .any(|s| s.pid == 41000 && s.window_hwnd.is_none() && s.display_name == "网易云音乐"));
         // Shell noise without an audio session stays filtered out.
         assert!(!merged.iter().any(|s| s.pid == 9999));
+    }
+
+    #[test]
+    fn real_enumeration_extracts_valid_icons_without_gdi_or_user_handle_leaks() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+        };
+
+        let _com = ComGuard::init_mta().expect("COM init");
+
+        // Warm up once so process-level GDI/COM lazy init settles before baseline measurement.
+        let cold_start = Instant::now();
+        let first = enumerate_audio_processes().expect("enumerate_audio_processes");
+        let cold_ms = cold_start.elapsed().as_millis();
+
+        let proc_handle = unsafe { GetCurrentProcess() };
+        let gdi_before = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+        let user_before = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+
+        let mut hot_total_ms = 0u128;
+        let rounds = 8u128;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let list = enumerate_audio_processes().expect("repeat enumerate_audio_processes");
+            hot_total_ms += t0.elapsed().as_millis();
+            for item in &list {
+                if let Some(ref url) = item.icon_data_url {
+                    assert!(
+                        url.starts_with("data:image/png;base64,"),
+                        "unexpected icon url prefix for {}",
+                        item.process_name
+                    );
+                }
+            }
+        }
+
+        let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+        let user_after = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+
+        let with_icons = first.iter().filter(|p| p.icon_data_url.is_some()).count();
+        eprintln!(
+            "[stage4-verify] enumerated={} with_icons={} cold_ms={} avg_hot_ms={} gdi={}->{} user={}->{}",
+            first.len(),
+            with_icons,
+            cold_ms,
+            hot_total_ms / rounds,
+            gdi_before,
+            gdi_after,
+            user_before,
+            user_after
+        );
+
+        // Allow tiny OS noise (<= 2), strictly catch any per-icon/per-round GDI or HICON leak.
+        assert!(
+            gdi_after <= gdi_before + 2,
+            "GDI handle count grew across repeated refreshes: {gdi_before} -> {gdi_after}"
+        );
+        assert!(
+            user_after <= user_before + 2,
+            "USER handle count grew across repeated refreshes: {user_before} -> {user_after}"
+        );
     }
 }
