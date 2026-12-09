@@ -80,6 +80,60 @@ fn process_cpu_time_ms() -> f64 {
     0.0
 }
 
+#[cfg(target_os = "windows")]
+struct ProcessExitWatcher(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl ProcessExitWatcher {
+    fn open(pid: u32) -> Result<Self, String> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+        // SAFETY: Read-only synchronization handle to observe target process exit.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+            .map_err(|e| format!("OpenProcess(SYNCHRONIZE, pid={pid}) failed: {e}"))?;
+        Ok(Self(handle))
+    }
+
+    fn has_exited(&self) -> Result<bool, String> {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        // SAFETY: `self.0` is a live process handle owned by `Self` until `Drop`.
+        let res = unsafe { WaitForSingleObject(self.0, 0) };
+        if res == WAIT_OBJECT_0 {
+            Ok(true)
+        } else if res == WAIT_TIMEOUT {
+            Ok(false)
+        } else {
+            Err(format!("WaitForSingleObject failed with code 0x{:08x}", res.0))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ProcessExitWatcher {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+
+        // SAFETY: Closes the handle acquired in `Self::open` exactly once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct ProcessExitWatcher;
+
+#[cfg(not(target_os = "windows"))]
+impl ProcessExitWatcher {
+    fn open(_pid: u32) -> Result<Self, String> {
+        Err("watch_exit requires Windows".to_string())
+    }
+
+    fn has_exited(&self) -> Result<bool, String> {
+        Err("watch_exit requires Windows".to_string())
+    }
+}
+
 /// Goertzel single-frequency DFT magnitude for checking tone presence & isolation.
 fn tone_magnitude(samples: &[f32], sample_rate: u32, target_hz: f32) -> f32 {
     if samples.is_empty() {
@@ -201,6 +255,8 @@ fn main() {
             let deadline = wall_start + Duration::from_secs(seconds);
             let mut recorded: Vec<f32> = Vec::with_capacity(TARGET_SAMPLE_RATE as usize * seconds as usize);
             let mut chunks = 0usize;
+            let mut lagged_chunks = 0u64;
+            let mut closed_early = false;
 
             while Instant::now() < deadline {
                 match sub.try_recv() {
@@ -211,8 +267,21 @@ fn main() {
                     Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                        closed_early = true;
+                        eprintln!(
+                            "Warning: PCM broadcast channel closed early after {:.1}ms (expected {}s)",
+                            wall_start.elapsed().as_secs_f64() * 1000.0,
+                            seconds
+                        );
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        lagged_chunks += skipped;
+                        eprintln!(
+                            "Warning: PCM broadcast receiver lagged by {skipped} chunks (total lagged={lagged_chunks})"
+                        );
+                    }
                 }
             }
 
@@ -239,7 +308,7 @@ fn main() {
             let effective_sr = recorded.len() as f64 / (wall_ms / 1000.0);
 
             println!(
-                "Summary: chunks={chunks} samples={} effective_sr={effective_sr:.1}Hz rms={rms:.5} peak={peak:.5} level_events={} cpu_ms={cpu_ms:.1} wall_ms={wall_ms:.1} cpu_total={cpu_pct_total:.3}% (1-core={cpu_pct_single_core:.2}%)",
+                "Summary: chunks={chunks} lagged_chunks={lagged_chunks} closed_early={closed_early} samples={} effective_sr={effective_sr:.1}Hz rms={rms:.5} peak={peak:.5} level_events={} cpu_ms={cpu_ms:.1} wall_ms={wall_ms:.1} cpu_total={cpu_pct_total:.3}% (1-core={cpu_pct_single_core:.2}%)",
                 recorded.len(),
                 sink.level_events.load(Ordering::Relaxed)
             );
@@ -257,6 +326,13 @@ fn main() {
                 write_wav(&path, &recorded).expect("write_wav failed");
                 println!("Saved WAV: {}", path.display());
             }
+
+            if lagged_chunks > 0 || closed_early {
+                eprintln!(
+                    "FAILED: incomplete capture (lagged_chunks={lagged_chunks}, closed_early={closed_early})"
+                );
+                std::process::exit(1);
+            }
         }
         "watch_exit" => {
             let pid: u32 = arg_value(&args, "--pid")
@@ -265,6 +341,14 @@ fn main() {
             let wait_secs: u64 = arg_value(&args, "--wait")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(10);
+
+            let watcher = match ProcessExitWatcher::open(pid) {
+                Ok(w) => w,
+                Err(err) => {
+                    eprintln!("FAILED: unable to monitor target PID {pid}: {err}");
+                    std::process::exit(1);
+                }
+            };
 
             let status = capture
                 .start_capture(
@@ -278,10 +362,41 @@ fn main() {
             println!("Watching PID {pid}: {status:?}");
 
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(wait_secs) {
-                if !capture.status().running {
+            let mut exited_at: Option<Instant> = None;
+            loop {
+                let exited = match watcher.has_exited() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = capture.stop_capture();
+                        eprintln!("FAILED: process wait check failed for PID {pid}: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                if exited && exited_at.is_none() {
+                    exited_at = Some(Instant::now());
                     println!(
-                        "Auto-stopped after {:.0}ms; status={:?}",
+                        "Target PID {pid} exited after {:.0}ms; waiting up to {wait_secs}s for capture auto-stop",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+
+                if !capture.status().running {
+                    // Re-check process exit to avoid a false failure if PID exited right before this read.
+                    let exited_now = exited_at.is_some()
+                        || watcher.has_exited().unwrap_or(false);
+                    if !exited_now {
+                        eprintln!(
+                            "FAILED: capture stopped unexpectedly while target PID {pid} is still alive; status={:?}",
+                            capture.status()
+                        );
+                        std::process::exit(1);
+                    }
+                    let after_exit_ms = exited_at
+                        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                        .unwrap_or(0.0);
+                    println!(
+                        "Auto-stopped {:.0}ms after PID {pid} exit (total {:.0}ms); status={:?}",
+                        after_exit_ms,
                         start.elapsed().as_secs_f64() * 1000.0,
                         capture.status()
                     );
@@ -289,9 +404,19 @@ fn main() {
                     println!("Total status events emitted: {}", events.len());
                     return;
                 }
+
+                if let Some(exit_instant) = exited_at {
+                    if exit_instant.elapsed() >= Duration::from_secs(wait_secs) {
+                        let _ = capture.stop_capture();
+                        eprintln!(
+                            "FAILED: capture did not auto-stop within {wait_secs}s after target PID {pid} exited"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+
                 thread::sleep(Duration::from_millis(25));
             }
-            panic!("Capture did not auto-stop within {wait_secs}s after target process exit");
         }
         "stress" => {
             let rounds: usize = arg_value(&args, "--rounds")

@@ -148,9 +148,64 @@ def extract_kty_glosses(glossary_items: list[Any]) -> list[str]:
     return deduped
 
 
-def load_kty_zh_map(kty_zip: Path) -> tuple[dict[str, tuple[str, list[str]]], str]:
-    """Load term -> (reading, zh_glosses) map from kty-ja-zh.zip."""
-    zh_map: dict[str, tuple[str, list[str]]] = {}
+def to_hiragana(text: str) -> str:
+    """Normalize Katakana characters to Hiragana for reading matching."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            out.append(chr(code - 0x60))
+        elif ch == "ヽ":
+            out.append("ゝ")
+        elif ch == "ヾ":
+            out.append("ゞ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def is_kana_only(text: str) -> bool:
+    if not text:
+        return False
+    for ch in text:
+        code = ord(ch)
+        if not (
+            0x3041 <= code <= 0x309F
+            or 0x30A0 <= code <= 0x30FF
+            or ch in {"ー", "・"}
+        ):
+            return False
+    return True
+
+
+def kana_applies_to_kanji(kana_obj: dict[str, Any], kanji_text: str) -> bool:
+    applies = kana_obj.get("appliesToKanji")
+    if applies is None:
+        return True
+    if not applies:
+        return False
+    return "*" in applies or kanji_text in applies
+
+
+def select_reading_for_kanji(
+    kanji_text: str,
+    kana_list: list[dict[str, Any]],
+) -> str | None:
+    matching = [k for k in kana_list if kana_applies_to_kanji(k, kanji_text)]
+    if not matching:
+        return None
+    for k in matching:
+        if k.get("common"):
+            return str(k["text"])
+    return str(matching[0]["text"])
+
+
+KtyZhIndex = dict[str, dict[str, tuple[str, list[str]]]]
+
+
+def load_kty_zh_map(kty_zip: Path) -> tuple[KtyZhIndex, str]:
+    """Load expr -> {normalized_reading: (raw_reading, zh_glosses)} from kty-ja-zh.zip."""
+    zh_index: KtyZhIndex = {}
     revision = "unknown"
 
     with zipfile.ZipFile(kty_zip, "r") as zf:
@@ -174,23 +229,52 @@ def load_kty_zh_map(kty_zip: Path) -> tuple[dict[str, tuple[str, list[str]]], st
                 glosses = extract_kty_glosses(row[5] if isinstance(row[5], list) else [])
                 if not glosses:
                     continue
-                prev = zh_map.get(expr)
+
+                if reading:
+                    norm_reading = to_hiragana(reading)
+                elif is_kana_only(expr):
+                    norm_reading = to_hiragana(expr)
+                else:
+                    norm_reading = ""
+
+                readings_map = zh_index.setdefault(expr, {})
+                prev = readings_map.get(norm_reading)
                 if prev is None:
-                    zh_map[expr] = (reading, glosses)
+                    readings_map[norm_reading] = (reading, glosses)
                 else:
                     prev_reading, prev_glosses = prev
                     merged = list(prev_glosses)
                     for g in glosses:
                         if g not in merged and len(merged) < 5:
                             merged.append(g)
-                    zh_map[expr] = (prev_reading or reading, merged)
+                    readings_map[norm_reading] = (prev_reading or reading, merged)
 
-    return zh_map, revision
+    return zh_index, revision
+
+
+def lookup_kty_zh(zh_index: KtyZhIndex, expr: str, reading: str) -> list[str]:
+    """Resolve Chinese glosses prioritizing exact (expr, reading) match, falling back to
+    expression-only lookup strictly when the reading bucket is unambiguous."""
+    readings_map = zh_index.get(expr)
+    if not readings_map:
+        return []
+
+    target_norm = to_hiragana(reading) if reading else ""
+    if target_norm and target_norm in readings_map:
+        return readings_map[target_norm][1]
+
+    if "" in readings_map and len(readings_map) == 1:
+        return readings_map[""][1]
+
+    if not target_norm and len(readings_map) == 1:
+        return next(iter(readings_map.values()))[1]
+
+    return []
 
 
 def build_builtin_entries(
     jmdict_zip: Path,
-    zh_map: dict[str, tuple[str, list[str]]],
+    zh_index: KtyZhIndex,
 ) -> tuple[list[list[Any]], dict[str, Any]]:
     with zipfile.ZipFile(jmdict_zip, "r") as zf:
         json_name = next(n for n in zf.namelist() if n.endswith(".json"))
@@ -198,7 +282,7 @@ def build_builtin_entries(
 
     words = jmdict.get("words", [])
     entries: list[list[Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_keys: set[tuple[int, str, str]] = set()
     zh_matched_words = 0
 
     for word in words:
@@ -236,61 +320,79 @@ def build_builtin_entries(
         if not en_glosses:
             continue
 
-        common_kana = [k["text"] for k in kana_list if k.get("common")]
-        primary_reading = common_kana[0] if common_kana else kana_list[0]["text"]
-        common_kanji = [k["text"] for k in kanji_list if k.get("common")]
-        fallback_kanji = [k["text"] for k in kanji_list[:1]]
-
-        # Resolve Chinese glosses from kty-ja-zh by preferred expression or kana reading
-        zh_glosses: list[str] = []
-        lookup_keys = common_kanji + ([primary_reading] if usually_kana or not common_kanji else []) + fallback_kanji
-        for key in lookup_keys:
-            if key in zh_map:
-                zh_glosses = zh_map[key][1]
-                break
-        if not zh_glosses and primary_reading in zh_map and (usually_kana or not common_kanji):
-            zh_glosses = zh_map[primary_reading][1]
-
-        if zh_glosses:
-            zh_matched_words += 1
-            glosses = zh_glosses[:4] + [f"[EN] {g}" for g in en_glosses[:2]]
-        else:
-            glosses = en_glosses[:5]
-
+        common_kana_objs = [k for k in kana_list if k.get("common")]
+        primary_reading = str(
+            common_kana_objs[0]["text"] if common_kana_objs else kana_list[0]["text"]
+        )
+        common_kanji = [str(k["text"]) for k in kanji_list if k.get("common")]
+        fallback_kanji = [str(k["text"]) for k in kanji_list[:1]]
         tag_str = " ".join(pos_tags)
 
-        # Determine indexable (expression, reading, score) variants
+        # Determine valid (expression, reading, score) variants honoring JMdict appliesToKanji
         variants: list[tuple[str, str, int]] = []
         if common_kanji:
             for idx, k_text in enumerate(common_kanji[:2]):
-                score = 100 if (idx == 0 and not usually_kana) else 80
-                variants.append((k_text, primary_reading, score))
+                matched_reading = select_reading_for_kanji(k_text, kana_list)
+                if matched_reading:
+                    score = 100 if (idx == 0 and not usually_kana) else 80
+                    variants.append((k_text, matched_reading, score))
             if usually_kana:
                 variants.append((primary_reading, primary_reading, 110))
         else:
             variants.append((primary_reading, primary_reading, 100))
             if fallback_kanji:
-                variants.append((fallback_kanji[0], primary_reading, 65))
+                matched_reading = select_reading_for_kanji(fallback_kanji[0], kana_list)
+                if matched_reading:
+                    variants.append((fallback_kanji[0], matched_reading, 65))
 
-        for extra_kana in common_kana[1:2]:
+        for extra_kana_obj in common_kana_objs[1:2]:
+            extra_kana = str(extra_kana_obj["text"])
             variants.append((extra_kana, extra_kana, 70))
+            if common_kanji and kana_applies_to_kanji(extra_kana_obj, common_kanji[0]):
+                variants.append((common_kanji[0], extra_kana, 75))
 
+        if not variants:
+            variants.append((primary_reading, primary_reading, 100))
+
+        kana_by_text = {str(k["text"]): k for k in kana_list}
+        word_matched_zh = False
         for expr, reading, score in variants:
-            pair = (expr, reading)
-            if pair in seen_pairs:
+            key = (seq, expr, reading)
+            if key in seen_keys:
                 continue
-            seen_pairs.add(pair)
+            seen_keys.add(key)
+
+            zh_glosses = lookup_kty_zh(zh_index, expr, reading)
+            if not zh_glosses and expr == reading:
+                kana_obj = kana_by_text.get(reading)
+                for k_text in common_kanji + fallback_kanji:
+                    if kana_obj is None or kana_applies_to_kanji(kana_obj, k_text):
+                        zh_glosses = lookup_kty_zh(zh_index, k_text, reading)
+                        if zh_glosses:
+                            break
+            if not zh_glosses and (usually_kana or not common_kanji):
+                zh_glosses = lookup_kty_zh(zh_index, reading, reading)
+
+            if zh_glosses:
+                word_matched_zh = True
+                glosses = zh_glosses[:4] + [f"[EN] {g}" for g in en_glosses[:2]]
+            else:
+                glosses = en_glosses[:5]
+
             entries.append([expr, reading, tag_str, score, glosses, seq])
 
+        if word_matched_zh:
+            zh_matched_words += 1
+
     # Add curated live/daily Japanese terms from Wiktionary ja-zh if absent from JMdict common
+    existing_exprs = {e[0] for e in entries}
     extra_seq = 9_900_000
     for term in EXTRA_LIVE_TERMS:
-        if term in zh_map:
-            reading, zh_glosses = zh_map[term]
-            pair = (term, reading)
-            if not any(e[0] == term for e in entries):
-                extra_seq += 1
-                entries.append([term, reading, "n", 95, zh_glosses[:4], extra_seq])
+        if term in existing_exprs or term not in zh_index:
+            continue
+        for raw_reading, zh_glosses in zh_index[term].values():
+            extra_seq += 1
+            entries.append([term, raw_reading, "n", 95, zh_glosses[:4], extra_seq])
 
     meta = {
         "jmdict_version": jmdict.get("version", "unknown"),

@@ -416,6 +416,7 @@ impl OverlayManager {
 
         self.wake.notify_one();
         let _ = app.emit("overlay:visibility", visible);
+        crate::tray::refresh_tray_menu(app);
         Ok(visible)
     }
 
@@ -478,6 +479,7 @@ impl OverlayManager {
             self.persist_latest_locked_if_current(seq);
         }
 
+        crate::tray::refresh_tray_menu(app);
         Ok(locked)
     }
 
@@ -493,6 +495,7 @@ impl OverlayManager {
             (next, seq)
         };
 
+        crate::tray::refresh_tray_menu(app);
         let config = self.config.clone();
         let inner = Arc::clone(&self.inner);
         let lock_persist_lock = Arc::clone(&self.lock_persist_lock);

@@ -516,7 +516,7 @@ pub fn run() {
                         .and_then(|s| s.config.get().ok())
                         .map(|c| c.minimize_to_tray)
                         .unwrap_or(true);
-                    if minimize_to_tray {
+                    if minimize_to_tray && window.app_handle().tray_by_id(tray::TRAY_ID).is_some() {
                         info!("Main window hidden to system tray");
                         tray::hide_main_window_to_tray(window.app_handle());
                     } else {
@@ -648,6 +648,14 @@ pub fn run() {
             commands::dialog_pick_open_file,
             commands::dialog_pick_save_file,
         ])
-        .run(context)
-        .expect("error while running KotobaLive");
+        .build(context)
+        .expect("error while building KotobaLive")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if !tray::is_shutdown_completed() {
+                    api.prevent_exit();
+                    tray::graceful_shutdown_and_exit_with_code(app.clone(), code.unwrap_or(0));
+                }
+            }
+        });
 }

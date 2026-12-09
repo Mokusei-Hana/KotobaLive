@@ -142,7 +142,7 @@ jobs:
             "INCLUDE", "LIB", "LIBPATH",
             "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkBinPath", "WindowsSdkVerBinPath",
             "UniversalCRTSdkDir", "UCRTVersion",
-            "VCToolsInstallDir", "VCToolsVersion", "VCINSTALLDIR", "VSINSTALLDIR"
+            "VCToolsInstallDir", "VCToolsVersion", "VCToolsRedistDir", "VCINSTALLDIR", "VSINSTALLDIR"
           )
           $msvcEnv = @{}
           foreach ($line in $envDump) {
@@ -268,7 +268,12 @@ jobs:
           $ErrorActionPreference = "Stop"
           pnpm run typecheck
           if ("${{ matrix.variant }}" -eq "cpu") {
-            cargo test --manifest-path src-tauri/Cargo.toml
+            Push-Location src-tauri
+            try {
+              cargo test
+            } finally {
+              Pop-Location
+            }
           }
 
       - name: Stage CUDA runtime DLLs for NSIS & Portable packaging (CUDA variant only)
@@ -343,19 +348,27 @@ jobs:
           $renamedSetup = Join-Path $distOut "KotobaLive_${version}_x64-${suffix}-setup.exe"
           Copy-Item -Path $nsisExe.FullName -Destination $renamedSetup -Force
 
-          # Verify CUDA runtime DLLs are bundled inside the NSIS installer
+          # Verify VC++ CRT runtime DLLs, licenses, and (for CUDA) CUDA runtime DLLs are bundled inside the NSIS installer
           $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue)?.Source
           if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
             $sevenZip = "C:\Program Files\7-Zip\7z.exe"
           }
-          if ($variant -eq "cuda" -and $sevenZip) {
+          $requiredVcDlls = @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+          if ($sevenZip) {
             $listing = & $sevenZip l $renamedSetup | Out-String
-            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
-              if ($listing -notmatch [regex]::Escape($dll)) {
-                throw "CUDA runtime DLL '$dll' was not found inside NSIS installer $renamedSetup"
+            foreach ($file in ($requiredVcDlls + @("LICENSE", "BUILTIN_DICT_LICENSE.md"))) {
+              if ($listing -notmatch [regex]::Escape($file)) {
+                throw "Required bundled file '$file' was not found inside NSIS installer $renamedSetup"
               }
             }
-            Write-Host "Verified all 3 CUDA runtime DLLs are embedded inside $renamedSetup"
+            if ($variant -eq "cuda") {
+              foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+                if ($listing -notmatch [regex]::Escape($dll)) {
+                  throw "CUDA runtime DLL '$dll' was not found inside NSIS installer $renamedSetup"
+                }
+              }
+            }
+            Write-Host "Verified VC++ CRT runtime DLLs, license files, and variant DLLs are embedded inside $renamedSetup"
           }
 
           # 2. Assemble Portable edition archive
@@ -368,6 +381,19 @@ jobs:
           # Copy any runtime DLLs generated alongside the executable
           Get-ChildItem -Path $releaseDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item -Path $_.FullName -Destination $portableStage -Force
+          }
+
+          # Ensure staged MSVC C++ runtime DLLs are explicitly bundled in the portable root
+          $vcStageDir = "src-tauri\vc-runtime"
+          if (Test-Path $vcStageDir) {
+            Get-ChildItem -Path $vcStageDir -Filter "*.dll" -File | ForEach-Object {
+              Copy-Item -Path $_.FullName -Destination (Join-Path $portableStage $_.Name) -Force
+            }
+          }
+          foreach ($dll in $requiredVcDlls) {
+            if (-not (Test-Path (Join-Path $portableStage $dll))) {
+              throw "Required VC++ runtime DLL missing from portable stage directory: $dll"
+            }
           }
 
           # Ensure required CUDA runtime DLLs are explicitly bundled in the CUDA portable root
@@ -390,6 +416,11 @@ jobs:
               Copy-Item -Path $doc -Destination $portableStage -Force
             }
           }
+          $dictLicense = "src-tauri\resources\BUILTIN_DICT_LICENSE.md"
+          if (-not (Test-Path $dictLicense)) {
+            throw "Bundled dictionary license file missing: $dictLicense"
+          }
+          Copy-Item -Path $dictLicense -Destination (Join-Path $portableStage "BUILTIN_DICT_LICENSE.md") -Force
 
           # Create empty portable marker file so KotobaLive stores all data & WebView2 inside ./data/
           New-Item -ItemType File -Force -Path (Join-Path $portableStage "portable") | Out-Null

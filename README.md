@@ -165,7 +165,9 @@ KotobaLive stands on the shoulders of outstanding open-source projects:
 - [Silero VAD](https://github.com/snakers4/silero-vad) — fast CPU voice activity detection
 - [lindera](https://github.com/lindera/lindera) — pure-Rust Japanese morphological analyzer (IPADIC)
 - [rs-fsrs](https://github.com/open-spaced-repetition/rs-fsrs) — Free Spaced Repetition Scheduler in Rust
-- [Yomitan](https://github.com/themoeway/yomitan), [AnkiConnect](https://foosoft.net/projects/anki-connect/), & [JMdict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) — Japanese dictionary & spaced-repetition ecosystem
+- [Yomitan](https://github.com/themoeway/yomitan) & [AnkiConnect](https://foosoft.net/projects/anki-connect/) — Japanese dictionary & spaced-repetition ecosystem
+- [JMdict (EDRDG)](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) (via [scriptin/jmdict-simplified](https://github.com/scriptin/jmdict-simplified)) & [Wiktionary](https://www.wiktionary.org/) / [Kaikki.org](https://kaikki.org/) (via [yomidevs/wiktionary-to-yomitan](https://github.com/yomidevs/wiktionary-to-yomitan)) — upstream Japanese-English/Chinese dictionary datasets
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
-Licensed under the [MIT License](LICENSE).
+KotobaLive source code is licensed under the [MIT License](LICENSE).
+The bundled offline dictionary dataset (`src-tauri/resources/builtin_dict.jsonl.gz`) is derived from EDRDG JMdict and Wiktionary (`kty-ja-zh`) and is distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) — see [BUILTIN_DICT_LICENSE.md](src-tauri/resources/BUILTIN_DICT_LICENSE.md) for full attribution and modification details.

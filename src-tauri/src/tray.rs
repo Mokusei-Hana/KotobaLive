@@ -1,10 +1,12 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
 const TRAY_ICON_MASTER_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
@@ -21,13 +23,29 @@ const MENU_TOGGLE_LOCK: &str = "tray_toggle_lock";
 const MENU_QUIT: &str = "tray_quit";
 const MENU_PRESET_PREFIX: &str = "tray_preset:";
 
-static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+const SHUTDOWN_IDLE: u8 = 0;
+const SHUTDOWN_IN_PROGRESS: u8 = 1;
+const SHUTDOWN_COMPLETED: u8 = 2;
+
+static SHUTDOWN_STATE: AtomicU8 = AtomicU8::new(SHUTDOWN_IDLE);
+static TRAY_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static PRESET_SWITCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static PRESET_SWITCH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn preset_switch_lock() -> &'static AsyncMutex<()> {
+    PRESET_SWITCH_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+pub fn is_shutdown_completed() -> bool {
+    SHUTDOWN_STATE.load(Ordering::Acquire) == SHUTDOWN_COMPLETED
+}
 
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_tray_menu(app)?;
+    let snapshot = capture_tray_snapshot(app);
+    let menu = build_tray_menu_from_snapshot(app, &snapshot)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip(resolve_tray_tooltip(app))
+        .tooltip(tooltip_for_capture_state(snapshot.capture_running))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
             handle_tray_menu_event(app, event.id().as_ref());
@@ -242,15 +260,43 @@ fn downsample_rgba_lanczos2(
 }
 
 pub fn refresh_tray_menu(app: &AppHandle) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+    if SHUTDOWN_STATE.load(Ordering::Acquire) != SHUTDOWN_IDLE {
         return;
-    };
-    if let Ok(menu) = build_tray_menu(app) {
-        if let Err(err) = tray.set_menu(Some(menu)) {
-            warn!(error = %err, "Failed to update system tray menu");
-        }
     }
-    let _ = tray.set_tooltip(Some(resolve_tray_tooltip(app)));
+    if TRAY_REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app_handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        // Clear pending before reading state so any concurrent state mutation arriving
+        // during this main-thread update schedules one follow-up refresh pass.
+        TRAY_REFRESH_PENDING.store(false, Ordering::Release);
+        if SHUTDOWN_STATE.load(Ordering::Acquire) != SHUTDOWN_IDLE {
+            return;
+        }
+        let Some(tray) = app_handle.tray_by_id(TRAY_ID) else {
+            return;
+        };
+        let snapshot = capture_tray_snapshot(&app_handle);
+        match build_tray_menu_from_snapshot(&app_handle, &snapshot) {
+            Ok(menu) => {
+                if let Err(err) = tray.set_menu(Some(menu)) {
+                    warn!(error = %err, "Failed to update system tray menu");
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to build system tray menu");
+            }
+        }
+        if let Err(err) =
+            tray.set_tooltip(Some(tooltip_for_capture_state(snapshot.capture_running)))
+        {
+            warn!(error = %err, "Failed to update system tray tooltip");
+        }
+    }) {
+        TRAY_REFRESH_PENDING.store(false, Ordering::Release);
+        warn!(error = %err, "Failed to dispatch tray menu refresh onto main thread");
+    }
 }
 
 pub fn show_and_focus_main_window(app: &AppHandle) {
@@ -269,14 +315,74 @@ pub fn hide_main_window_to_tray(app: &AppHandle) {
     }
 }
 
+/// Shared ordered teardown for live audio capture, ASR drain, and in-flight translation flush:
+/// `stop_capture` -> `asr.stop` -> `drain_in_flight` -> `cancel_all` -> `clear_context`.
+async fn stop_capture_pipeline(state: &AppState) {
+    // 1. Stop audio capture first so no new PCM frames enter ASR during drain.
+    let audio = state.audio.clone();
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || audio.stop_capture()),
+    )
+    .await
+    {
+        Ok(Ok(Ok(_))) => {}
+        Ok(Ok(Err(err))) => {
+            warn!(error = %err, "Failed to stop audio capture");
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, "Audio stop_capture task panicked");
+        }
+        Err(_) => {
+            warn!("Timed out stopping audio capture");
+        }
+    }
+
+    // 2. Drain ASR trailing Final utterances and ensure active recording session is closed.
+    match tokio::time::timeout(Duration::from_secs(4), state.asr.stop()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "ASR stop returned error; ending active session record"
+            );
+            state.storage.end_live_session_if_any();
+        }
+        Err(_) => {
+            warn!("Timed out stopping ASR; ending active session record");
+            state.storage.end_live_session_if_any();
+        }
+    }
+
+    // 3. Give in-flight trailing Final translations a bounded window to commit before cancelling.
+    let _ = state
+        .translation
+        .drain_in_flight(Duration::from_millis(2500))
+        .await;
+    state.translation.cancel_all();
+    state.translation.clear_context();
+}
+
 /// Gracefully shuts down all active pipelines (overlay 30Hz loop, translation SSE,
 /// AI explain, ASR, WASAPI capture, SQLite/audio cache writer) on a background task
 /// and exits the process without stalling the Windows UI message loop.
 pub fn graceful_shutdown_and_exit(app: AppHandle) {
-    if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+    graceful_shutdown_and_exit_with_code(app, 0);
+}
+
+pub fn graceful_shutdown_and_exit_with_code(app: AppHandle, exit_code: i32) {
+    if SHUTDOWN_STATE
+        .compare_exchange(
+            SHUTDOWN_IDLE,
+            SHUTDOWN_IN_PROGRESS,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return;
     }
-    info!("Initiating graceful shutdown");
+    info!(exit_code, "Initiating graceful shutdown");
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }
@@ -291,61 +397,29 @@ pub fn graceful_shutdown_and_exit(app: AppHandle) {
         if let Some(state) = app.try_state::<AppState>() {
             state.overlay.shutdown();
             state.dictionary.shutdown();
+            stop_capture_pipeline(&state).await;
 
-            // 1. Stop audio capture first so no new PCM frames enter ASR during drain.
-            let audio = state.audio.clone();
-            if tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || {
-                    let _ = audio.stop_capture();
-                }),
-            )
-            .await
-            .is_err()
-            {
-                warn!("Timed out stopping audio capture during graceful shutdown");
-            }
-
-            // 2. Drain ASR trailing Final utterances and close the active recording session.
-            if tokio::time::timeout(Duration::from_secs(4), state.asr.stop())
-                .await
-                .is_err()
-            {
-                warn!("Timed out stopping ASR during graceful shutdown; ending active session record");
-                state.storage.end_live_session_if_any();
-            }
-
-            // 3. Give in-flight trailing Final translations a bounded window to commit before cancelling.
-            let _ = state
-                .translation
-                .drain_in_flight(Duration::from_millis(2500))
-                .await;
-            state.translation.cancel_all();
-            state.translation.clear_context();
-
-            // 4. Flush all queued utterances, translations, and session-end updates before exiting.
+            // Flush all queued utterances, translations, and session-end updates before exiting.
             let storage = state.storage.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 storage.shutdown();
             })
             .await;
         }
-        app.exit(0);
+        SHUTDOWN_STATE.store(SHUTDOWN_COMPLETED, Ordering::Release);
+        app.exit(exit_code);
     });
 }
 
-fn resolve_tray_tooltip(app: &AppHandle) -> String {
-    let running = app
-        .try_state::<AppState>()
-        .is_some_and(|s| s.audio.status().running);
-    if running {
-        "KotobaLive · 实时字幕运行中".to_string()
-    } else {
-        "KotobaLive · AI 实时字幕".to_string()
-    }
+struct TrayStateSnapshot {
+    main_visible: bool,
+    capture_running: bool,
+    overlay_visible: bool,
+    overlay_locked: bool,
+    cfg: AppConfig,
 }
 
-fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+fn capture_tray_snapshot(app: &AppHandle) -> TrayStateSnapshot {
     let main_visible = app
         .get_webview_window("main")
         .and_then(|w| w.is_visible().ok())
@@ -360,9 +434,30 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             (false, false, false, AppConfig::default())
         };
 
+    TrayStateSnapshot {
+        main_visible,
+        capture_running,
+        overlay_visible,
+        overlay_locked,
+        cfg,
+    }
+}
+
+fn tooltip_for_capture_state(running: bool) -> &'static str {
+    if running {
+        "KotobaLive · 实时字幕运行中"
+    } else {
+        "KotobaLive · AI 实时字幕"
+    }
+}
+
+fn build_tray_menu_from_snapshot(
+    app: &AppHandle,
+    snapshot: &TrayStateSnapshot,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let toggle_main_item = MenuItemBuilder::with_id(
         MENU_TOGGLE_MAIN,
-        if main_visible {
+        if snapshot.main_visible {
             "隐藏主控台"
         } else {
             "显示主控台"
@@ -372,7 +467,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     let toggle_capture_item = MenuItemBuilder::with_id(
         MENU_TOGGLE_CAPTURE,
-        if capture_running {
+        if snapshot.capture_running {
             "停止实时字幕"
         } else {
             "开始实时字幕"
@@ -381,12 +476,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     .build(app)?;
 
     let mut presets_submenu = SubmenuBuilder::new(app, "快速切换场景预设");
-    for preset in &cfg.scene_presets {
+    for preset in &snapshot.cfg.scene_presets {
         let item = CheckMenuItemBuilder::with_id(
             format!("{MENU_PRESET_PREFIX}{}", preset.id),
             &preset.name,
         )
-        .checked(preset.id == cfg.active_scene_preset_id)
+        .checked(preset.id == snapshot.cfg.active_scene_preset_id)
         .build(app)?;
         presets_submenu = presets_submenu.item(&item);
     }
@@ -394,12 +489,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     let toggle_overlay_item =
         CheckMenuItemBuilder::with_id(MENU_TOGGLE_OVERLAY, "显示悬浮字幕窗")
-            .checked(overlay_visible)
+            .checked(snapshot.overlay_visible)
             .build(app)?;
 
     let toggle_lock_item =
         CheckMenuItemBuilder::with_id(MENU_TOGGLE_LOCK, "锁定悬浮窗穿透")
-            .checked(overlay_locked)
+            .checked(snapshot.overlay_locked)
             .build(app)?;
 
     let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "退出 KotobaLive").build(app)?;
@@ -435,24 +530,18 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 .try_state::<AppState>()
                 .is_some_and(|s| s.audio.status().running);
             if is_running {
-                // Stop directly in Rust so stopping works immediately even if the hidden WebView is throttled.
+                // Stop directly in Rust using the same ordered drain sequence as graceful shutdown
+                // so stopping works immediately even if the hidden WebView is throttled.
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(state) = app_handle.try_state::<AppState>() {
-                        state.translation.cancel_all();
-                        state.translation.clear_context();
-                        let _ = state.asr.stop().await;
-                        let audio = state.audio.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = audio.stop_capture();
-                        })
-                        .await;
+                        stop_capture_pipeline(&state).await;
                     }
                     refresh_tray_menu(&app_handle);
                 });
             } else {
-                // Delegate start to workbench runtime which holds the selected audio target & fallback flow.
-                let _ = app.emit("shortcut:toggle-capture", ());
+                // Emit an idempotent start event so concurrent main-window start can never toggle off.
+                let _ = app.emit("tray:start-capture", ());
             }
         }
         MENU_TOGGLE_OVERLAY => {
@@ -461,7 +550,6 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                     warn!(error = %err, "Tray toggle_overlay failed");
                 }
             }
-            refresh_tray_menu(app);
         }
         MENU_TOGGLE_LOCK => {
             let app_handle = app.clone();
@@ -476,7 +564,6 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                     })
                     .await;
                 }
-                refresh_tray_menu(&app_handle);
             });
         }
         MENU_QUIT => {
@@ -491,7 +578,12 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
 }
 
 fn apply_scene_preset_from_tray(app: AppHandle, preset_id: String) {
+    let seq = PRESET_SWITCH_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     tauri::async_runtime::spawn(async move {
+        let _switch_guard = preset_switch_lock().lock().await;
+        if PRESET_SWITCH_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
@@ -534,10 +626,41 @@ fn apply_scene_preset_from_tray(app: AppHandle, preset_id: String) {
             }
         };
 
+        if PRESET_SWITCH_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+
         let glossary = state.glossary.clone();
         let profile_id = applied_preset.glossary_profile_id.clone();
-        let _ = tokio::task::spawn_blocking(move || glossary.set_active_profile(profile_id)).await;
+        match tokio::task::spawn_blocking(move || glossary.set_active_profile(profile_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    preset_id = %applied_preset.id,
+                    error = %err,
+                    "Failed to activate linked glossary profile from tray preset switch"
+                );
+                return;
+            }
+            Err(err) => {
+                warn!(
+                    preset_id = %applied_preset.id,
+                    error = %err,
+                    "Glossary activation task failed during tray preset switch"
+                );
+                return;
+            }
+        }
+
+        if PRESET_SWITCH_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+
         state.asr.refresh_glossary_prompt(&state.glossary).await;
+
+        if PRESET_SWITCH_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
 
         let _ = app.emit("tray:scene-preset-applied", &applied_preset.id);
         info!(preset_id = %applied_preset.id, name = %applied_preset.name, "Applied scene preset from system tray");

@@ -166,7 +166,9 @@ pnpm tauri build --features asr-cuda
 - [Silero VAD](https://github.com/snakers4/silero-vad) — 轻量高精度 CPU 语音端点检测
 - [lindera](https://github.com/lindera/lindera) — 纯 Rust 日语形态素解析器（IPADIC）
 - [rs-fsrs](https://github.com/open-spaced-repetition/rs-fsrs) — Rust 开源 FSRS 间隔重复算法库
-- [Yomitan](https://github.com/themoeway/yomitan)、[AnkiConnect](https://foosoft.net/projects/anki-connect/) 与 [JMdict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) — 日语词典与记忆曲线生态
+- [Yomitan](https://github.com/themoeway/yomitan) 与 [AnkiConnect](https://foosoft.net/projects/anki-connect/) — 日语词典与记忆曲线生态
+- [JMdict (EDRDG)](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project)（经由 [scriptin/jmdict-simplified](https://github.com/scriptin/jmdict-simplified)）与 [Wiktionary](https://www.wiktionary.org/) / [Kaikki.org](https://kaikki.org/)（经由 [yomidevs/wiktionary-to-yomitan](https://github.com/yomidevs/wiktionary-to-yomitan)）— 内置基础词库上游数据来源
 
 欢迎提交 Issue 与 Pull Request，贡献指南请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
-本项目基于 [MIT License](LICENSE) 开源发布。
+KotobaLive 源代码基于 [MIT License](LICENSE) 开源发布。
+内置离线词典数据（`src-tauri/resources/builtin_dict.jsonl.gz`）衍生自 EDRDG JMdict 与 Wiktionary（`kty-ja-zh`），依据 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 协议分发；完整署名与修改说明见 [BUILTIN_DICT_LICENSE.md](src-tauri/resources/BUILTIN_DICT_LICENSE.md)。

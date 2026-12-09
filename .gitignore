@@ -10,6 +10,9 @@ dist/
 # Rust / Tauri
 target/
 src-tauri/target/
+src-tauri/vc-runtime/
+src-tauri/cuda-runtime/
+src-tauri/tauri.cuda.conf.json
 
 # AI models & local databases
 *.bin

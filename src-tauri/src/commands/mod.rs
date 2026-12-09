@@ -817,7 +817,6 @@ pub async fn overlay_toggle_visibility(
         tauri::async_runtime::spawn_blocking(move || overlay.set_visibility(&app_for_task, visible))
             .await
             .map_err(|err| AppError::Internal(err.to_string()))??;
-    crate::tray::refresh_tray_menu(&app);
     Ok(actual)
 }
 
@@ -842,7 +841,6 @@ pub async fn overlay_set_locked(
         tauri::async_runtime::spawn_blocking(move || overlay.set_locked(&app_for_task, locked, true))
             .await
             .map_err(|err| AppError::Internal(err.to_string()))??;
-    crate::tray::refresh_tray_menu(&app);
     Ok(actual)
 }
 

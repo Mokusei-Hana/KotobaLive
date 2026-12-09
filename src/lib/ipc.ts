@@ -1128,6 +1128,8 @@ export const ipc = {
     }),
 
   systemOpenDataDir: () => invoke<void>("system_open_data_dir"),
+  onTrayStartCapture: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>("tray:start-capture", () => handler()),
   onTrayScenePresetApplied: (
     handler: (presetId: string) => void,
   ): Promise<UnlistenFn> =>

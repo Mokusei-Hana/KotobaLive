@@ -803,6 +803,21 @@ export function useWorkbenchRuntime({
       })
       .catch(() => () => {});
 
+    const unlistenTrayStart = ipc
+      .onTrayStartCapture(() => {
+        if (!disposed && !audioStatusRef.current.running) {
+          void startCapture();
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
     const unlistenTrayPreset = registerListener(
       ipc.onTrayScenePresetApplied,
       (presetId) => {
@@ -821,6 +836,9 @@ export function useWorkbenchRuntime({
             setPendingPresetAudioMode(null);
             setSourceKind(preferred);
           }
+        } else {
+          pendingPresetAudioModeRef.current = null;
+          setPendingPresetAudioMode(null);
         }
         void refreshGlossaryProfiles();
         if (preset) {
@@ -868,6 +886,7 @@ export function useWorkbenchRuntime({
       void unlistenSubtitle.then((fn) => fn());
       void unlistenTranslation.then((fn) => fn());
       void unlistenShortcutToggle.then((fn) => fn());
+      void unlistenTrayStart.then((fn) => fn());
       void unlistenTrayPreset.then((fn) => fn());
     };
   }, [
@@ -875,6 +894,7 @@ export function useWorkbenchRuntime({
     onNotice,
     refreshGlossaryProfiles,
     refreshInventory,
+    startCapture,
     stopAudioPlayback,
     toggleCapture,
   ]);
@@ -950,6 +970,9 @@ export function useWorkbenchRuntime({
           setPendingPresetAudioMode(null);
           setSourceKind(preferred);
         }
+      } else {
+        pendingPresetAudioModeRef.current = null;
+        setPendingPresetAudioMode(null);
       }
 
       if (isTauriRuntime()) {

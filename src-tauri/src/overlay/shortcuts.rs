@@ -282,13 +282,11 @@ pub fn handle_global_shortcut_event(app: &AppHandle, shortcut: &Shortcut, event:
             if let Err(err) = state.overlay.toggle_visibility(app) {
                 warn!(error = %err, "Global shortcut toggle_overlay failed");
             }
-            crate::tray::refresh_tray_menu(app);
         }
         ShortcutAction::ToggleClickThroughLock => {
             if let Err(err) = state.overlay.toggle_locked(app) {
                 warn!(error = %err, "Global shortcut toggle_click_through_lock failed");
             }
-            crate::tray::refresh_tray_menu(app);
         }
         ShortcutAction::ToggleCapture => {
             let _ = app.emit("shortcut:toggle-capture", ());

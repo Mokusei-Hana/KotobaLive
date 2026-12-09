@@ -54,6 +54,11 @@
     "longDescription": "KotobaLive 是一款面向 Windows 的开源 AI 实时语音识别、双语翻译与沉浸式语言学习桌面应用，支持单应用进程/整机/麦克风三源捕获、本地 Whisper 与云端 ASR、透明置顶智能穿透悬浮字幕、精准假名标注、离线词典点词查词与 FSRS 间隔重复学习。",
     "copyright": "Copyright © 2026 KotobaLive Contributors",
     "license": "MIT",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "resources/BUILTIN_DICT_LICENSE.md": "BUILTIN_DICT_LICENSE.md",
+      "vc-runtime/": ""
+    },
     "icon": [
       "icons/icon.ico",
       "icons/128x128@2x.png",

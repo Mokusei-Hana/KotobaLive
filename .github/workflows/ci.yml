@@ -75,7 +75,9 @@ jobs:
         run: pnpm run build
 
       - name: Rust compile check
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        working-directory: src-tauri
+        run: cargo check
 
       - name: Rust unit & integration tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        working-directory: src-tauri
+        run: cargo test
