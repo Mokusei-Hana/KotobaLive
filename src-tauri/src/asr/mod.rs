@@ -95,6 +95,9 @@ pub trait AsrProvider: Send + Sync {
     ) -> AppResult<()>;
     async fn stop(&mut self) -> AppResult<()>;
     async fn update_glossary_prompt(&mut self, prompt: String) -> AppResult<()>;
+    async fn update_glossary_keyterms(&mut self, keyterms: Vec<String>) -> AppResult<()> {
+        self.update_glossary_prompt(keyterms.join("\n")).await
+    }
 }
 
 /// Sink for forwarding ASR backend status, cloud connection status, model download progress,
@@ -107,6 +110,10 @@ pub trait AsrEventSink: Send + Sync + 'static {
         self.on_output(AsrOutputEvent::from(&output));
     }
     fn on_connection_status(&self, _status: AsrConnectionStatusEvent) {}
+    /// Invoked once when an ASR stream starts and before its output forwarder begins delivering utterances.
+    fn on_session_started(&self, _provider: &str, _started_at_ms: i64) {}
+    /// Invoked after the ASR stream's output channel has fully drained (idempotent on stop/disconnect).
+    fn on_session_drained(&self, _provider: &str) {}
 }
 
 #[derive(Default)]

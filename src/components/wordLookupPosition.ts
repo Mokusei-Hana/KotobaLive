@@ -52,10 +52,8 @@ export function computeWordLookupLayout(
   const maxHeightCap = input.maxHeightCap ?? DEFAULT_MAX_HEIGHT_CAP;
   const preferred = input.preferredPlacement ?? "top";
 
-  const width = Math.max(
-    280,
-    Math.min(input.popoverWidth, Math.max(280, input.viewportWidth - edgePadding * 2)),
-  );
+  const maxAvailableWidth = Math.max(120, input.viewportWidth - edgePadding * 2);
+  const width = Math.min(input.popoverWidth, maxAvailableWidth);
 
   const spaceAbove = Math.max(0, input.anchorRect.top - gap - edgePadding);
   const spaceBelow = Math.max(
@@ -64,10 +62,18 @@ export function computeWordLookupLayout(
   );
 
   const desiredHeight = Math.min(maxHeightCap, Math.max(220, input.popoverHeight));
+  const minUsableHeight = Math.min(minMaxHeight, 140);
 
   let placement: PopoverPlacement;
   if (input.forcedPlacement) {
-    placement = input.forcedPlacement;
+    const forcedSpace = input.forcedPlacement === "top" ? spaceAbove : spaceBelow;
+    const otherSpace = input.forcedPlacement === "top" ? spaceBelow : spaceAbove;
+    placement =
+      forcedSpace < minUsableHeight && otherSpace > forcedSpace
+        ? input.forcedPlacement === "top"
+          ? "bottom"
+          : "top"
+        : input.forcedPlacement;
   } else if (preferred === "top") {
     placement =
       spaceAbove >= Math.min(desiredHeight, 260) || spaceAbove >= spaceBelow
@@ -81,9 +87,13 @@ export function computeWordLookupLayout(
   }
 
   const availableVertical = placement === "top" ? spaceAbove : spaceBelow;
-  const maxHeight = Math.max(
-    96,
-    Math.min(maxHeightCap, availableVertical > 0 ? availableVertical : minMaxHeight),
+  const viewportCap = Math.max(48, input.viewportHeight - edgePadding * 2);
+  const maxHeight = Math.min(
+    maxHeightCap,
+    viewportCap,
+    availableVertical > 0
+      ? availableVertical
+      : Math.min(viewportCap, minUsableHeight),
   );
 
   const renderedHeight = Math.min(input.popoverHeight, maxHeight);

@@ -1,6 +1,8 @@
 export { AppShell, type AppShellProps } from "./AppShell";
 export {
   DEFAULT_DEVICE_OPTION,
+  getProcessOptionKey,
+  parseProcessOptionKey,
   useWorkbenchRuntime,
   type FallbackDialogState,
   type WorkbenchRuntime,

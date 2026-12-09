@@ -34,6 +34,7 @@ export interface VirtualizedSubtitleListProps {
     token: SubtitleToken;
     tokenIndex: number;
     anchorRect: DOMRect;
+    anchorEl: HTMLElement;
   }) => void;
   onTogglePlayClip: (utteranceId: string) => void;
 }
@@ -136,12 +137,36 @@ export function VirtualizedSubtitleList({
   const lastUtteranceIdRef = useRef<string | null>(
     items[items.length - 1]?.utterance_id ?? null,
   );
+  const prevContainerWidthRef = useRef(0);
+  const bottomRafRef = useRef<number | null>(null);
+  const scrollAnchorRef = useRef<{
+    utteranceId: string;
+    offsetWithinRow: number;
+  } | null>(null);
 
   // Drop cached heights when display mode / furigana changes so rows re-measure cleanly.
   useEffect(() => {
     measuredHeightsRef.current.clear();
     setMeasureVersion((v) => v + 1);
   }, [displayMode, showFurigana]);
+
+  // Prune evicted utterance IDs from measured height cache so long streams stay memory-bounded.
+  useEffect(() => {
+    const cache = measuredHeightsRef.current;
+    if (cache.size === 0) return;
+    if (items.length === 0) {
+      cache.clear();
+      return;
+    }
+    if (cache.size > items.length + 32) {
+      const liveIds = new Set(items.map((item) => item.utterance_id));
+      for (const id of cache.keys()) {
+        if (!liveIds.has(id)) {
+          cache.delete(id);
+        }
+      }
+    }
+  }, [items]);
 
   const handleMeasure = useCallback((utteranceId: string, height: number) => {
     const prev = measuredHeightsRef.current.get(utteranceId);
@@ -151,16 +176,25 @@ export function VirtualizedSubtitleList({
     }
   }, []);
 
-  // Track viewport container height.
+  // Track viewport container height AND width (width changes alter Japanese/Chinese text wrapping).
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const syncHeight = () => {
+    const syncSize = () => {
       setViewportHeight(Math.max(160, el.clientHeight));
+      const nextWidth = el.clientWidth;
+      if (
+        prevContainerWidthRef.current > 0 &&
+        Math.abs(nextWidth - prevContainerWidthRef.current) >= 2
+      ) {
+        measuredHeightsRef.current.clear();
+        setMeasureVersion((v) => v + 1);
+      }
+      prevContainerWidthRef.current = nextWidth;
     };
-    syncHeight();
+    syncSize();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(syncHeight);
+    const observer = new ResizeObserver(syncSize);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
@@ -185,6 +219,11 @@ export function VirtualizedSubtitleList({
     };
   }, [displayMode, items, measureVersion]);
 
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   // Compute visible slice [startIndex, endIndex].
   const { startIndex, endIndex, topSpacerHeight } = useMemo(() => {
     const count = items.length;
@@ -206,17 +245,45 @@ export function VirtualizedSubtitleList({
     };
   }, [items.length, layout.offsets, scrollTop, viewportHeight]);
 
+  // Preserve reading position when scrolled up and older rows are evicted or resized above viewport.
+  useLayoutEffect(() => {
+    if (isAtBottomRef.current) return;
+    const el = scrollRef.current;
+    const anchor = scrollAnchorRef.current;
+    if (!el || !anchor) return;
+    const idx = items.findIndex((item) => item.utterance_id === anchor.utteranceId);
+    if (idx < 0) return;
+    const rowTop = layout.offsets[idx] ?? 0;
+    const targetTop = Math.max(0, rowTop + anchor.offsetWithinRow);
+    if (Math.abs(el.scrollTop - targetTop) >= 1) {
+      el.scrollTop = targetTop;
+      setScrollTop(el.scrollTop);
+    }
+  }, [items, layout]);
+
+  // Clean up any scheduled bottom-stick rAF on unmount.
+  useEffect(() => {
+    return () => {
+      if (bottomRafRef.current !== null) {
+        window.cancelAnimationFrame(bottomRafRef.current);
+        bottomRafRef.current = null;
+      }
+    };
+  }, []);
+
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     setScrollTop(el.scrollTop);
     isAtBottomRef.current = true;
+    scrollAnchorRef.current = null;
     setIsAtBottom(true);
     setUnseenCount(0);
   }, []);
 
   // Smart auto-scroll when new utterances or streaming translations arrive.
+  // Uses a single-flight rAF so rapid high-frequency updates coalesce without starving scroll.
   const latestSignature = useMemo(() => {
     const last = items[items.length - 1];
     if (!last) return "empty";
@@ -235,14 +302,17 @@ export function VirtualizedSubtitleList({
     lastUtteranceIdRef.current = latestId;
 
     if (isAtBottomRef.current) {
-      const raf = window.requestAnimationFrame(() => {
-        const el = scrollRef.current;
-        if (el && isAtBottomRef.current) {
-          el.scrollTop = el.scrollHeight;
-          setScrollTop(el.scrollTop);
-        }
-      });
-      return () => window.cancelAnimationFrame(raf);
+      if (bottomRafRef.current === null) {
+        bottomRafRef.current = window.requestAnimationFrame(() => {
+          bottomRafRef.current = null;
+          const el = scrollRef.current;
+          if (el && isAtBottomRef.current) {
+            el.scrollTop = el.scrollHeight;
+            setScrollTop(el.scrollTop);
+          }
+        });
+      }
+      return;
     }
 
     if (addedCount > 0) {
@@ -262,7 +332,24 @@ export function VirtualizedSubtitleList({
       setIsAtBottom(nearBottom);
     }
     if (nearBottom) {
+      scrollAnchorRef.current = null;
       setUnseenCount(0);
+    } else {
+      const currentItems = itemsRef.current;
+      const currentOffsets = layoutRef.current.offsets;
+      if (currentItems.length > 0) {
+        const anchorIdx = Math.min(
+          currentItems.length - 1,
+          binarySearchStart(currentOffsets, nextTop),
+        );
+        const anchorItem = currentItems[anchorIdx];
+        if (anchorItem) {
+          scrollAnchorRef.current = {
+            utteranceId: anchorItem.utterance_id,
+            offsetWithinRow: nextTop - (currentOffsets[anchorIdx] ?? 0),
+          };
+        }
+      }
     }
   }, []);
 
@@ -297,6 +384,7 @@ export function VirtualizedSubtitleList({
         token: fullToken,
         tokenIndex,
         anchorRect: rect,
+        anchorEl: targetEl,
       });
     },
     [onTokenClick],
@@ -306,6 +394,7 @@ export function VirtualizedSubtitleList({
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
+        data-subtitle-scroll-container
         onScroll={handleScroll}
         className="kl-scroll-fade-top min-h-0 flex-1 overflow-y-auto px-5 pb-4 pt-5"
       >

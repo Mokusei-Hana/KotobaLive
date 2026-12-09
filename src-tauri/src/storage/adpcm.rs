@@ -299,14 +299,25 @@ pub fn decode_wav_to_pcm16(wav_bytes: &[u8]) -> AppResult<(u32, Vec<i16>)> {
                     "invalid IMA ADPCM block_align".to_string(),
                 ));
             }
+            let max_spb = (align - 4).saturating_mul(2).saturating_add(1);
             let spb = if samples_per_block > 0 {
-                samples_per_block as usize
+                let declared = samples_per_block as usize;
+                if declared > max_spb {
+                    return Err(AppError::InvalidInput(format!(
+                        "invalid IMA ADPCM samples_per_block {declared} exceeds block capacity {max_spb}"
+                    )));
+                }
+                declared
             } else {
-                (align - 4) * 2 + 1
+                max_spb
             };
 
             let block_count = data.len() / align;
-            let mut samples = Vec::with_capacity(block_count * spb);
+            let total_samples = block_count.checked_mul(spb).ok_or_else(|| {
+                AppError::InvalidInput("IMA ADPCM decoded sample count overflow".to_string())
+            })?;
+            let reserve = fact_samples.map_or(total_samples, |exact| exact.min(total_samples));
+            let mut samples = Vec::with_capacity(reserve);
 
             for block in data.chunks_exact(align) {
                 let mut predictor = i16::from_le_bytes([block[0], block[1]]) as i32;

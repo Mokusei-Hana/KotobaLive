@@ -174,17 +174,29 @@ pub fn millis_to_utc(ms: i64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// Returns the Unix timestamp (ms) for the earliest valid instant of the local calendar day
+/// containing `now_ms`, safely handling midnight DST spring-forward transitions.
+pub fn start_of_local_day_ms_for(now_ms: i64) -> i64 {
+    let local_now = millis_to_utc(now_ms).with_timezone(&Local);
+    let today = local_now.date_naive();
+
+    // Probe 00:00:00 first; if midnight does not exist due to a DST spring-forward gap,
+    // advance in 1-minute steps up to 3 hours to find the first valid local instant of `today`.
+    for minute_offset in 0..=180u32 {
+        let hour = minute_offset / 60;
+        let min = minute_offset % 60;
+        if let Some(naive) = today.and_hms_opt(hour, min, 0) {
+            if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
+                return dt.timestamp_millis();
+            }
+        }
+    }
+    now_ms
+}
+
 /// Returns the Unix timestamp (ms) for 00:00:00 of the current local day.
 pub fn start_of_local_day_ms() -> i64 {
-    let today = Local::now().date_naive();
-    let Some(naive_midnight) = today.and_hms_opt(0, 0, 0) else {
-        return 0;
-    };
-    Local
-        .from_local_datetime(&naive_midnight)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(0)
+    start_of_local_day_ms_for(Utc::now().timestamp_millis())
 }
 
 /// Formats a scheduled review interval into a concise Chinese button label.

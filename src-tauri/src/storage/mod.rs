@@ -22,8 +22,8 @@ pub use adpcm::{
     transcode_clip_to_pcm16_wav, CLIP_FILE_EXT, CLIP_SAMPLE_RATE,
 };
 pub use audio_cache::{
-    resolve_managed_audio_path, AudioCacheStats, SavedAudioClip, AUDIO_CACHE_PREFIX,
-    VOCAB_AUDIO_PREFIX,
+    resolve_managed_audio_path, AudioCacheStats, PromotedVocabClip, SavedAudioClip,
+    AUDIO_CACHE_PREFIX, VOCAB_AUDIO_PREFIX,
 };
 pub use exporter::{
     export_session_to_file, format_markdown, format_srt, format_srt_timestamp, ExportFormat,
@@ -37,7 +37,10 @@ pub use repository::{
 const WRITE_QUEUE_SOFT_CAP: usize = 512;
 
 enum WriteCommand {
-    BeginSession(NewSessionInput),
+    BeginSession {
+        input: NewSessionInput,
+        resolve_active_glossary: bool,
+    },
     EndSession {
         session_id: String,
         ended_at: i64,
@@ -50,7 +53,21 @@ enum WriteCommand {
         utterance_id: String,
         translation: String,
     },
-    EnforceQuota,
+    DeleteSession {
+        session_id: String,
+        reply: mpsc::Sender<AppResult<()>>,
+    },
+    PromoteClipToVocab {
+        utterance_id: String,
+        reply: mpsc::Sender<AppResult<Option<PromotedVocabClip>>>,
+    },
+    ClearAudioCache {
+        reply: mpsc::Sender<AppResult<u64>>,
+    },
+    EnforceQuota {
+        max_bytes_override: Option<u64>,
+        reply: Option<mpsc::Sender<AppResult<u64>>>,
+    },
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -58,6 +75,7 @@ enum WriteCommand {
 struct WriteQueueInner {
     items: VecDeque<WriteCommand>,
     closed: bool,
+    pending_auto_quota: bool,
 }
 
 struct WriteQueue {
@@ -71,43 +89,75 @@ impl WriteQueue {
             state: Mutex::new(WriteQueueInner {
                 items: VecDeque::with_capacity(64),
                 closed: false,
+                pending_auto_quota: false,
             }),
             ready: Condvar::new(),
         }
     }
 
     fn push(&self, cmd: WriteCommand) -> bool {
-        let Ok(mut guard) = self.state.lock() else {
-            return false;
+        let mut dropped_audio_pending = None;
+        let pushed = {
+            let Ok(mut guard) = self.state.lock() else {
+                return false;
+            };
+            if guard.closed {
+                return false;
+            }
+            if matches!(
+                cmd,
+                WriteCommand::EnforceQuota {
+                    max_bytes_override: None,
+                    reply: None
+                }
+            ) {
+                if guard.pending_auto_quota {
+                    return true;
+                }
+                guard.pending_auto_quota = true;
+            }
+            if matches!(cmd, WriteCommand::SaveFinalUtterance { .. })
+                && guard.items.len() >= WRITE_QUEUE_SOFT_CAP
+            {
+                dropped_audio_pending = Some(guard.items.len());
+                if let WriteCommand::SaveFinalUtterance { input, .. } = cmd {
+                    guard.items.push_back(WriteCommand::SaveFinalUtterance {
+                        input,
+                        audio_pcm_16k: None,
+                    });
+                    self.ready.notify_one();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                guard.items.push_back(cmd);
+                self.ready.notify_one();
+                true
+            }
         };
-        if guard.closed {
-            return false;
-        }
-        if matches!(cmd, WriteCommand::SaveFinalUtterance { .. })
-            && guard.items.len() >= WRITE_QUEUE_SOFT_CAP
-        {
+        if let Some(pending) = dropped_audio_pending {
             warn!(
-                pending = guard.items.len(),
+                pending,
                 "Storage write queue reached soft cap; dropping incoming utterance audio payload to protect real-time latency"
             );
-            if let WriteCommand::SaveFinalUtterance { input, .. } = cmd {
-                guard.items.push_back(WriteCommand::SaveFinalUtterance {
-                    input,
-                    audio_pcm_16k: None,
-                });
-                self.ready.notify_one();
-                return true;
-            }
         }
-        guard.items.push_back(cmd);
-        self.ready.notify_one();
-        true
+        pushed
     }
 
     fn pop(&self) -> Option<WriteCommand> {
         let mut guard = self.state.lock().ok()?;
         loop {
             if let Some(cmd) = guard.items.pop_front() {
+                if matches!(
+                    cmd,
+                    WriteCommand::EnforceQuota {
+                        max_bytes_override: None,
+                        reply: None
+                    }
+                ) {
+                    guard.pending_auto_quota = false;
+                }
                 return Some(cmd);
             }
             if guard.closed {
@@ -135,6 +185,7 @@ pub struct StorageService {
     paths: AppPaths,
     config: Arc<ConfigStore>,
     playback: PlaybackController,
+    live_session_id: Arc<Mutex<Option<String>>>,
     queue: Arc<WriteQueue>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -143,16 +194,24 @@ impl StorageService {
     pub fn new(db: Database, paths: AppPaths, config: Arc<ConfigStore>) -> AppResult<Self> {
         paths.ensure_dirs()?;
         let queue = Arc::new(WriteQueue::new());
+        let live_session_id = Arc::new(Mutex::new(None));
 
         let worker_queue = Arc::clone(&queue);
         let worker_db = db.clone();
         let worker_paths = paths.clone();
         let worker_config = Arc::clone(&config);
+        let worker_live_session = Arc::clone(&live_session_id);
 
         let handle = thread::Builder::new()
             .name("kotoba-storage-writer".to_string())
             .spawn(move || {
-                run_storage_writer_loop(worker_queue, worker_db, worker_paths, worker_config);
+                run_storage_writer_loop(
+                    worker_queue,
+                    worker_db,
+                    worker_paths,
+                    worker_config,
+                    worker_live_session,
+                );
             })
             .map_err(|err| AppError::Internal(format!("failed to spawn storage writer: {err}")))?;
 
@@ -161,14 +220,56 @@ impl StorageService {
             paths,
             config,
             playback: PlaybackController::new(),
+            live_session_id,
             queue,
             worker: Mutex::new(Some(handle)),
         })
     }
 
+    /// Marks the currently recording real-time session ID so `delete_session` cannot delete it
+    /// while utterances are still streaming in.
+    pub fn set_live_session(&self, session_id: Option<String>) {
+        if let Ok(mut guard) = self.live_session_id.lock() {
+            *guard = session_id;
+        }
+    }
+
+    /// Clears the active live session marker if it still matches `session_id`.
+    pub fn clear_live_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.live_session_id.lock() {
+            if guard.as_deref() == Some(session_id) {
+                *guard = None;
+            }
+        }
+    }
+
+    /// Ends any still-registered live session during forced/timed-out shutdown so `ended_at` is persisted.
+    pub fn end_live_session_if_any(&self) {
+        let active = self
+            .live_session_id
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(session_id) = active {
+            self.enqueue_end_session(session_id, now_unix_ms());
+        }
+    }
+
     /// Enqueues session creation without blocking the caller.
     pub fn enqueue_begin_session(&self, input: NewSessionInput) {
-        self.queue.push(WriteCommand::BeginSession(input));
+        self.queue.push(WriteCommand::BeginSession {
+            input,
+            resolve_active_glossary: false,
+        });
+    }
+
+    /// Enqueues session creation and resolves the currently active glossary profile on the
+    /// background writer thread when `input.glossary_profile_id` is `None`.
+    pub fn enqueue_begin_session_auto_glossary(&self, input: NewSessionInput) {
+        self.queue.push(WriteCommand::BeginSession {
+            input,
+            resolve_active_glossary: true,
+        });
     }
 
     /// Enqueues marking a session as ended and triggers quota enforcement in the background.
@@ -205,7 +306,10 @@ impl StorageService {
 
     /// Schedules asynchronous audio cache LRU quota enforcement (e.g. after `config_update`).
     pub fn enqueue_enforce_quota(&self) {
-        self.queue.push(WriteCommand::EnforceQuota);
+        self.queue.push(WriteCommand::EnforceQuota {
+            max_bytes_override: None,
+            reply: None,
+        });
     }
 
     /// Blocks until all previously enqueued write commands have been committed to SQLite and disk.
@@ -254,30 +358,52 @@ impl StorageService {
         repository::rename_session(&self.db, session_id, title)
     }
 
-    /// Deletes a session, cascades its utterances/FTS rows, and removes its temporary `audio_cache/` directory.
-    /// Never removes promoted permanent audio files under `vocab_audio/`.
+    /// Deletes a session on the serialized writer queue, cascading its utterances/FTS rows and
+    /// removing its temporary `audio_cache/` directory. Refuses to delete a currently recording
+    /// live session, and never removes promoted permanent audio files under `vocab_audio/`.
     pub fn delete_session(&self, session_id: &str) -> AppResult<()> {
-        self.flush();
         let _ = self.playback.stop();
-        let deleted = repository::delete_session(&self.db, session_id)?;
-        audio_cache::delete_session_audio_dir(&self.paths, session_id)?;
-        if !deleted {
-            return Err(AppError::NotFound(format!(
-                "session not found: {session_id}"
-            )));
+        let (tx, rx) = mpsc::channel();
+        if !self.queue.push(WriteCommand::DeleteSession {
+            session_id: session_id.to_string(),
+            reply: tx,
+        }) {
+            return Err(AppError::Internal(
+                "storage service is shutting down".to_string(),
+            ));
         }
-        Ok(())
+        rx.recv().map_err(|_| {
+            AppError::Internal("storage writer terminated before completing delete".to_string())
+        })?
     }
 
     /// Decodes an utterance's audio clip to PCM16 WAV and plays it natively on Windows via `PlaySoundW`.
     pub fn play_audio_clip(&self, utterance_id: &str) -> AppResult<()> {
-        self.flush();
-        let rel_path = self.resolve_utterance_audio_rel_path(utterance_id)?;
-        self.play_audio_file(&rel_path)
+        let req_seq = self.playback.begin_play_request();
+        let rel_path = match self.resolve_utterance_audio_rel_path(utterance_id) {
+            Ok(path) => path,
+            Err(AppError::NotFound(_)) => {
+                self.flush();
+                if !self.playback.is_request_current(req_seq) {
+                    return Ok(());
+                }
+                self.resolve_utterance_audio_rel_path(utterance_id)?
+            }
+            Err(err) => return Err(err),
+        };
+        self.play_audio_file_with_seq(req_seq, &rel_path)
     }
 
     /// Plays any managed audio clip under `audio_cache/` or `vocab_audio/` (reused by `T12` vocabulary playback).
     pub fn play_audio_file(&self, rel_path: &str) -> AppResult<()> {
+        let req_seq = self.playback.begin_play_request();
+        self.play_audio_file_with_seq(req_seq, rel_path)
+    }
+
+    fn play_audio_file_with_seq(&self, req_seq: u64, rel_path: &str) -> AppResult<()> {
+        if !self.playback.is_request_current(req_seq) {
+            return Ok(());
+        }
         let full_path = audio_cache::resolve_managed_audio_path(&self.paths, rel_path)?;
         if !full_path.exists() {
             return Err(AppError::NotFound(format!(
@@ -285,20 +411,29 @@ impl StorageService {
             )));
         }
         let raw_bytes = fs::read(&full_path)?;
+        if !self.playback.is_request_current(req_seq) {
+            return Ok(());
+        }
         let (_sample_rate, _duration_ms, pcm16_wav) = adpcm::transcode_clip_to_pcm16_wav(&raw_bytes)?;
         self.playback
-            .play_pcm16_wav(rel_path.to_string(), &pcm16_wav)
+            .play_pcm16_wav_if_current(req_seq, rel_path.to_string(), &pcm16_wav)
     }
 
-    /// Stops any active native audio clip playback.
+    /// Stops any active native audio clip playback and invalidates pending decode/play calls.
     pub fn stop_audio_clip(&self) -> AppResult<()> {
         self.playback.stop()
     }
 
     /// Decodes an utterance's audio clip and returns a WebAudio-compatible PCM16 WAV Base64 payload.
     pub fn read_audio_clip(&self, utterance_id: &str) -> AppResult<AudioClipData> {
-        self.flush();
-        let rel_path = self.resolve_utterance_audio_rel_path(utterance_id)?;
+        let rel_path = match self.resolve_utterance_audio_rel_path(utterance_id) {
+            Ok(path) => path,
+            Err(AppError::NotFound(_)) => {
+                self.flush();
+                self.resolve_utterance_audio_rel_path(utterance_id)?
+            }
+            Err(err) => return Err(err),
+        };
         let mut data = self.read_audio_file(&rel_path)?;
         data.clip_id = utterance_id.to_string();
         Ok(data)
@@ -325,10 +460,30 @@ impl StorageService {
     }
 
     /// Copies an utterance's audio clip into permanent `<app_data_dir>/vocab_audio/` storage
-    /// so LRU eviction, session deletion, and cache clearing will never delete it.
+    /// on the serialized writer queue so concurrent LRU eviction or cache clearing cannot race with it.
     pub fn promote_clip_to_vocab(&self, utterance_id: &str) -> AppResult<Option<String>> {
-        self.flush();
-        audio_cache::promote_clip_to_vocab(&self.db, &self.paths, utterance_id)
+        Ok(self
+            .promote_clip_to_vocab_detailed(utterance_id)?
+            .map(|clip| clip.relative_path))
+    }
+
+    /// Like `promote_clip_to_vocab`, returning whether the target permanent clip was newly created.
+    pub fn promote_clip_to_vocab_detailed(
+        &self,
+        utterance_id: &str,
+    ) -> AppResult<Option<PromotedVocabClip>> {
+        let (tx, rx) = mpsc::channel();
+        if !self.queue.push(WriteCommand::PromoteClipToVocab {
+            utterance_id: utterance_id.to_string(),
+            reply: tx,
+        }) {
+            return Err(AppError::Internal(
+                "storage service is shutting down".to_string(),
+            ));
+        }
+        rx.recv().map_err(|_| {
+            AppError::Internal("storage writer terminated before promoting clip".to_string())
+        })?
     }
 
     /// Deletes a permanent audio file inside `<app_data_dir>/vocab_audio/` (for `T12` vocab deletion).
@@ -371,21 +526,46 @@ impl StorageService {
     }
 
     pub fn clear_audio_cache(&self) -> AppResult<u64> {
-        self.flush();
         let _ = self.playback.stop();
-        audio_cache::clear_all_audio_cache(&self.db, &self.paths)
+        let (tx, rx) = mpsc::channel();
+        if !self.queue.push(WriteCommand::ClearAudioCache { reply: tx }) {
+            return Err(AppError::Internal(
+                "storage service is shutting down".to_string(),
+            ));
+        }
+        rx.recv().map_err(|_| {
+            AppError::Internal("storage writer terminated before clearing audio cache".to_string())
+        })?
     }
 
     pub fn enforce_audio_cache_quota_now(&self) -> AppResult<u64> {
-        self.flush();
-        let settings = self.current_storage_settings();
-        let max_bytes = settings.audio_cache_max_mb.saturating_mul(1024 * 1024);
-        audio_cache::enforce_audio_cache_quota(&self.db, &self.paths, max_bytes)
+        let (tx, rx) = mpsc::channel();
+        if !self.queue.push(WriteCommand::EnforceQuota {
+            max_bytes_override: None,
+            reply: Some(tx),
+        }) {
+            return Err(AppError::Internal(
+                "storage service is shutting down".to_string(),
+            ));
+        }
+        rx.recv().map_err(|_| {
+            AppError::Internal("storage writer terminated before enforcing quota".to_string())
+        })?
     }
 
     pub fn enforce_audio_cache_quota_bytes(&self, max_bytes: u64) -> AppResult<u64> {
-        self.flush();
-        audio_cache::enforce_audio_cache_quota(&self.db, &self.paths, max_bytes)
+        let (tx, rx) = mpsc::channel();
+        if !self.queue.push(WriteCommand::EnforceQuota {
+            max_bytes_override: Some(max_bytes),
+            reply: Some(tx),
+        }) {
+            return Err(AppError::Internal(
+                "storage service is shutting down".to_string(),
+            ));
+        }
+        rx.recv().map_err(|_| {
+            AppError::Internal("storage writer terminated before enforcing quota".to_string())
+        })?
     }
 
     fn current_storage_settings(&self) -> StorageSettings {
@@ -426,10 +606,19 @@ fn run_storage_writer_loop(
     db: Database,
     paths: AppPaths,
     config: Arc<ConfigStore>,
+    live_session_id: Arc<Mutex<Option<String>>>,
 ) {
+    let mut tracked_audio_bytes: Option<u64> = None;
+
     while let Some(cmd) = queue.pop() {
         match cmd {
-            WriteCommand::BeginSession(input) => {
+            WriteCommand::BeginSession {
+                mut input,
+                resolve_active_glossary,
+            } => {
+                if resolve_active_glossary && input.glossary_profile_id.is_none() {
+                    input.glossary_profile_id = resolve_active_glossary_profile_id(&db);
+                }
                 if let Err(err) = repository::create_session(&db, &input) {
                     warn!(session_id = %input.id, error = %err, "Failed to persist new session");
                 }
@@ -444,8 +633,17 @@ fn run_storage_writer_loop(
                 }
                 let settings = config.get().map(|c| c.storage).unwrap_or_default();
                 let max_bytes = settings.audio_cache_max_mb.saturating_mul(1024 * 1024);
-                if let Err(err) = audio_cache::enforce_audio_cache_quota(&db, &paths, max_bytes) {
-                    warn!(error = %err, "Failed to enforce audio cache quota on session end");
+                match audio_cache::enforce_audio_cache_quota_tracked(
+                    &db,
+                    &paths,
+                    max_bytes,
+                    tracked_audio_bytes,
+                ) {
+                    Ok((_, remaining)) => tracked_audio_bytes = Some(remaining),
+                    Err(err) => {
+                        tracked_audio_bytes = None;
+                        warn!(error = %err, "Failed to enforce audio cache quota on session end");
+                    }
                 }
             }
             WriteCommand::SaveFinalUtterance {
@@ -453,21 +651,21 @@ fn run_storage_writer_loop(
                 audio_pcm_16k,
             } => {
                 let settings = config.get().map(|c| c.storage).unwrap_or_default();
-                let saved_clip = match audio_pcm_16k.as_deref() {
+                let prepared_clip = match audio_pcm_16k.as_deref() {
                     Some(samples) if !samples.is_empty() => {
-                        match audio_cache::write_session_audio_clip(
+                        match audio_cache::prepare_session_audio_clip(
                             &paths,
                             &settings,
                             &input.session_id,
                             &input.id,
                             samples,
                         ) {
-                            Ok(saved) => saved,
+                            Ok(prepared) => prepared,
                             Err(err) => {
                                 warn!(
                                     utterance_id = %input.id,
                                     error = %err,
-                                    "Failed to write utterance audio clip; persisting text only"
+                                    "Failed to prepare utterance audio clip; persisting text only"
                                 );
                                 None
                             }
@@ -476,23 +674,64 @@ fn run_storage_writer_loop(
                     _ => None,
                 };
 
-                let (clip_path, clip_bytes) = match &saved_clip {
+                let (clip_path, clip_bytes) = match &prepared_clip {
                     Some(c) => (Some(c.relative_path.as_str()), c.size_bytes),
                     None => (None, 0),
                 };
 
-                if let Err(err) = repository::insert_utterance(&db, &input, clip_path, clip_bytes) {
-                    warn!(
-                        utterance_id = %input.id,
-                        session_id = %input.session_id,
-                        error = %err,
-                        "Failed to insert finalized utterance"
-                    );
-                } else if saved_clip.is_some() {
-                    let max_bytes = settings.audio_cache_max_mb.saturating_mul(1024 * 1024);
-                    if let Err(err) = audio_cache::enforce_audio_cache_quota(&db, &paths, max_bytes)
-                    {
-                        warn!(error = %err, "Failed to enforce audio cache quota after clip write");
+                match repository::insert_utterance(&db, &input, clip_path, clip_bytes) {
+                    Err(err) => {
+                        if let Some(prepared) = prepared_clip {
+                            prepared.abort();
+                        }
+                        warn!(
+                            utterance_id = %input.id,
+                            session_id = %input.session_id,
+                            error = %err,
+                            "Failed to insert finalized utterance"
+                        );
+                    }
+                    Ok(prev_clip_bytes) => {
+                        if let Some(prepared) = prepared_clip {
+                            match prepared.commit() {
+                                Ok(saved) => {
+                                    if let Some(current) = tracked_audio_bytes {
+                                        tracked_audio_bytes = Some(
+                                            current
+                                                .saturating_sub(prev_clip_bytes)
+                                                .saturating_add(saved.size_bytes),
+                                        );
+                                    }
+                                    let max_bytes =
+                                        settings.audio_cache_max_mb.saturating_mul(1024 * 1024);
+                                    match audio_cache::enforce_audio_cache_quota_tracked(
+                                        &db,
+                                        &paths,
+                                        max_bytes,
+                                        tracked_audio_bytes,
+                                    ) {
+                                        Ok((_, remaining)) => tracked_audio_bytes = Some(remaining),
+                                        Err(err) => {
+                                            tracked_audio_bytes = None;
+                                            warn!(
+                                                error = %err,
+                                                "Failed to enforce audio cache quota after clip write"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        utterance_id = %input.id,
+                                        error = %err,
+                                        "Failed to publish utterance audio clip; clearing DB audio reference"
+                                    );
+                                    let _ =
+                                        audio_cache::clear_utterance_audio_clip_ref(&db, &input.id);
+                                    tracked_audio_bytes = None;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -510,11 +749,79 @@ fn run_storage_writer_loop(
                     );
                 }
             }
-            WriteCommand::EnforceQuota => {
-                let settings = config.get().map(|c| c.storage).unwrap_or_default();
-                let max_bytes = settings.audio_cache_max_mb.saturating_mul(1024 * 1024);
-                if let Err(err) = audio_cache::enforce_audio_cache_quota(&db, &paths, max_bytes) {
-                    warn!(error = %err, "Failed to enforce audio cache quota");
+            WriteCommand::DeleteSession { session_id, reply } => {
+                let is_live = live_session_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .as_deref()
+                    == Some(session_id.as_str());
+                let res = if is_live {
+                    Err(AppError::InvalidInput(
+                        "当前会话正在实时捕获中，请先停止捕获后再删除".to_string(),
+                    ))
+                } else {
+                    match repository::delete_session(&db, &session_id) {
+                        Ok(deleted) => {
+                            tracked_audio_bytes = None;
+                            if let Err(err) =
+                                audio_cache::delete_session_audio_dir(&paths, &session_id)
+                            {
+                                Err(err)
+                            } else if !deleted {
+                                Err(AppError::NotFound(format!(
+                                    "session not found: {session_id}"
+                                )))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            WriteCommand::PromoteClipToVocab {
+                utterance_id,
+                reply,
+            } => {
+                let res = audio_cache::promote_clip_to_vocab_detailed(&db, &paths, &utterance_id);
+                let _ = reply.send(res);
+            }
+            WriteCommand::ClearAudioCache { reply } => {
+                tracked_audio_bytes = None;
+                let res = audio_cache::clear_all_audio_cache(&db, &paths);
+                if res.is_ok() {
+                    tracked_audio_bytes = Some(0);
+                }
+                let _ = reply.send(res);
+            }
+            WriteCommand::EnforceQuota {
+                max_bytes_override,
+                reply,
+            } => {
+                let max_bytes = max_bytes_override.unwrap_or_else(|| {
+                    let settings = config.get().map(|c| c.storage).unwrap_or_default();
+                    settings.audio_cache_max_mb.saturating_mul(1024 * 1024)
+                });
+                let res = audio_cache::enforce_audio_cache_quota_tracked(
+                    &db,
+                    &paths,
+                    max_bytes,
+                    tracked_audio_bytes,
+                )
+                .map(|(evicted, remaining)| {
+                    tracked_audio_bytes = Some(remaining);
+                    evicted
+                });
+                if let Err(ref err) = res {
+                    tracked_audio_bytes = None;
+                    if reply.is_none() {
+                        warn!(error = %err, "Failed to enforce audio cache quota");
+                    }
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(res);
                 }
             }
             WriteCommand::Flush(tx) => {
@@ -523,6 +830,21 @@ fn run_storage_writer_loop(
             WriteCommand::Shutdown => break,
         }
     }
+}
+
+fn resolve_active_glossary_profile_id(db: &Database) -> Option<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM glossary_profiles WHERE is_active = 1 ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+        )?;
+        match stmt.query_row([], |row| row.get::<_, String>(0)) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -1045,5 +1367,110 @@ mod tests {
         assert!(md_content.contains("### [00:01]"));
         assert!(md_content.contains("こんばんは！みんな元気？"));
         assert!(md_content.contains("> 晚上好！大家还好吗？"));
+    }
+
+    #[test]
+    fn delete_session_refuses_active_live_session_until_cleared() {
+        let (_dir, _paths, _cfg, _db, svc) = open_test_storage();
+
+        svc.set_live_session(Some("sess-active".to_string()));
+        svc.enqueue_begin_session(NewSessionInput {
+            id: "sess-active".to_string(),
+            title: "实时场次".to_string(),
+            source_label: "chrome.exe".to_string(),
+            source_mode: "process_loopback".to_string(),
+            asr_provider: "local_whisper".to_string(),
+            glossary_profile_id: None,
+            started_at: 1000,
+        });
+        svc.flush();
+
+        let err = svc
+            .delete_session("sess-active")
+            .expect_err("must reject deleting active live session");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+
+        svc.clear_live_session("sess-active");
+        svc.delete_session("sess-active")
+            .expect("delete succeeds after live session ends");
+    }
+
+    #[test]
+    fn save_utterance_db_failure_cleans_up_staged_audio_clip() {
+        let (_dir, paths, _cfg, _db, svc) = open_test_storage();
+
+        // Missing parent session triggers SQLite foreign-key failure.
+        svc.enqueue_final_utterance(
+            NewUtteranceInput {
+                id: "utt-orphan".to_string(),
+                session_id: "sess-nonexistent".to_string(),
+                timestamp_ms: 1000,
+                duration_ms: 1000,
+                text_ja: "存在しないセッション".to_string(),
+                tokens: Vec::new(),
+                translation: None,
+                created_at: 1000,
+            },
+            Some(make_sine_pcm(1.0, 440.0)),
+        );
+        svc.flush();
+
+        let session_dir = paths.audio_cache_dir.join("sess-nonexistent");
+        assert!(
+            !session_dir.exists(),
+            "staged audio file/dir must be cleaned up when DB insert fails"
+        );
+    }
+
+    #[test]
+    fn ima_adpcm_rejects_inflated_samples_per_block_header() {
+        let mut bad_wav = encode_ima_adpcm_wav(&make_sine_pcm(0.1, 440.0), CLIP_SAMPLE_RATE);
+        // Set block_align = 4 (max_spb = 1) and samples_per_block = 65535 inside fmt chunk.
+        // Header layout: RIFF(12) + "fmt "(4) + size(4) = offset 20 for fmt payload.
+        bad_wav[32..34].copy_from_slice(&4u16.to_le_bytes()); // block_align
+        bad_wav[38..40].copy_from_slice(&65535u16.to_le_bytes()); // samples_per_block
+
+        let err = decode_wav_to_pcm16(&bad_wav)
+            .expect_err("must reject samples_per_block exceeding IMA block capacity");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn export_sanitizes_srt_blank_lines_and_markdown_structure() {
+        let session = SessionSummary {
+            id: "sess-fmt".to_string(),
+            title: "标题第一行\n# 注入标题".to_string(),
+            source_label: "obs\n- 注入列表".to_string(),
+            source_mode: "system_device".to_string(),
+            asr_provider: "deepgram".to_string(),
+            glossary_profile_id: None,
+            started_at: 1_765_000_000_000,
+            ended_at: None,
+            utterance_count: 1,
+        };
+        let utts = vec![UtteranceRecord {
+            id: "utt-fmt".to_string(),
+            session_id: "sess-fmt".to_string(),
+            timestamp_ms: 1_765_000_001_000,
+            duration_ms: 1500,
+            text_ja: "# 見出し風\n\n   \n> 引用風".to_string(),
+            tokens: Vec::new(),
+            translation: Some("---\n\n第一行\n```code".to_string()),
+            audio_clip_path: None,
+            audio_clip_bytes: 0,
+            has_audio_clip: false,
+            created_at: 1_765_000_001_000,
+        }];
+
+        let srt = format_srt(&utts, session.started_at, true);
+        // Inside cue 1 there must be no empty lines separating text lines.
+        assert!(srt.contains("1\n00:00:01,000 --> 00:00:02,500\n# 見出し風\n> 引用風\n---\n第一行\n```code\n\n"));
+
+        let md = format_markdown(&session, &utts, true);
+        assert!(md.starts_with("# 标题第一行 # 注入标题\n"));
+        assert!(md.contains("- **音频来源**: obs - 注入列表 (`system_device`)\n"));
+        assert!(md.contains("\\# 見出し風\n"));
+        assert!(md.contains("\\> 引用風\n"));
+        assert!(md.contains("> \\---\n>\n> 第一行\n> \\```code\n"));
     }
 }

@@ -14,10 +14,10 @@ const BADGE_STYLES: Record<BadgeTone, string> = {
     "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
   accent:
     "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]",
-  live: "bg-[color-mix(in_srgb,var(--status-live)_13%,transparent)] text-[var(--status-live)] border-[color-mix(in_srgb,var(--status-live)_30%,transparent)]",
-  warn: "bg-[color-mix(in_srgb,var(--status-warn)_13%,transparent)] text-[var(--status-warn)] border-[color-mix(in_srgb,var(--status-warn)_30%,transparent)]",
+  live: "bg-[color-mix(in_srgb,var(--status-live)_13%,transparent)] text-[var(--status-live-text)] border-[color-mix(in_srgb,var(--status-live)_30%,transparent)]",
+  warn: "bg-[color-mix(in_srgb,var(--status-warn)_13%,transparent)] text-[var(--status-warn-text)] border-[color-mix(in_srgb,var(--status-warn)_30%,transparent)]",
   danger:
-    "bg-[color-mix(in_srgb,var(--status-danger)_13%,transparent)] text-[var(--status-danger)] border-[color-mix(in_srgb,var(--status-danger)_30%,transparent)]",
+    "bg-[color-mix(in_srgb,var(--status-danger)_13%,transparent)] text-[var(--status-danger-text)] border-[color-mix(in_srgb,var(--status-danger)_30%,transparent)]",
 };
 
 export function Badge({

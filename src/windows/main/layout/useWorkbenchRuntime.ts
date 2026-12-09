@@ -5,7 +5,6 @@ import {
   type AsrConnectionStatusEvent,
   type AudioCaptureCapabilities,
   type AudioInputDevice,
-  type AudioLevelEvent,
   type AudioOutputDevice,
   type AudioProcessSession,
   type AudioRuntimeStatus,
@@ -23,7 +22,53 @@ import {
 } from "./types";
 
 const MAX_WORKBENCH_UTTERANCES = 2000;
+const MAX_PENDING_TRANSLATIONS = 128;
+const MAX_RETIRED_SESSIONS = 32;
 export const DEFAULT_DEVICE_OPTION = "__default__";
+
+const STAGE_RANK: Record<SubtitleEvent["stage"], number> = {
+  partial: 0,
+  final: 1,
+  translated: 2,
+};
+
+function decodeBase64ToBlobUrl(base64: string, mimeType: string): string {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType || "audio/wav" });
+  return URL.createObjectURL(blob);
+}
+
+export function getProcessOptionKey(proc: {
+  pid: number;
+  window_hwnd?: number | null;
+}): string {
+  return proc.window_hwnd && proc.window_hwnd > 0
+    ? `${proc.pid}:${proc.window_hwnd}`
+    : String(proc.pid);
+}
+
+export function parseProcessOptionKey(
+  value: string,
+): { pid: number; windowHwnd: number | null } | null {
+  if (!value) return null;
+  const [pidPart, hwndPart] = value.split(":");
+  const pid = Number.parseInt(pidPart ?? "", 10);
+  if (!Number.isFinite(pid) || pid <= 0) {
+    return null;
+  }
+  if (hwndPart !== undefined && hwndPart !== "") {
+    const hwnd = Number.parseInt(hwndPart, 10);
+    return {
+      pid,
+      windowHwnd: Number.isFinite(hwnd) && hwnd > 0 ? hwnd : null,
+    };
+  }
+  return { pid, windowHwnd: null };
+}
 
 export interface FallbackDialogState {
   open: boolean;
@@ -33,7 +78,12 @@ export interface FallbackDialogState {
 
 export interface WorkbenchRuntimeOptions {
   config: AppConfig;
+  configLoaded: boolean;
   persistConfig: (next: AppConfig) => Promise<void>;
+  upsertScenePreset: (
+    preset: ScenePreset,
+    activate: boolean,
+  ) => Promise<AppConfig>;
   refreshGlossaryProfiles: (preferredProfileId?: string | null) => Promise<void>;
   setOverlayLocked: (locked: boolean) => Promise<void>;
   onNotice: (status: string | null, error?: string | null) => void;
@@ -45,9 +95,9 @@ export interface WorkbenchRuntime {
   inputDevices: AudioInputDevice[];
   processes: AudioProcessSession[];
   audioStatus: AudioRuntimeStatus;
-  audioLevel: AudioLevelEvent;
   sourceKind: AudioSourceKind;
   setSourceKind: (kind: AudioSourceKind) => void;
+  pendingPresetAudioMode: AudioSourceKind | null;
   selectedOutputId: string;
   setSelectedOutputId: (id: string) => void;
   selectedInputId: string;
@@ -66,9 +116,11 @@ export interface WorkbenchRuntime {
   asrConnection: AsrConnectionStatusEvent | null;
   asrBackend: ActiveBackendInfo | null;
   subtitles: SubtitleEvent[];
+  sessionUtteranceCount: number;
   clearSubtitles: () => void;
   playingUtteranceId: string | null;
   togglePlayAudioClip: (utteranceId: string) => Promise<void>;
+  stopAudioPlayback: () => void;
   applyScenePreset: (
     preset: ScenePreset,
     configBase?: AppConfig,
@@ -81,30 +133,101 @@ function isTranslationDeltaEvent(
   return "full_text" in payload && "is_done" in payload;
 }
 
+function applyDeltaToSubtitle(
+  prev: SubtitleEvent,
+  payload: TranslationDeltaEvent,
+): SubtitleEvent {
+  const nextTranslation = payload.full_text
+    ? payload.full_text
+    : prev.translation;
+  const nextStage: SubtitleEvent["stage"] =
+    payload.is_done && !payload.error && nextTranslation
+      ? "translated"
+      : prev.stage;
+  return {
+    ...prev,
+    stage:
+      STAGE_RANK[nextStage] >= STAGE_RANK[prev.stage] ? nextStage : prev.stage,
+    translation: nextTranslation,
+    translation_streaming: !payload.is_done && !payload.error,
+  };
+}
+
 function upsertWorkbenchSubtitle(
   items: SubtitleEvent[],
   incoming: SubtitleEvent,
+  pendingTranslations: Map<string, TranslationDeltaEvent>,
 ): SubtitleEvent[] {
   const existingIdx = items.findIndex(
     (item) => item.utterance_id === incoming.utterance_id,
   );
   const prev = existingIdx >= 0 ? items[existingIdx] : undefined;
   if (prev) {
-    const merged: SubtitleEvent = {
-      ...incoming,
-      translation: incoming.translation ?? prev.translation,
-      translation_streaming:
-        incoming.translation !== null
-          ? incoming.translation_streaming
-          : prev.translation_streaming,
-      has_audio_clip: incoming.has_audio_clip || prev.has_audio_clip,
-    };
+    // Enforce monotonic stage progression (`partial` -> `final` -> `translated`) so late
+    // partial events never overwrite finalized text/tokens or completed translations.
+    const prevRank = STAGE_RANK[prev.stage];
+    const incomingRank = STAGE_RANK[incoming.stage];
+    let merged: SubtitleEvent;
+    if (incomingRank < prevRank) {
+      merged = {
+        ...prev,
+        translation: prev.translation ?? incoming.translation,
+        has_audio_clip: prev.has_audio_clip || incoming.has_audio_clip,
+      };
+    } else {
+      merged = {
+        ...incoming,
+        stage: incomingRank > prevRank ? incoming.stage : prev.stage,
+        translation: incoming.translation ?? prev.translation,
+        translation_streaming:
+          incoming.translation !== null
+            ? incoming.translation_streaming
+            : prev.translation_streaming,
+        has_audio_clip: incoming.has_audio_clip || prev.has_audio_clip,
+      };
+    }
+
+    const pending = pendingTranslations.get(incoming.utterance_id);
+    if (pending) {
+      pendingTranslations.delete(incoming.utterance_id);
+      merged = applyDeltaToSubtitle(merged, pending);
+    }
+
     const next = items.slice();
     next[existingIdx] = merged;
     return next;
   }
 
-  const next = [...items, incoming];
+  // Drop late-arriving evicted utterances whose timestamp predates the current 2000-item window.
+  if (
+    items.length >= MAX_WORKBENCH_UTTERANCES &&
+    items[0] &&
+    incoming.timestamp_ms < items[0].timestamp_ms
+  ) {
+    return items;
+  }
+
+  let toInsert = incoming;
+  const pending = pendingTranslations.get(incoming.utterance_id);
+  if (pending) {
+    pendingTranslations.delete(incoming.utterance_id);
+    toInsert = applyDeltaToSubtitle(toInsert, pending);
+  }
+
+  // Keep chronological order by `timestamp_ms` (fast O(1) append in the normal in-order case).
+  const last = items[items.length - 1];
+  let next: SubtitleEvent[];
+  if (!last || toInsert.timestamp_ms >= last.timestamp_ms) {
+    next = [...items, toInsert];
+  } else {
+    let insertIdx = items.length;
+    while (insertIdx > 0 && items[insertIdx - 1]!.timestamp_ms > toInsert.timestamp_ms) {
+      insertIdx -= 1;
+    }
+    next = items.slice();
+    next.splice(insertIdx, 0, toInsert);
+  }
+
   if (next.length > MAX_WORKBENCH_UTTERANCES) {
     return next.slice(next.length - MAX_WORKBENCH_UTTERANCES);
   }
@@ -114,9 +237,10 @@ function upsertWorkbenchSubtitle(
 function applyWorkbenchTranslation(
   items: SubtitleEvent[],
   payload: TranslationDeltaEvent | SubtitleEvent,
+  pendingTranslations: Map<string, TranslationDeltaEvent>,
 ): SubtitleEvent[] {
   if (!isTranslationDeltaEvent(payload)) {
-    return upsertWorkbenchSubtitle(items, payload);
+    return upsertWorkbenchSubtitle(items, payload, pendingTranslations);
   }
 
   const existingIdx = items.findIndex(
@@ -124,29 +248,29 @@ function applyWorkbenchTranslation(
   );
   const prev = existingIdx >= 0 ? items[existingIdx] : undefined;
   if (!prev) {
+    // Buffer early translation deltas that arrive slightly before `subtitle:update`.
+    if (
+      !pendingTranslations.has(payload.utterance_id) &&
+      pendingTranslations.size >= MAX_PENDING_TRANSLATIONS
+    ) {
+      const oldestKey = pendingTranslations.keys().next().value;
+      if (oldestKey !== undefined) {
+        pendingTranslations.delete(oldestKey);
+      }
+    }
+    pendingTranslations.set(payload.utterance_id, payload);
     return items;
   }
-  const nextTranslation = payload.full_text
-    ? payload.full_text
-    : prev.translation;
-  const nextStage =
-    payload.is_done && !payload.error && nextTranslation
-      ? "translated"
-      : prev.stage;
 
   const next = items.slice();
-  next[existingIdx] = {
-    ...prev,
-    stage: nextStage,
-    translation: nextTranslation,
-    translation_streaming: !payload.is_done && !payload.error,
-  };
+  next[existingIdx] = applyDeltaToSubtitle(prev, payload);
   return next;
 }
 
 export function useWorkbenchRuntime({
   config,
-  persistConfig,
+  configLoaded,
+  upsertScenePreset,
   refreshGlossaryProfiles,
   setOverlayLocked,
   onNotice,
@@ -163,13 +287,11 @@ export function useWorkbenchRuntime({
     target_label: null,
     rms_level: 0,
   });
-  const [audioLevel, setAudioLevel] = useState<AudioLevelEvent>({
-    rms: 0,
-    peak: 0,
-  });
 
   const [sourceKind, setSourceKind] =
     useState<AudioSourceKind>("process_loopback");
+  const [pendingPresetAudioMode, setPendingPresetAudioMode] =
+    useState<AudioSourceKind | null>(null);
   const [selectedOutputId, setSelectedOutputId] = useState(
     DEFAULT_DEVICE_OPTION,
   );
@@ -188,28 +310,72 @@ export function useWorkbenchRuntime({
     useState<AsrConnectionStatusEvent | null>(null);
   const [asrBackend, setAsrBackend] = useState<ActiveBackendInfo | null>(null);
   const [subtitles, setSubtitles] = useState<SubtitleEvent[]>([]);
+  const [sessionUtteranceCount, setSessionUtteranceCount] = useState(0);
   const [playingUtteranceId, setPlayingUtteranceId] = useState<string | null>(
     null,
   );
 
-  // Monotonic sequence prevents stale invoke responses from clobbering fresher events.
+  // Synchronous operation lock prevents double-click / hotkey re-entry before React re-renders.
+  const captureOpLockRef = useRef(false);
   const statusEventSeqRef = useRef(0);
   const audioStatusRef = useRef(audioStatus);
   audioStatusRef.current = audioStatus;
-  const captureBusyRef = useRef(captureBusy);
-  captureBusyRef.current = captureBusy;
   const configRef = useRef(config);
   configRef.current = config;
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
   const sourceKindRef = useRef(sourceKind);
   sourceKindRef.current = sourceKind;
+  const pendingPresetAudioModeRef = useRef<AudioSourceKind | null>(null);
   const selectedOutputIdRef = useRef(selectedOutputId);
   selectedOutputIdRef.current = selectedOutputId;
   const selectedInputIdRef = useRef(selectedInputId);
   selectedInputIdRef.current = selectedInputId;
   const selectedPidRef = useRef(selectedPid);
   selectedPidRef.current = selectedPid;
+
+  // Session isolation & early translation buffering.
+  const activeSessionIdRef = useRef<string | null>(null);
+  const retiredSessionIdsRef = useRef<Set<string>>(new Set());
+  const sessionUtteranceIdsRef = useRef<Set<string>>(new Set());
+  const pendingTranslationsRef = useRef<Map<string, TranslationDeltaEvent>>(
+    new Map(),
+  );
+
+  // Serialized scene preset application queue.
+  const presetApplySeqRef = useRef(0);
+  const presetApplyChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  // Observable WebAudio playback state (avoids fire-and-forget PlaySoundW mismatch).
+  const playRequestSeqRef = useRef(0);
+  const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+
+  const stopAudioPlayback = useCallback(() => {
+    playRequestSeqRef.current += 1;
+    const el = activeAudioElRef.current;
+    if (el) {
+      el.onended = null;
+      el.onerror = null;
+      el.pause();
+      el.src = "";
+      activeAudioElRef.current = null;
+    }
+    if (activeAudioUrlRef.current) {
+      URL.revokeObjectURL(activeAudioUrlRef.current);
+      activeAudioUrlRef.current = null;
+    }
+    setPlayingUtteranceId(null);
+  }, []);
+
+  const applyPendingPresetAudioModeIfIdle = useCallback(() => {
+    const pending = pendingPresetAudioModeRef.current;
+    if (pending && !audioStatusRef.current.running) {
+      pendingPresetAudioModeRef.current = null;
+      setPendingPresetAudioMode(null);
+      setSourceKind(pending);
+    }
+  }, []);
 
   const refreshInventory = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -246,11 +412,19 @@ export function useWorkbenchRuntime({
         setProcesses(procs);
         const firstProc = procs[0];
         if (firstProc) {
-          setSelectedPid((prev) =>
-            prev && procs.some((p) => String(p.pid) === prev)
-              ? prev
-              : String(firstProc.pid),
-          );
+          setSelectedPid((prev) => {
+            if (prev && procs.some((p) => getProcessOptionKey(p) === prev)) {
+              return prev;
+            }
+            const parsedPrev = parseProcessOptionKey(prev);
+            if (parsedPrev) {
+              const samePid = procs.find((p) => p.pid === parsedPrev.pid);
+              if (samePid) {
+                return getProcessOptionKey(samePid);
+              }
+            }
+            return getProcessOptionKey(firstProc);
+          });
         } else {
           setSelectedPid("");
         }
@@ -266,10 +440,15 @@ export function useWorkbenchRuntime({
     }
   }, [onNotice]);
 
-  // Initial sync of preferred audio mode from active scene preset on boot
+  // Initial sync of preferred audio mode AFTER real config loads, unless a live capture is already active.
   const presetSyncedRef = useRef(false);
+  const runtimeActiveModeLoadedRef = useRef(false);
   useEffect(() => {
-    if (presetSyncedRef.current) return;
+    if (!configLoaded || presetSyncedRef.current) return;
+    presetSyncedRef.current = true;
+    if (runtimeActiveModeLoadedRef.current || audioStatusRef.current.active_mode) {
+      return;
+    }
     const activePreset = config.scene_presets.find(
       (p) => p.id === config.active_scene_preset_id,
     );
@@ -279,8 +458,7 @@ export function useWorkbenchRuntime({
     if (preferred) {
       setSourceKind(preferred);
     }
-    presetSyncedRef.current = true;
-  }, [config.active_scene_preset_id, config.scene_presets]);
+  }, [config.active_scene_preset_id, config.scene_presets, configLoaded]);
 
   const buildSelectedSource = useCallback((): AudioSourceMode | null => {
     const kind = sourceKindRef.current;
@@ -298,15 +476,35 @@ export function useWorkbenchRuntime({
         device_id: id === DEFAULT_DEVICE_OPTION ? null : id,
       };
     }
-    const pid = Number.parseInt(selectedPidRef.current, 10);
-    if (!Number.isFinite(pid) || pid <= 0) {
+    const parsed = parseProcessOptionKey(selectedPidRef.current);
+    if (!parsed) {
       return null;
     }
-    return { mode: "process_loopback", pid };
+    return {
+      mode: "process_loopback",
+      pid: parsed.pid,
+      window_hwnd: parsed.windowHwnd,
+    };
   }, []);
 
+  const rollbackCaptureOnAsrFailure = useCallback(
+    async (asrErr: unknown, prefix: string) => {
+      const parsedAsr = parseAppError(asrErr);
+      let rollbackNote = "";
+      try {
+        const stoppedStatus = await ipc.audioStopCapture();
+        statusEventSeqRef.current += 1;
+        setAudioStatus(stoppedStatus);
+      } catch (stopErr) {
+        rollbackNote = `（停止音频回滚失败：${parseAppError(stopErr).message}）`;
+      }
+      onNotice(null, `${prefix}${parsedAsr.message}${rollbackNote}`);
+    },
+    [onNotice],
+  );
+
   const startCapture = useCallback(async () => {
-    if (captureBusyRef.current) return;
+    if (captureOpLockRef.current) return;
 
     if (!isTauriRuntime()) {
       onNotice("浏览器预览模式无法调用原生 WASAPI 音频捕获");
@@ -335,6 +533,7 @@ export function useWorkbenchRuntime({
       return;
     }
 
+    captureOpLockRef.current = true;
     setCaptureBusy(true);
     const seqBefore = statusEventSeqRef.current;
     try {
@@ -346,21 +545,19 @@ export function useWorkbenchRuntime({
       const activePreset = configRef.current.scene_presets.find(
         (p) => p.id === configRef.current.active_scene_preset_id,
       );
-      if (activePreset?.lock_click_through_on_start) {
-        void setOverlayLocked(true);
-      }
-
       const overrideProvider = activePreset?.asr_provider_override ?? null;
       try {
         const provider = await ipc.asrStart(overrideProvider);
+        if (activePreset?.lock_click_through_on_start) {
+          void setOverlayLocked(true);
+        }
         onNotice(
           `实时字幕已启动（${provider}）· ${next.target_label ?? source.mode}`,
         );
       } catch (asrErr) {
-        const parsedAsr = parseAppError(asrErr);
-        onNotice(
-          null,
-          `音频捕获已启动，但识别引擎未就绪：${parsedAsr.message}`,
+        await rollbackCaptureOnAsrFailure(
+          asrErr,
+          "识别引擎启动失败，已自动停止音频捕获：",
         );
       }
     } catch (err) {
@@ -380,14 +577,21 @@ export function useWorkbenchRuntime({
         onNotice(null, parsed.message);
       }
     } finally {
+      captureOpLockRef.current = false;
       setCaptureBusy(false);
     }
-  }, [buildSelectedSource, onNotice, setOverlayLocked]);
+  }, [
+    buildSelectedSource,
+    onNotice,
+    rollbackCaptureOnAsrFailure,
+    setOverlayLocked,
+  ]);
 
   const confirmDegradeToSystem = useCallback(async () => {
     setFallbackDialog((prev) => ({ ...prev, open: false }));
-    if (!isTauriRuntime()) return;
+    if (captureOpLockRef.current || !isTauriRuntime()) return;
 
+    captureOpLockRef.current = true;
     setCaptureBusy(true);
     const seqBefore = statusEventSeqRef.current;
     try {
@@ -405,17 +609,16 @@ export function useWorkbenchRuntime({
       const activePreset = configRef.current.scene_presets.find(
         (p) => p.id === configRef.current.active_scene_preset_id,
       );
-      if (activePreset?.lock_click_through_on_start) {
-        void setOverlayLocked(true);
-      }
 
       try {
         await ipc.asrStart(activePreset?.asr_provider_override ?? null);
+        if (activePreset?.lock_click_through_on_start) {
+          void setOverlayLocked(true);
+        }
       } catch (asrErr) {
-        const parsedAsr = parseAppError(asrErr);
-        onNotice(
-          null,
-          `已降级至整机回环，但识别引擎未就绪：${parsedAsr.message}`,
+        await rollbackCaptureOnAsrFailure(
+          asrErr,
+          "识别引擎启动失败，已自动取消整机回环降级：",
         );
         return;
       }
@@ -427,31 +630,60 @@ export function useWorkbenchRuntime({
       const parsed = parseAppError(err);
       onNotice(null, parsed.message);
     } finally {
+      captureOpLockRef.current = false;
       setCaptureBusy(false);
     }
-  }, [onNotice, setOverlayLocked]);
+  }, [onNotice, rollbackCaptureOnAsrFailure, setOverlayLocked]);
 
   const stopCapture = useCallback(async () => {
-    if (captureBusyRef.current) return;
+    if (captureOpLockRef.current) return;
     if (!isTauriRuntime()) return;
 
+    captureOpLockRef.current = true;
     setCaptureBusy(true);
     const seqBefore = statusEventSeqRef.current;
     try {
-      await ipc.asrStop().catch(() => {});
-      const next = await ipc.audioStopCapture();
-      if (statusEventSeqRef.current === seqBefore) {
-        setAudioStatus(next);
+      let asrErrMsg: string | null = null;
+      let audioErrMsg: string | null = null;
+      let stoppedAudioStatus: AudioRuntimeStatus | null = null;
+
+      try {
+        await ipc.asrStop();
+      } catch (err) {
+        asrErrMsg = parseAppError(err).message;
       }
-      setAudioLevel({ rms: 0, peak: 0 });
-      onNotice("实时捕获与识别已停止");
-    } catch (err) {
-      const parsed = parseAppError(err);
-      onNotice(null, parsed.message);
+
+      try {
+        stoppedAudioStatus = await ipc.audioStopCapture();
+      } catch (err) {
+        audioErrMsg = parseAppError(err).message;
+      }
+
+      if (stoppedAudioStatus && statusEventSeqRef.current === seqBefore) {
+        setAudioStatus(stoppedAudioStatus);
+      }
+      if (!audioErrMsg) {
+        audioStatusRef.current = stoppedAudioStatus ?? {
+          ...audioStatusRef.current,
+          running: false,
+        };
+        applyPendingPresetAudioModeIfIdle();
+      }
+
+      if (asrErrMsg && audioErrMsg) {
+        onNotice(null, `停止失败：识别引擎（${asrErrMsg}）；音频采集（${audioErrMsg}）`);
+      } else if (asrErrMsg) {
+        onNotice(null, `音频采集已停止，但识别引擎停止异常：${asrErrMsg}`);
+      } else if (audioErrMsg) {
+        onNotice(null, `识别引擎已停止，但音频采集停止失败：${audioErrMsg}`);
+      } else {
+        onNotice("实时捕获与识别已停止");
+      }
     } finally {
+      captureOpLockRef.current = false;
       setCaptureBusy(false);
     }
-  }, [onNotice]);
+  }, [applyPendingPresetAudioModeIfIdle, onNotice]);
 
   const toggleCapture = useCallback(async () => {
     if (audioStatusRef.current.running) {
@@ -468,51 +700,95 @@ export function useWorkbenchRuntime({
     }
 
     let disposed = false;
-
-    const unlistenLevel = ipc
-      .onAudioLevel((ev) => {
-        if (!disposed) setAudioLevel(ev);
+    const registerListener = <T,>(
+      subscribe: (cb: (payload: T) => void) => Promise<() => void>,
+      cb: (payload: T) => void,
+    ) =>
+      subscribe((payload) => {
+        if (!disposed) cb(payload);
       })
-      .catch(() => () => {});
+        .then((fn) => {
+          if (disposed) {
+            fn();
+            return () => {};
+          }
+          return fn;
+        })
+        .catch(() => () => {});
 
-    const unlistenStatus = ipc
-      .onAudioStatus((next) => {
-        if (disposed) return;
-        statusEventSeqRef.current += 1;
-        setAudioStatus(next);
-        if (!next.running) {
-          setAudioLevel({ rms: 0, peak: 0 });
+    const unlistenStatus = registerListener(ipc.onAudioStatus, (next) => {
+      statusEventSeqRef.current += 1;
+      audioStatusRef.current = next;
+      setAudioStatus(next);
+      if (!next.running) {
+        applyPendingPresetAudioModeIfIdle();
+      }
+    });
+
+    const unlistenAsrConn = registerListener(ipc.onAsrConnectionStatus, (ev) => {
+      setAsrConnection(ev);
+    });
+
+    const unlistenAsrBackend = registerListener(ipc.onAsrBackendStatus, (info) => {
+      setAsrBackend(info);
+    });
+
+    const unlistenSubtitle = registerListener(ipc.onSubtitleUpdate, (ev) => {
+      const incomingSession = ev.session_id?.trim() || "";
+      if (incomingSession) {
+        if (retiredSessionIdsRef.current.has(incomingSession)) {
+          // Drop late events belonging to an already-retired previous session.
+          return;
         }
-      })
-      .catch(() => () => {});
-
-    const unlistenAsrConn = ipc
-      .onAsrConnectionStatus((ev) => {
-        if (!disposed) setAsrConnection(ev);
-      })
-      .catch(() => () => {});
-
-    const unlistenAsrBackend = ipc
-      .onAsrBackendStatus((info) => {
-        if (!disposed) setAsrBackend(info);
-      })
-      .catch(() => () => {});
-
-    const unlistenSubtitle = ipc
-      .onSubtitleUpdate((ev) => {
-        if (!disposed) {
-          setSubtitles((prev) => upsertWorkbenchSubtitle(prev, ev));
+        if (
+          activeSessionIdRef.current !== null &&
+          activeSessionIdRef.current !== incomingSession
+        ) {
+          // New capture session started: retire old session and reset live view cleanly.
+          retiredSessionIdsRef.current.add(activeSessionIdRef.current);
+          if (retiredSessionIdsRef.current.size > MAX_RETIRED_SESSIONS) {
+            const oldest = retiredSessionIdsRef.current.values().next().value;
+            if (oldest !== undefined) {
+              retiredSessionIdsRef.current.delete(oldest);
+            }
+          }
+          activeSessionIdRef.current = incomingSession;
+          sessionUtteranceIdsRef.current.clear();
+          pendingTranslationsRef.current.clear();
+          sessionUtteranceIdsRef.current.add(ev.utterance_id);
+          setSessionUtteranceCount(1);
+          setSubtitles([ev]);
+          return;
         }
-      })
-      .catch(() => () => {});
-
-    const unlistenTranslation = ipc
-      .onSubtitleTranslation((ev) => {
-        if (!disposed) {
-          setSubtitles((prev) => applyWorkbenchTranslation(prev, ev));
+        if (activeSessionIdRef.current === null) {
+          activeSessionIdRef.current = incomingSession;
         }
-      })
-      .catch(() => () => {});
+      }
+
+      if (!sessionUtteranceIdsRef.current.has(ev.utterance_id)) {
+        sessionUtteranceIdsRef.current.add(ev.utterance_id);
+        setSessionUtteranceCount(sessionUtteranceIdsRef.current.size);
+      }
+      setSubtitles((prev) =>
+        upsertWorkbenchSubtitle(prev, ev, pendingTranslationsRef.current),
+      );
+    });
+
+    const unlistenTranslation = registerListener(
+      ipc.onSubtitleTranslation,
+      (ev) => {
+        if (
+          !isTranslationDeltaEvent(ev) &&
+          ev.session_id &&
+          retiredSessionIdsRef.current.has(ev.session_id)
+        ) {
+          return;
+        }
+        setSubtitles((prev) =>
+          applyWorkbenchTranslation(prev, ev, pendingTranslationsRef.current),
+        );
+      },
+    );
 
     const unlistenShortcutToggle = ipc
       .onShortcutToggleCapture(() => {
@@ -520,35 +796,59 @@ export function useWorkbenchRuntime({
           void toggleCapture();
         }
       })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
       .catch(() => () => {});
 
-    const unlistenTrayPreset = ipc
-      .onTrayScenePresetApplied((presetId) => {
-        if (disposed) return;
+    const unlistenTrayPreset = registerListener(
+      ipc.onTrayScenePresetApplied,
+      (presetId) => {
         const preset = configRef.current.scene_presets.find(
           (p) => p.id === presetId,
         );
         const preferred = preferredAudioModeToSourceKind(
           preset?.preferred_audio_mode,
         );
-        if (preferred && !audioStatusRef.current.running) {
-          setSourceKind(preferred);
+        if (preferred) {
+          if (audioStatusRef.current.running) {
+            pendingPresetAudioModeRef.current = preferred;
+            setPendingPresetAudioMode(preferred);
+          } else {
+            pendingPresetAudioModeRef.current = null;
+            setPendingPresetAudioMode(null);
+            setSourceKind(preferred);
+          }
         }
         void refreshGlossaryProfiles();
         if (preset) {
           onNotice(`已通过托盘切换至「${preset.name}」场景预设`);
         }
-      })
-      .catch(() => () => {});
+      },
+    );
 
     const seqBeforeInitial = statusEventSeqRef.current;
     void ipc
       .audioGetStatus()
       .then((initial) => {
         if (!disposed && statusEventSeqRef.current === seqBeforeInitial) {
+          audioStatusRef.current = initial;
           setAudioStatus(initial);
           if (initial.active_mode) {
+            runtimeActiveModeLoadedRef.current = true;
             setSourceKind(initial.active_mode.mode);
+            if (initial.active_mode.mode === "process_loopback") {
+              setSelectedPid(
+                getProcessOptionKey({
+                  pid: initial.active_mode.pid,
+                  window_hwnd: initial.active_mode.window_hwnd ?? null,
+                }),
+              );
+            }
           }
         }
       })
@@ -563,7 +863,7 @@ export function useWorkbenchRuntime({
 
     return () => {
       disposed = true;
-      void unlistenLevel.then((fn) => fn());
+      stopAudioPlayback();
       void unlistenStatus.then((fn) => fn());
       void unlistenAsrConn.then((fn) => fn());
       void unlistenAsrBackend.then((fn) => fn());
@@ -572,11 +872,22 @@ export function useWorkbenchRuntime({
       void unlistenShortcutToggle.then((fn) => fn());
       void unlistenTrayPreset.then((fn) => fn());
     };
-  }, [onNotice, refreshGlossaryProfiles, refreshInventory, toggleCapture]);
+  }, [
+    applyPendingPresetAudioModeIfIdle,
+    onNotice,
+    refreshGlossaryProfiles,
+    refreshInventory,
+    stopAudioPlayback,
+    toggleCapture,
+  ]);
 
   const clearSubtitles = useCallback(() => {
+    stopAudioPlayback();
+    sessionUtteranceIdsRef.current.clear();
+    pendingTranslationsRef.current.clear();
+    setSessionUtteranceCount(0);
     setSubtitles([]);
-  }, []);
+  }, [stopAudioPlayback]);
 
   const togglePlayAudioClip = useCallback(
     async (utteranceId: string) => {
@@ -584,83 +895,105 @@ export function useWorkbenchRuntime({
         onNotice("浏览器预览模式不支持音频切片回放");
         return;
       }
+      if (playingUtteranceId === utteranceId) {
+        stopAudioPlayback();
+        return;
+      }
+
+      stopAudioPlayback();
+      const reqSeq = ++playRequestSeqRef.current;
+      setPlayingUtteranceId(utteranceId);
+
       try {
-        if (playingUtteranceId === utteranceId) {
-          await ipc.historyStopAudioClip();
-          setPlayingUtteranceId(null);
+        const clip = await ipc.historyReadAudioClip(utteranceId);
+        if (reqSeq !== playRequestSeqRef.current) {
           return;
         }
-        setPlayingUtteranceId(utteranceId);
-        await ipc.historyPlayAudioClip(utteranceId);
-        // Playback command returns once clip finishes or starts; clear indicator after short guard if finished
-        setPlayingUtteranceId((current) =>
-          current === utteranceId ? null : current,
-        );
+        const url = decodeBase64ToBlobUrl(clip.wav_base64, clip.mime_type);
+        const audio = new Audio(url);
+        activeAudioUrlRef.current = url;
+        activeAudioElRef.current = audio;
+
+        audio.onended = () => {
+          if (reqSeq === playRequestSeqRef.current) {
+            stopAudioPlayback();
+          }
+        };
+        audio.onerror = () => {
+          if (reqSeq === playRequestSeqRef.current) {
+            stopAudioPlayback();
+            onNotice(null, "原声切片播放出错");
+          }
+        };
+
+        await audio.play();
       } catch (err) {
-        setPlayingUtteranceId(null);
-        const parsed = parseAppError(err);
-        onNotice(null, parsed.message || "原声切片回放失败");
+        if (reqSeq === playRequestSeqRef.current) {
+          stopAudioPlayback();
+          const parsed = parseAppError(err);
+          onNotice(null, parsed.message || "原声切片回放失败");
+        }
       }
     },
-    [onNotice, playingUtteranceId],
+    [onNotice, playingUtteranceId, stopAudioPlayback],
   );
 
   const applyScenePreset = useCallback(
-    async (preset: ScenePreset, configBase?: AppConfig) => {
-      const base = configBase ?? configRef.current;
-      const existingPresets = base.scene_presets.some((p) => p.id === preset.id)
-        ? base.scene_presets.map((p) => (p.id === preset.id ? preset : p))
-        : [...base.scene_presets, preset];
+    async (preset: ScenePreset) => {
+      const seq = ++presetApplySeqRef.current;
 
-      const nextConfig: AppConfig = {
-        ...base,
-        active_scene_preset_id: preset.id,
-        scene_presets: existingPresets,
-        translation: {
-          ...base.translation,
-          enabled: preset.translation_enabled,
-        },
-        overlay: {
-          ...base.overlay,
-          display_mode: preset.display_mode,
-          show_furigana: preset.show_furigana,
-          opacity: preset.overlay_opacity,
-          max_lines: preset.overlay_max_lines,
-          font_size: preset.overlay_font_size,
-          click_through_locked: preset.lock_click_through_on_start,
-        },
-      };
+      const task = presetApplyChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (seq !== presetApplySeqRef.current) {
+            return;
+          }
 
-      await persistConfig(nextConfig);
+          await upsertScenePreset(preset, true);
 
-      const preferred = preferredAudioModeToSourceKind(
-        preset.preferred_audio_mode,
-      );
-      if (preferred && !audioStatusRef.current.running) {
-        setSourceKind(preferred);
-      }
+          if (seq !== presetApplySeqRef.current) {
+            return;
+          }
 
-      if (isTauriRuntime()) {
-        try {
-          await setOverlayLocked(preset.lock_click_through_on_start);
-        } catch {
-          // Overlay lock sync errors are surfaced via store notice.
-        }
-        try {
-          await ipc.glossarySetActiveProfile(
-            preset.glossary_profile_id ?? null,
+          const preferred = preferredAudioModeToSourceKind(
+            preset.preferred_audio_mode,
           );
-          await refreshGlossaryProfiles();
-        } catch (err) {
-          const parsed = parseAppError(err);
-          onNotice(null, `场景已切换，但术语表联动失败：${parsed.message}`);
-          return;
-        }
-      }
+          if (preferred) {
+            if (audioStatusRef.current.running) {
+              pendingPresetAudioModeRef.current = preferred;
+              setPendingPresetAudioMode(preferred);
+            } else {
+              pendingPresetAudioModeRef.current = null;
+              setPendingPresetAudioMode(null);
+              setSourceKind(preferred);
+            }
+          }
 
-      onNotice(`已切换至「${preset.name}」场景预设`);
+          if (isTauriRuntime()) {
+            try {
+              await ipc.glossarySetActiveProfile(
+                preset.glossary_profile_id ?? null,
+              );
+              await refreshGlossaryProfiles();
+            } catch (err) {
+              const parsed = parseAppError(err);
+              onNotice(
+                null,
+                `场景已切换，但术语表联动失败：${parsed.message}`,
+              );
+              return;
+            }
+          }
+
+          if (seq === presetApplySeqRef.current) {
+            onNotice(`已切换至「${preset.name}」场景预设`);
+          }
+        });
+
+      presetApplyChainRef.current = task.catch(() => {});
+      await task;
     },
-    [onNotice, persistConfig, refreshGlossaryProfiles, setOverlayLocked],
+    [onNotice, refreshGlossaryProfiles, upsertScenePreset],
   );
 
   const closeFallbackDialog = useCallback(() => {
@@ -669,12 +1002,18 @@ export function useWorkbenchRuntime({
 
   const setSourceKindWithRefresh = useCallback(
     (kind: AudioSourceKind) => {
+      if (audioStatusRef.current.running) {
+        onNotice("捕获运行中，请先停止捕获后再切换音频源");
+        return;
+      }
+      pendingPresetAudioModeRef.current = null;
+      setPendingPresetAudioMode(null);
       setSourceKind(kind);
       if (kind === "process_loopback" && isTauriRuntime()) {
         void refreshInventory();
       }
     },
-    [refreshInventory],
+    [onNotice, refreshInventory],
   );
 
   return {
@@ -683,9 +1022,9 @@ export function useWorkbenchRuntime({
     inputDevices,
     processes,
     audioStatus,
-    audioLevel,
     sourceKind,
     setSourceKind: setSourceKindWithRefresh,
+    pendingPresetAudioMode,
     selectedOutputId,
     setSelectedOutputId,
     selectedInputId,
@@ -704,9 +1043,11 @@ export function useWorkbenchRuntime({
     asrConnection,
     asrBackend,
     subtitles,
+    sessionUtteranceCount,
     clearSubtitles,
     playingUtteranceId,
     togglePlayAudioClip,
+    stopAudioPlayback,
     applyScenePreset,
   };
 }

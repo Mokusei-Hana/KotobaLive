@@ -186,6 +186,7 @@ pub async fn add_note(
 }
 
 /// Builds the Anki note `fields` map according to user-configured `AnkiFieldMapping`.
+/// Escapes HTML metacharacters in plain text fields while keeping `[sound:...]` tags intact.
 /// If multiple slots map to the same Anki field, non-empty values are concatenated with `<br>`.
 pub fn build_note_fields(
     item: &VocabItem,
@@ -194,7 +195,7 @@ pub fn build_note_fields(
 ) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::<String, String>::new();
 
-    let mut push_slot = |target_field: &Option<String>, value: &str| {
+    let mut push_slot = |target_field: &Option<String>, value: &str, escape_html: bool| {
         let Some(field_name) = target_field
             .as_deref()
             .map(str::trim)
@@ -210,27 +211,53 @@ pub fn build_note_fields(
         if !entry.is_empty() {
             entry.push_str("<br>");
         }
-        entry.push_str(trimmed_val);
+        if escape_html {
+            entry.push_str(&escape_anki_html(trimmed_val));
+        } else {
+            entry.push_str(trimmed_val);
+        }
     };
 
-    push_slot(&mapping.word, &item.lemma);
-    push_slot(&mapping.surface, &item.surface);
-    push_slot(&mapping.reading, &item.reading);
-    push_slot(&mapping.pos, &item.pos);
-    push_slot(&mapping.meaning, &item.meaning_summary);
-    push_slot(&mapping.ai_note, item.ai_note.as_deref().unwrap_or(""));
-    push_slot(&mapping.example_sentence, &item.example_sentence_ja);
+    push_slot(&mapping.word, &item.lemma, true);
+    push_slot(&mapping.surface, &item.surface, true);
+    push_slot(&mapping.reading, &item.reading, true);
+    push_slot(&mapping.pos, &item.pos, true);
+    push_slot(&mapping.meaning, &item.meaning_summary, true);
+    push_slot(&mapping.ai_note, item.ai_note.as_deref().unwrap_or(""), true);
+    push_slot(&mapping.example_sentence, &item.example_sentence_ja, true);
     push_slot(
         &mapping.example_translation,
         item.example_translation.as_deref().unwrap_or(""),
+        true,
     );
 
     if let Some(filename) = audio_filename {
-        let sound_tag = format!("[sound:{filename}]");
-        push_slot(&mapping.audio, &sound_tag);
+        let clean_name = filename.trim().replace(['\r', '\n'], "");
+        if !clean_name.is_empty() {
+            let sound_tag = format!("[sound:{clean_name}]");
+            push_slot(&mapping.audio, &sound_tag, false);
+        }
     }
 
     fields
+}
+
+/// Escapes HTML characters so Japanese dictionary tags like `<名>` / `<自五>` or `&` render
+/// literally in Anki cards instead of being stripped as HTML markup.
+pub fn escape_anki_html(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 8);
+    for ch in normalized.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Combines item tags and extra push tags into Anki-safe tags (spaces normalized to `_`).
@@ -244,23 +271,55 @@ pub fn build_anki_tags(item_tags: &[String], extra_tags: &[String]) -> Vec<Strin
 }
 
 /// Derives a collision-safe ASCII filename for Anki's `collection.media` folder.
+/// Standard single-level ASCII managed clips keep a clean `kotobalive_<stem>.wav` name;
+/// paths with nested folders, non-ASCII characters, or sanitized punctuation append a short
+/// deterministic path hash so distinct clips can never collide and overwrite each other.
 pub fn build_anki_audio_filename(vocab_id: &str, audio_rel_path: &str) -> String {
-    let stem = std::path::Path::new(audio_rel_path)
+    let normalized_rel = audio_rel_path.trim().replace('\\', "/");
+    let stem = std::path::Path::new(&normalized_rel)
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(vocab_id);
 
-    let sanitized: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let mut sanitized = String::with_capacity(stem.len());
+    let mut lossy = false;
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            sanitized.push(c);
+        } else {
+            sanitized.push('_');
+            lossy = true;
+        }
+    }
 
-    format!("kotobalive_{sanitized}.wav")
+    // Check whether the path has nested subdirectories under `vocab_audio/` or non-standard structure.
+    let nested = normalized_rel
+        .strip_prefix("vocab_audio/")
+        .is_none_or(|rest| rest.contains('/'));
+
+    if lossy || nested || sanitized.is_empty() {
+        let hash_input = if normalized_rel.is_empty() {
+            vocab_id
+        } else {
+            &normalized_rel
+        };
+        let suffix = fnv1a_32(hash_input.as_bytes());
+        if sanitized.is_empty() {
+            format!("kotobalive_{suffix:08x}.wav")
+        } else {
+            format!("kotobalive_{sanitized}_{suffix:08x}.wav")
+        }
+    } else {
+        format!("kotobalive_{sanitized}.wav")
+    }
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }

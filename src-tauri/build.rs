@@ -1,6 +1,11 @@
 fn main() {
     configure_gpu_delayload();
-    tauri_build::build()
+    tauri_build::try_build(
+        tauri_build::Attributes::new().windows_attributes(
+            tauri_build::WindowsAttributes::new().window_icon_path("icons/icon.ico"),
+        ),
+    )
+    .expect("failed to run tauri-build");
 }
 
 /// On Windows MSVC builds with optional GPU features enabled, mark GPU runtime DLLs
@@ -45,11 +50,17 @@ fn configure_gpu_delayload() {
                     }
                 }
                 if !discovered.is_empty() {
+                    discovered.sort();
+                    discovered.dedup();
                     cuda_dlls = discovered;
                 }
             }
         }
 
+        println!(
+            "cargo:rustc-env=KOTOBALIVE_CUDA_DELAYLOAD_DLLS={}",
+            cuda_dlls.join(";")
+        );
         for dll in cuda_dlls {
             println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
         }

@@ -86,7 +86,7 @@ pub fn point_in_logical_rects(
 
 /// Pure state machine driving click-through transitions with edge-leave debouncing
 /// and drag/resize protection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HoverStateMachine {
     hovered: bool,
     leave_since: Option<Instant>,

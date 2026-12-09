@@ -22,7 +22,12 @@ import type {
   SubtitleEvent,
   SubtitleToken,
 } from "@/lib/ipc";
-import { type WorkbenchRuntime, getScenePresetIcon } from "../layout";
+import {
+  type WorkbenchRuntime,
+  getProcessOptionKey,
+  getScenePresetIcon,
+  parseProcessOptionKey,
+} from "../layout";
 import {
   LiveControlDock,
   type WorkbenchDisplayModeOverride,
@@ -51,6 +56,7 @@ export interface LiveSessionViewProps {
   onToggleFurigana: () => void;
   onNavigatePresets: () => void;
   onNavigateSettings: () => void;
+  onNavigateDictionarySettings?: () => void;
   /** Optional T12 vocabulary save handler forwarded to WordLookupPopover. */
   onSaveVocab?: (
     payload: WordLookupSavePayload,
@@ -75,6 +81,15 @@ function toAnchorRectLike(rect: DOMRect): AnchorRectLike {
   };
 }
 
+function anchorRectsEqual(a: AnchorRectLike, b: AnchorRectLike): boolean {
+  return (
+    Math.abs(a.top - b.top) < 0.5 &&
+    Math.abs(a.bottom - b.bottom) < 0.5 &&
+    Math.abs(a.left - b.left) < 0.5 &&
+    Math.abs(a.right - b.right) < 0.5
+  );
+}
+
 export function LiveSessionView({
   config,
   glossaryProfiles,
@@ -86,6 +101,7 @@ export function LiveSessionView({
   onToggleFurigana,
   onNavigatePresets,
   onNavigateSettings,
+  onNavigateDictionarySettings,
   onSaveVocab,
   isSavedVocab,
 }: LiveSessionViewProps) {
@@ -94,11 +110,23 @@ export function LiveSessionView({
   const [activeLookup, setActiveLookup] = useState<ActiveLookupState | null>(
     null,
   );
+  const selectedAnchorElRef = useRef<HTMLElement | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const isProcessPreviewEligible =
-    runtime.sourceKind === "process_loopback" &&
+    (runtime.audioStatus.running && runtime.audioStatus.active_mode
+      ? runtime.audioStatus.active_mode.mode === "process_loopback"
+      : runtime.sourceKind === "process_loopback") &&
     !runtime.audioStatus.degraded_from_process;
+
+  // Stop any audio clip playback started from the Live view when navigating away.
+  const stopAudioPlaybackRef = useRef(runtime.stopAudioPlayback);
+  stopAudioPlaybackRef.current = runtime.stopAudioPlayback;
+  useEffect(() => {
+    return () => {
+      stopAudioPlaybackRef.current();
+    };
+  }, []);
 
   // Auto-collapse preview cleanly when user switches away from ProcessLoopback mode.
   const prevEligibleRef = useRef(isProcessPreviewEligible);
@@ -111,16 +139,23 @@ export function LiveSessionView({
 
   const previewTarget = useMemo(() => {
     if (!isProcessPreviewEligible) {
-      return { pid: null, name: null };
+      return { pid: null, hwnd: null, name: null };
     }
     if (
       runtime.audioStatus.running &&
       runtime.audioStatus.active_mode?.mode === "process_loopback"
     ) {
       const activePid = runtime.audioStatus.active_mode.pid;
-      const matched = runtime.processes.find((p) => p.pid === activePid);
+      const activeHwnd = runtime.audioStatus.active_mode.window_hwnd ?? null;
+      const matched =
+        runtime.processes.find(
+          (p) =>
+            p.pid === activePid &&
+            (activeHwnd === null || (p.window_hwnd ?? null) === activeHwnd),
+        ) ?? runtime.processes.find((p) => p.pid === activePid);
       return {
         pid: activePid,
+        hwnd: activeHwnd ?? matched?.window_hwnd ?? null,
         name:
           runtime.audioStatus.target_label ??
           matched?.display_name ??
@@ -128,15 +163,19 @@ export function LiveSessionView({
           null,
       };
     }
-    const selectedNum = Number(runtime.selectedPid);
-    if (Number.isInteger(selectedNum) && selectedNum > 0) {
-      const matched = runtime.processes.find((p) => p.pid === selectedNum);
+    const parsedSelected = parseProcessOptionKey(runtime.selectedPid);
+    if (parsedSelected) {
+      const matched =
+        runtime.processes.find(
+          (p) => getProcessOptionKey(p) === runtime.selectedPid,
+        ) ?? runtime.processes.find((p) => p.pid === parsedSelected.pid);
       return {
-        pid: selectedNum,
+        pid: parsedSelected.pid,
+        hwnd: parsedSelected.windowHwnd ?? matched?.window_hwnd ?? null,
         name: matched?.display_name ?? matched?.process_name ?? null,
       };
     }
-    return { pid: null, name: null };
+    return { pid: null, hwnd: null, name: null };
   }, [
     isProcessPreviewEligible,
     runtime.audioStatus.active_mode,
@@ -159,15 +198,10 @@ export function LiveSessionView({
     [config.active_scene_preset_id, config.scene_presets],
   );
 
-  const activeGlossary = useMemo(() => {
-    if (activePreset?.glossary_profile_id) {
-      const bound = glossaryProfiles.find(
-        (g) => g.id === activePreset.glossary_profile_id,
-      );
-      if (bound) return bound;
-    }
-    return glossaryProfiles.find((g) => g.is_active) ?? null;
-  }, [activePreset?.glossary_profile_id, glossaryProfiles]);
+  const activeGlossary = useMemo(
+    () => glossaryProfiles.find((g) => g.is_active) ?? null,
+    [glossaryProfiles],
+  );
 
   const handleTokenClick = useCallback(
     ({
@@ -175,12 +209,15 @@ export function LiveSessionView({
       token,
       tokenIndex,
       anchorRect,
+      anchorEl,
     }: {
       utterance: SubtitleEvent;
       token: SubtitleToken;
       tokenIndex: number;
       anchorRect: DOMRect;
+      anchorEl: HTMLElement;
     }) => {
+      selectedAnchorElRef.current = anchorEl;
       setActiveLookup({
         utterance,
         token,
@@ -192,8 +229,100 @@ export function LiveSessionView({
   );
 
   const closeLookup = useCallback(() => {
+    selectedAnchorElRef.current = null;
     setActiveLookup(null);
   }, []);
+
+  // Keep popover anchored to its live token element across auto-scroll, translation wrapping,
+  // preview toggle, resize, and virtualization unmount.
+  const activeLookupUtteranceId = activeLookup?.utterance.utterance_id ?? null;
+  useEffect(() => {
+    if (!activeLookupUtteranceId) return;
+    const anchorEl = selectedAnchorElRef.current;
+    if (!anchorEl || !anchorEl.isConnected) {
+      closeLookup();
+      return;
+    }
+
+    const scrollContainer = anchorEl.closest(
+      "[data-subtitle-scroll-container]",
+    ) as HTMLElement | null;
+
+    let rafId: number | null = null;
+    const syncOrClose = () => {
+      rafId = null;
+      const el = selectedAnchorElRef.current;
+      if (!el || !el.isConnected) {
+        closeLookup();
+        return;
+      }
+      const rowId = el
+        .closest("[data-utterance-id]")
+        ?.getAttribute("data-utterance-id");
+      if (rowId && rowId !== activeLookupUtteranceId) {
+        closeLookup();
+        return;
+      }
+
+      const domRect = el.getBoundingClientRect();
+      if (domRect.width <= 0 || domRect.height <= 0) {
+        closeLookup();
+        return;
+      }
+      if (scrollContainer && scrollContainer.isConnected) {
+        const containerRect = scrollContainer.getBoundingClientRect();
+        if (
+          domRect.bottom <= containerRect.top + 2 ||
+          domRect.top >= containerRect.bottom - 2
+        ) {
+          closeLookup();
+          return;
+        }
+      }
+
+      const nextRect = toAnchorRectLike(domRect);
+      setActiveLookup((prev) => {
+        if (!prev || anchorRectsEqual(prev.anchorRect, nextRect)) {
+          return prev;
+        }
+        return { ...prev, anchorRect: nextRect };
+      });
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncOrClose);
+    };
+
+    scheduleSync();
+    scrollContainer?.addEventListener("scroll", scheduleSync, { passive: true });
+    window.addEventListener("resize", scheduleSync);
+
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleSync)
+        : null;
+    observer?.observe(anchorEl);
+    if (scrollContainer) {
+      observer?.observe(scrollContainer);
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      scrollContainer?.removeEventListener("scroll", scheduleSync);
+      window.removeEventListener("resize", scheduleSync);
+      observer?.disconnect();
+    };
+  }, [
+    activeLookupUtteranceId,
+    closeLookup,
+    previewOpen,
+    runtime.subtitles,
+    effectiveDisplayMode,
+    config.overlay.show_furigana,
+  ]);
 
   const selectedToken: ActiveWorkbenchTokenSelection | null = activeLookup
     ? {
@@ -234,7 +363,9 @@ export function LiveSessionView({
 
   const shouldIgnoreOutsideClick = useCallback((target: EventTarget | null) => {
     if (!(target instanceof Element)) return false;
-    return Boolean(target.closest("[data-workbench-subtitle-tokens]"));
+    return Boolean(
+      target.closest("[data-workbench-subtitle-tokens] [role='button']"),
+    );
   }, []);
 
   const ActivePresetIcon = getScenePresetIcon(activePreset?.icon ?? "sparkles");
@@ -303,8 +434,8 @@ export function LiveSessionView({
           </button>
 
           <span className="kl-tabular text-[11.5px] text-[var(--text-muted)]">
-            {runtime.subtitles.length > 0
-              ? `本次会话 ${runtime.subtitles.length} 句`
+            {runtime.sessionUtteranceCount > 0
+              ? `本次会话 ${runtime.sessionUtteranceCount} 句`
               : "点击任意日语词可查词"}
           </span>
 
@@ -329,6 +460,7 @@ export function LiveSessionView({
         open={previewOpen}
         isProcessMode={isProcessPreviewEligible}
         targetPid={previewTarget.pid}
+        targetHwnd={previewTarget.hwnd}
         targetName={previewTarget.name}
         onClose={() => setPreviewOpen(false)}
         onSwitchToProcessMode={() => runtime.setSourceKind("process_loopback")}
@@ -428,7 +560,7 @@ export function LiveSessionView({
         shouldIgnoreOutsideClick={shouldIgnoreOutsideClick}
         onOpenDictionarySettings={() => {
           closeLookup();
-          onNavigateSettings();
+          (onNavigateDictionarySettings ?? onNavigateSettings)();
         }}
       />
     </section>

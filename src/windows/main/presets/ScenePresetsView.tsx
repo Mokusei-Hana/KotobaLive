@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookMarked,
   Check,
@@ -37,7 +37,11 @@ import {
 export interface ScenePresetsViewProps {
   config: AppConfig;
   glossaryProfiles: GlossaryProfile[];
-  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onUpsertScenePreset: (
+    preset: ScenePreset,
+    activate: boolean,
+  ) => Promise<AppConfig>;
+  onDeleteScenePreset: (id: string) => Promise<AppConfig>;
   onApplyPreset: (preset: ScenePreset, configBase?: AppConfig) => Promise<void>;
   onOpenGlossaryProfile: (profileId: string | null) => void;
   onNotice: (status: string | null, error?: string | null) => void;
@@ -93,7 +97,8 @@ function normalizeNullableString(value: string): string | null {
 export function ScenePresetsView({
   config,
   glossaryProfiles,
-  onSaveConfig,
+  onUpsertScenePreset,
+  onDeleteScenePreset,
   onApplyPreset,
   onOpenGlossaryProfile,
   onNotice,
@@ -104,6 +109,7 @@ export function ScenePresetsView({
   const [draft, setDraft] = useState<ScenePreset | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [externalConflict, setExternalConflict] = useState(false);
 
   const persistedSelected = useMemo(
     () =>
@@ -113,21 +119,67 @@ export function ScenePresetsView({
     [config.scene_presets, selectedId],
   );
 
-  useEffect(() => {
-    if (persistedSelected) {
-      if (persistedSelected.id !== selectedId) {
-        setSelectedId(persistedSelected.id);
-      }
-      setDraft(cloneScenePreset(persistedSelected));
-    } else {
-      setDraft(null);
-    }
-  }, [persistedSelected, selectedId]);
+  const persistedFingerprint = useMemo(
+    () => (persistedSelected ? JSON.stringify(persistedSelected) : ""),
+    [persistedSelected],
+  );
+
+  const lastSyncedIdRef = useRef<string | null>(null);
+  const lastSyncedFingerprintRef = useRef<string>("");
 
   const isDirty = useMemo(() => {
     if (!draft || !persistedSelected) return false;
-    return JSON.stringify(draft) !== JSON.stringify(persistedSelected);
-  }, [draft, persistedSelected]);
+    return JSON.stringify(draft) !== persistedFingerprint;
+  }, [draft, persistedFingerprint, persistedSelected]);
+
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  // Sync draft only when switching presets OR when the selected preset's persisted content
+  // actually changed externally while clean (unrelated `config:updated` events never wipe edits).
+  useEffect(() => {
+    if (!persistedSelected) {
+      lastSyncedIdRef.current = null;
+      lastSyncedFingerprintRef.current = "";
+      setExternalConflict(false);
+      setDraft(null);
+      return;
+    }
+
+    if (persistedSelected.id !== selectedId) {
+      setSelectedId(persistedSelected.id);
+    }
+
+    const switchingPreset = lastSyncedIdRef.current !== persistedSelected.id;
+    const contentChanged =
+      persistedFingerprint !== lastSyncedFingerprintRef.current;
+
+    if (switchingPreset) {
+      lastSyncedIdRef.current = persistedSelected.id;
+      lastSyncedFingerprintRef.current = persistedFingerprint;
+      setExternalConflict(false);
+      setDraft(cloneScenePreset(persistedSelected));
+      return;
+    }
+
+    if (contentChanged) {
+      if (!isDirtyRef.current) {
+        lastSyncedFingerprintRef.current = persistedFingerprint;
+        setExternalConflict(false);
+        setDraft(cloneScenePreset(persistedSelected));
+      } else {
+        setExternalConflict(true);
+      }
+    }
+  }, [persistedFingerprint, persistedSelected, selectedId]);
+
+  const syncDraftFromPersisted = () => {
+    if (!persistedSelected) return;
+    lastSyncedIdRef.current = persistedSelected.id;
+    lastSyncedFingerprintRef.current = persistedFingerprint;
+    setExternalConflict(false);
+    setDraft(cloneScenePreset(persistedSelected));
+  };
 
   const isActivePreset = draft?.id === config.active_scene_preset_id;
 
@@ -208,22 +260,20 @@ export function ScenePresetsView({
       ),
     };
 
-    const nextPresets = config.scene_presets.map((p) =>
-      p.id === sanitized.id ? sanitized : p,
-    );
-    const nextConfig: AppConfig = {
-      ...config,
-      scene_presets: nextPresets,
-    };
-
     setSaving(true);
     try {
       if (activateAfterSave || sanitized.id === config.active_scene_preset_id) {
-        await onApplyPreset(sanitized, nextConfig);
+        await onApplyPreset(sanitized);
       } else {
-        await onSaveConfig(nextConfig);
+        await onUpsertScenePreset(sanitized, false);
         onNotice(`已保存场景预设「${sanitized.name}」`);
       }
+      lastSyncedIdRef.current = sanitized.id;
+      lastSyncedFingerprintRef.current = JSON.stringify(sanitized);
+      setExternalConflict(false);
+      setDraft(cloneScenePreset(sanitized));
+    } catch {
+      // Failure notice already surfaced; preserve draft so user does not lose edits.
     } finally {
       setSaving(false);
     }
@@ -255,12 +305,11 @@ export function ScenePresetsView({
 
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        scene_presets: [...config.scene_presets, newPreset],
-      });
+      await onUpsertScenePreset(newPreset, false);
       setSelectedId(newId);
       onNotice(`已新建场景预设「${newPreset.name}」`);
+    } catch {
+      // Error surfaced via store notice.
     } finally {
       setSaving(false);
     }
@@ -277,12 +326,11 @@ export function ScenePresetsView({
 
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        scene_presets: [...config.scene_presets, duplicated],
-      });
+      await onUpsertScenePreset(duplicated, false);
       setSelectedId(newId);
       onNotice(`已复制场景预设「${duplicated.name}」`);
+    } catch {
+      // Error surfaced via store notice.
     } finally {
       setSaving(false);
     }
@@ -293,23 +341,20 @@ export function ScenePresetsView({
     const restored = getBuiltinPresetDefault(draft.id);
     if (!restored) return;
 
-    const nextPresets = config.scene_presets.map((p) =>
-      p.id === restored.id ? restored : p,
-    );
-    const nextConfig: AppConfig = {
-      ...config,
-      scene_presets: nextPresets,
-    };
-
     setSaving(true);
     try {
       if (restored.id === config.active_scene_preset_id) {
-        await onApplyPreset(restored, nextConfig);
+        await onApplyPreset(restored);
       } else {
-        await onSaveConfig(nextConfig);
+        await onUpsertScenePreset(restored, false);
       }
+      lastSyncedIdRef.current = restored.id;
+      lastSyncedFingerprintRef.current = JSON.stringify(restored);
+      setExternalConflict(false);
       setDraft(restored);
       onNotice(`已将「${restored.name}」恢复为内置默认参数`);
+    } catch {
+      // Error surfaced via store notice; preserve draft.
     } finally {
       setSaving(false);
     }
@@ -317,30 +362,27 @@ export function ScenePresetsView({
 
   const handleConfirmDelete = async () => {
     if (!draft || draft.is_builtin) return;
+    const deletedId = draft.id;
+    const deletedName = draft.name;
+    const wasActive = config.active_scene_preset_id === deletedId;
     setDeleteDialogOpen(false);
-    const remaining = config.scene_presets.filter((p) => p.id !== draft.id);
-    const fallbackPreset =
-      remaining.find((p) => p.id === "idol_live") ?? remaining[0];
-    if (!fallbackPreset) return;
-
-    const wasActive = config.active_scene_preset_id === draft.id;
-    const nextConfig: AppConfig = {
-      ...config,
-      scene_presets: remaining,
-      active_scene_preset_id: wasActive
-        ? fallbackPreset.id
-        : config.active_scene_preset_id,
-    };
 
     setSaving(true);
     try {
-      if (wasActive) {
-        await onApplyPreset(fallbackPreset, nextConfig);
-      } else {
-        await onSaveConfig(nextConfig);
+      const updated = await onDeleteScenePreset(deletedId);
+      const nextFallback =
+        updated.scene_presets.find(
+          (p) => p.id === updated.active_scene_preset_id,
+        ) ?? updated.scene_presets[0];
+      if (wasActive && nextFallback) {
+        await onApplyPreset(nextFallback);
       }
-      setSelectedId(fallbackPreset.id);
-      onNotice(`已删除自定义场景「${draft.name}」`);
+      if (nextFallback) {
+        setSelectedId(nextFallback.id);
+      }
+      onNotice(`已删除自定义场景「${deletedName}」`);
+    } catch {
+      // Error surfaced via store notice.
     } finally {
       setSaving(false);
     }
@@ -458,6 +500,16 @@ export function ScenePresetsView({
             </Badge>
             {isActivePreset && <Badge tone="live">当前生效</Badge>}
             {isDirty && <Badge tone="warn">未保存</Badge>}
+            {externalConflict && (
+              <button
+                type="button"
+                onClick={syncDraftFromPersisted}
+                className="inline-flex items-center rounded-full border border-[var(--status-warn)]/40 bg-[var(--status-warn-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warn-text)] hover:opacity-90 cursor-pointer"
+                title="点击放弃当前草稿并同步外部最新保存的参数"
+              >
+                外部已更新 · 同步最新
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

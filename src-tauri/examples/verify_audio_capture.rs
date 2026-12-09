@@ -185,6 +185,7 @@ fn main() {
                 "mic" => AudioSourceMode::Microphone { device_id },
                 "process" => AudioSourceMode::ProcessLoopback {
                     pid: pid.expect("--pid is required when --source process"),
+                    window_hwnd: None,
                 },
                 other => panic!("unknown --source {other}"),
             };
@@ -266,7 +267,13 @@ fn main() {
                 .unwrap_or(10);
 
             let status = capture
-                .start_capture(AudioSourceMode::ProcessLoopback { pid }, false)
+                .start_capture(
+                    AudioSourceMode::ProcessLoopback {
+                        pid,
+                        window_hwnd: None,
+                    },
+                    false,
+                )
                 .expect("start_capture failed");
             println!("Watching PID {pid}: {status:?}");
 
@@ -312,7 +319,10 @@ fn main() {
             }];
             let mut source_labels = vec!["SystemDevice"];
             if let Some(p) = pid {
-                sources.push(AudioSourceMode::ProcessLoopback { pid: p });
+                sources.push(AudioSourceMode::ProcessLoopback {
+                    pid: p,
+                    window_hwnd: None,
+                });
                 source_labels.push("ProcessLoopback");
             } else if !caps.supports_process_loopback {
                 println!(

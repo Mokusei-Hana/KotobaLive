@@ -2,18 +2,18 @@ pub mod hit_test;
 pub mod platform;
 pub mod shortcuts;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_global_shortcut::Shortcut;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
-use crate::config::{AppConfig, ConfigStore};
+use crate::config::{AppConfig, ConfigStore, ShortcutSettings};
 use crate::db::{now_unix_ms, Database};
 use crate::error::{AppError, AppResult};
 
@@ -23,7 +23,7 @@ pub use hit_test::{
     DEFAULT_OVERLAY_WIDTH, LEAVE_DEBOUNCE, MAX_OVERLAY_HEIGHT, MAX_OVERLAY_WIDTH,
     MIN_OVERLAY_HEIGHT, MIN_OVERLAY_WIDTH,
 };
-pub use shortcuts::{handle_global_shortcut_event, ShortcutAction};
+pub use shortcuts::{handle_global_shortcut_event, ShortcutAction, ShortcutSyncFailure};
 
 const APP_META_OVERLAY_BOUNDS_KEY: &str = "overlay_bounds";
 const HIT_TEST_INTERVAL: Duration = Duration::from_millis(33); // ~30Hz
@@ -52,17 +52,54 @@ struct OverlayInner {
     locked: bool,
     hovered: bool,
     initialized: bool,
-    applying_bounds: bool,
+    applying_bounds_count: u32,
     shutdown: bool,
+    hover_epoch: u64,
     persist_seq: u64,
+    bounds_dirty: bool,
+    lock_persist_seq: u64,
     bounds: OverlayBounds,
     rects: Vec<LogicalRect>,
-    shortcuts: shortcuts::RegisteredShortcuts,
+}
+
+/// RAII decrement guard for `applying_bounds_count` so early errors never leave
+/// programmatic move/resize suppression permanently stuck.
+struct ApplyingBoundsGuard<'a> {
+    inner: &'a Mutex<OverlayInner>,
+}
+
+impl<'a> ApplyingBoundsGuard<'a> {
+    fn enter(inner: &'a Mutex<OverlayInner>) -> Self {
+        if let Ok(mut guard) = inner.lock() {
+            guard.applying_bounds_count = guard.applying_bounds_count.saturating_add(1);
+        }
+        Self { inner }
+    }
+}
+
+impl Drop for ApplyingBoundsGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.applying_bounds_count = guard.applying_bounds_count.saturating_sub(1);
+        }
+    }
 }
 
 pub struct OverlayManager {
     db: Database,
     config: Arc<ConfigStore>,
+    /// Serializes native overlay window operations (`show`/`hide`, `set_ignore_cursor_events`,
+    /// `set_geometry`, `save_bounds` window apply) so 30Hz hit-testing never races with
+    /// explicit lock/hide/resize calls. Lock order: `window_op_lock` -> `inner`.
+    window_op_lock: Arc<Mutex<()>>,
+    /// Serializes SQLite `overlay_bounds` writes across debounced drags, `save_bounds`, and `shutdown`.
+    bounds_db_lock: Arc<Mutex<()>>,
+    /// Serializes background persistence of `click_through_locked` from `toggle_locked`.
+    lock_persist_lock: Arc<Mutex<()>>,
+    /// Short-lived lock for `WM_HOTKEY` shortcut lookup; NEVER held during OS register/unregister.
+    shortcut_bindings: Arc<RwLock<Vec<(Shortcut, ShortcutAction)>>>,
+    /// Non-blocking channel feeding desired shortcut settings to the dedicated shortcut-sync task.
+    shortcut_tx: watch::Sender<Option<ShortcutSettings>>,
     inner: Arc<Mutex<OverlayInner>>,
     wake: Arc<Notify>,
 }
@@ -73,30 +110,43 @@ impl OverlayManager {
             .get()
             .map(|c| c.overlay.click_through_locked)
             .unwrap_or(false);
+        let (shortcut_tx, _) = watch::channel(None);
 
         Self {
             db,
             config,
+            window_op_lock: Arc::new(Mutex::new(())),
+            bounds_db_lock: Arc::new(Mutex::new(())),
+            lock_persist_lock: Arc::new(Mutex::new(())),
+            shortcut_bindings: Arc::new(RwLock::new(Vec::new())),
+            shortcut_tx,
             inner: Arc::new(Mutex::new(OverlayInner {
                 visible: false,
                 locked: initial_locked,
                 hovered: false,
                 initialized: false,
-                applying_bounds: false,
+                applying_bounds_count: 0,
                 shutdown: false,
+                hover_epoch: 0,
                 persist_seq: 0,
+                bounds_dirty: false,
+                lock_persist_seq: 0,
                 bounds: OverlayBounds::default(),
                 rects: Vec::new(),
-                shortcuts: shortcuts::RegisteredShortcuts::default(),
             })),
             wake: Arc::new(Notify::new()),
         }
     }
 
     /// Restores persisted overlay bounds (clamped to current monitors), configures initial
-    /// click-through state, registers global shortcuts, and starts the idle-safe 30Hz loop.
+    /// click-through state, registers global shortcuts, and starts the idle-safe 30Hz loop
+    /// plus dedicated deadlock-free shortcut synchronization worker.
     pub fn init_window_and_loop(self: &Arc<Self>, app: AppHandle) {
         if let Some(overlay) = app.get_webview_window("overlay") {
+            let _op = self
+                .window_op_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (monitors, primary_idx) = collect_monitors(&overlay);
             let loaded = load_bounds_from_db(&self.db);
             let resolved = match loaded {
@@ -107,8 +157,8 @@ impl OverlayManager {
                     .unwrap_or_default(),
             };
 
+            let _apply_guard = ApplyingBoundsGuard::enter(&self.inner);
             if let Ok(mut guard) = self.inner.lock() {
-                guard.applying_bounds = true;
                 guard.bounds = resolved.clone();
                 guard.visible = overlay.is_visible().unwrap_or(false);
             }
@@ -119,9 +169,9 @@ impl OverlayManager {
             if let Err(err) = overlay.set_ignore_cursor_events(true) {
                 warn!(error = %err, "Failed to set initial overlay click-through");
             }
+            drop(_apply_guard);
 
             if let Ok(mut guard) = self.inner.lock() {
-                guard.applying_bounds = false;
                 guard.initialized = true;
             }
 
@@ -135,11 +185,83 @@ impl OverlayManager {
             );
         }
 
+        // Initial shortcut registration runs directly on the setup (main) thread while holding
+        // NO `overlay.inner` or `ConfigStore::write_lock`.
+        let mut registered_shortcuts = shortcuts::RegisteredShortcuts::default();
         if let Ok(cfg) = self.config.get() {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.shortcuts.sync(&app, &cfg.shortcuts);
+            let (snapshot, failures) = registered_shortcuts.sync_incremental(&app, &cfg.shortcuts);
+            if let Ok(mut guard) = self.shortcut_bindings.write() {
+                *guard = snapshot;
+            }
+            if !failures.is_empty() {
+                let _ = app.emit("overlay:shortcut-error", &failures);
             }
         }
+
+        // Spawn dedicated shortcut-sync loop that reconciles config updates outside both
+        // `ConfigStore::write_lock` and `overlay.inner`, eliminating main-thread AB-BA deadlocks.
+        let mut shortcut_rx = self.shortcut_tx.subscribe();
+        let bindings_for_task = Arc::clone(&self.shortcut_bindings);
+        let inner_for_shortcuts = Arc::clone(&self.inner);
+        let app_for_shortcuts = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut state = registered_shortcuts;
+            loop {
+                if shortcut_rx.changed().await.is_err() {
+                    break;
+                }
+                let is_shutdown = inner_for_shortcuts
+                    .lock()
+                    .map(|g| g.shutdown)
+                    .unwrap_or(true);
+                let next = shortcut_rx.borrow_and_update().clone();
+                if is_shutdown {
+                    let app_shut = app_for_shortcuts.clone();
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                    let _ = app_for_shortcuts.run_on_main_thread(move || {
+                        let mut owned = state;
+                        owned.unregister_all(&app_shut);
+                        let _ = done_tx.send(());
+                    });
+                    let _ = done_rx.await;
+                    if let Ok(mut guard) = bindings_for_task.write() {
+                        guard.clear();
+                    }
+                    break;
+                }
+                let Some(next_settings) = next else {
+                    continue;
+                };
+
+                let app_run = app_for_shortcuts.clone();
+                let (res_tx, res_rx) = tokio::sync::oneshot::channel::<(
+                    shortcuts::RegisteredShortcuts,
+                    Vec<(Shortcut, ShortcutAction)>,
+                    Vec<ShortcutSyncFailure>,
+                )>();
+                let dispatch_res = app_for_shortcuts.run_on_main_thread(move || {
+                    let mut owned = state;
+                    let (snapshot, failures) = owned.sync_incremental(&app_run, &next_settings);
+                    let _ = res_tx.send((owned, snapshot, failures));
+                });
+                if let Err(err) = dispatch_res {
+                    warn!(error = %err, "Failed to dispatch shortcut sync onto main thread");
+                    break;
+                }
+                match res_rx.await {
+                    Ok((updated_state, snapshot, failures)) => {
+                        state = updated_state;
+                        if let Ok(mut guard) = bindings_for_task.write() {
+                            *guard = snapshot;
+                        }
+                        if !failures.is_empty() {
+                            let _ = app_for_shortcuts.emit("overlay:shortcut-error", &failures);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
 
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -148,10 +270,15 @@ impl OverlayManager {
     }
 
     pub fn resolve_shortcut(&self, shortcut: &Shortcut) -> Option<ShortcutAction> {
-        self.inner
-            .lock()
+        self.shortcut_bindings
+            .read()
             .ok()
-            .and_then(|guard| guard.shortcuts.resolve(shortcut))
+            .and_then(|bindings| {
+                bindings
+                    .iter()
+                    .find(|(registered, _)| registered == shortcut)
+                    .map(|(_, action)| *action)
+            })
     }
 
     pub fn set_interactive_rects(&self, rects: Vec<LogicalRect>) {
@@ -178,12 +305,29 @@ impl OverlayManager {
     }
 
     pub fn set_visibility(&self, app: &AppHandle, visible: bool) -> AppResult<bool> {
+        let _op = self
+            .window_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let overlay = app
             .get_webview_window("overlay")
             .ok_or_else(|| AppError::NotFound("overlay window".to_string()))?;
 
+        // Short-circuit redundant visibility calls so showing an already-visible hovered window
+        // never clobbers native click-through or desynchronizes HoverStateMachine.
+        {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| AppError::Internal("overlay lock poisoned".to_string()))?;
+            if guard.visible == visible {
+                return Ok(visible);
+            }
+        }
+
         if visible {
             let (monitors, primary_idx) = collect_monitors(&overlay);
+            let _apply_guard = ApplyingBoundsGuard::enter(&self.inner);
             let clamped = {
                 let mut guard = self
                     .inner
@@ -191,18 +335,27 @@ impl OverlayManager {
                     .map_err(|_| AppError::Internal("overlay lock poisoned".to_string()))?;
                 let next = clamp_bounds_to_monitors(&guard.bounds, &monitors, primary_idx);
                 guard.bounds = next.clone();
-                guard.applying_bounds = true;
                 next
             };
 
             let _ = apply_bounds_to_window(&overlay, &clamped);
             let _ = overlay.set_ignore_cursor_events(true);
             overlay.show()?;
+            drop(_apply_guard);
 
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.applying_bounds = false;
+            let was_hovered = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| AppError::Internal("overlay lock poisoned".to_string()))?;
                 guard.visible = true;
+                let prev = guard.hovered;
                 guard.hovered = false;
+                guard.hover_epoch = guard.hover_epoch.wrapping_add(1);
+                prev
+            };
+            if was_hovered {
+                let _ = app.emit("overlay:hover-state", OverlayHoverEvent { hovered: false });
             }
         } else {
             overlay.hide()?;
@@ -216,6 +369,7 @@ impl OverlayManager {
                 guard.visible = false;
                 let prev = guard.hovered;
                 guard.hovered = false;
+                guard.hover_epoch = guard.hover_epoch.wrapping_add(1);
                 prev
             };
             if was_hovered {
@@ -237,23 +391,21 @@ impl OverlayManager {
         self.set_visibility(app, !current)
     }
 
-    pub fn set_locked(
-        &self,
-        app: &AppHandle,
-        locked: bool,
-        sync_config: bool,
-    ) -> AppResult<bool> {
-        let was_hovered = {
+    fn apply_locked_under_op(&self, app: &AppHandle, locked: bool) -> AppResult<u64> {
+        let (was_hovered, seq) = {
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| AppError::Internal("overlay lock poisoned".to_string()))?;
             guard.locked = locked;
+            guard.lock_persist_seq = guard.lock_persist_seq.wrapping_add(1);
+            let seq = guard.lock_persist_seq;
             let prev = guard.hovered;
             if locked {
                 guard.hovered = false;
+                guard.hover_epoch = guard.hover_epoch.wrapping_add(1);
             }
-            prev
+            (prev, seq)
         };
 
         if locked {
@@ -267,25 +419,54 @@ impl OverlayManager {
 
         self.wake.notify_one();
         let _ = app.emit("overlay:lock-state", OverlayLockEvent { locked });
+        info!(locked, "Updated overlay click-through lock state");
+        Ok(seq)
+    }
+
+    pub fn set_locked(
+        &self,
+        app: &AppHandle,
+        locked: bool,
+        sync_config: bool,
+    ) -> AppResult<bool> {
+        let seq = {
+            let _op = self
+                .window_op_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.apply_locked_under_op(app, locked)?
+        };
 
         if sync_config {
-            if let Ok(mut cfg) = self.config.get() {
-                if cfg.overlay.click_through_locked != locked {
-                    cfg.overlay.click_through_locked = locked;
-                    if let Ok(updated) = self.config.update(cfg) {
-                        let _ = app.emit("config:updated", &updated);
-                    }
-                }
-            }
+            self.persist_latest_locked_if_current(seq);
         }
 
-        info!(locked, "Updated overlay click-through lock state");
         Ok(locked)
     }
 
     pub fn toggle_locked(&self, app: &AppHandle) -> AppResult<bool> {
-        let current = self.inner.lock().map(|g| g.locked).unwrap_or(false);
-        self.set_locked(app, !current, true)
+        let (actual, seq) = {
+            let _op = self
+                .window_op_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = self.inner.lock().map(|g| g.locked).unwrap_or(false);
+            let next = !current;
+            let seq = self.apply_locked_under_op(app, next)?;
+            (next, seq)
+        };
+
+        let config = self.config.clone();
+        let inner = Arc::clone(&self.inner);
+        let lock_persist_lock = Arc::clone(&self.lock_persist_lock);
+        tauri::async_runtime::spawn_blocking(move || {
+            persist_locked_serialized(&config, &inner, &lock_persist_lock, seq);
+        });
+        Ok(actual)
+    }
+
+    fn persist_latest_locked_if_current(&self, expected_seq: u64) {
+        persist_locked_serialized(&self.config, &self.inner, &self.lock_persist_lock, expected_seq);
     }
 
     /// Applies and updates overlay geometry in memory without immediate disk write
@@ -298,6 +479,10 @@ impl OverlayManager {
         width: f64,
         height: f64,
     ) -> AppResult<OverlayBounds> {
+        let _op = self
+            .window_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let overlay = app
             .get_webview_window("overlay")
             .ok_or_else(|| AppError::NotFound("overlay window".to_string()))?;
@@ -313,52 +498,67 @@ impl OverlayManager {
         };
         let clamped = clamp_bounds_to_monitors(&candidate, &monitors, primary_idx);
 
+        let _apply_guard = ApplyingBoundsGuard::enter(&self.inner);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.applying_bounds = true;
             guard.bounds = clamped.clone();
         }
-        let apply_res = apply_bounds_to_window(&overlay, &clamped);
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.applying_bounds = false;
-        }
-        apply_res?;
-
+        apply_bounds_to_window(&overlay, &clamped)?;
         Ok(clamped)
     }
 
     /// Clamps, applies if needed, and persists overlay bounds to SQLite `app_meta`.
     pub fn save_bounds(&self, app: &AppHandle, bounds: OverlayBounds) -> AppResult<OverlayBounds> {
-        let clamped = if let Some(overlay) = app.get_webview_window("overlay") {
-            let (monitors, primary_idx) = collect_monitors(&overlay);
-            let next = clamp_bounds_to_monitors(&bounds, &monitors, primary_idx);
-            let should_apply = self
-                .inner
+        let (clamped, seq) = {
+            let _op = self
+                .window_op_lock
                 .lock()
-                .map(|g| g.bounds != next)
-                .unwrap_or(true);
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let (monitors, primary_idx) = collect_monitors(&overlay);
+                let next = clamp_bounds_to_monitors(&bounds, &monitors, primary_idx);
+                let should_apply = self
+                    .inner
+                    .lock()
+                    .map(|g| g.bounds != next)
+                    .unwrap_or(true);
 
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.applying_bounds = true;
-                guard.bounds = next.clone();
-                guard.persist_seq = guard.persist_seq.wrapping_add(1);
+                let _apply_guard = ApplyingBoundsGuard::enter(&self.inner);
+                let seq = if let Ok(mut guard) = self.inner.lock() {
+                    guard.bounds = next.clone();
+                    guard.bounds_dirty = true;
+                    guard.persist_seq = guard.persist_seq.wrapping_add(1);
+                    guard.persist_seq
+                } else {
+                    0
+                };
+                if should_apply {
+                    let _ = apply_bounds_to_window(&overlay, &next);
+                }
+                (next, seq)
+            } else {
+                let next = clamp_bounds_to_monitors(&bounds, &[], 0);
+                let seq = if let Ok(mut guard) = self.inner.lock() {
+                    guard.bounds = next.clone();
+                    guard.bounds_dirty = true;
+                    guard.persist_seq = guard.persist_seq.wrapping_add(1);
+                    guard.persist_seq
+                } else {
+                    0
+                };
+                (next, seq)
             }
-            if should_apply {
-                let _ = apply_bounds_to_window(&overlay, &next);
-            }
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.applying_bounds = false;
-            }
-            next
-        } else {
-            let next = clamp_bounds_to_monitors(&bounds, &[], 0);
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.bounds = next.clone();
-                guard.persist_seq = guard.persist_seq.wrapping_add(1);
-            }
-            next
         };
 
+        let _db_guard = self
+            .bounds_db_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         save_bounds_to_db(&self.db, &clamped)?;
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.persist_seq == seq {
+                guard.bounds_dirty = false;
+            }
+        }
         Ok(clamped)
     }
 
@@ -385,10 +585,11 @@ impl OverlayManager {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
-            if !guard.initialized || guard.applying_bounds || !guard.visible {
+            if !guard.initialized || guard.applying_bounds_count > 0 || !guard.visible {
                 return;
             }
             guard.bounds = next_bounds;
+            guard.bounds_dirty = true;
             guard.persist_seq = guard.persist_seq.wrapping_add(1);
             guard.persist_seq
         };
@@ -396,22 +597,34 @@ impl OverlayManager {
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(BOUNDS_PERSIST_DEBOUNCE).await;
-            let snapshot = {
-                let Ok(guard) = manager.inner.lock() else {
-                    return;
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _db_guard = manager
+                    .bounds_db_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let snapshot = {
+                    let Ok(guard) = manager.inner.lock() else {
+                        return;
+                    };
+                    if !guard.bounds_dirty || guard.persist_seq != seq || guard.shutdown {
+                        return;
+                    }
+                    guard.bounds.clone()
                 };
-                if guard.persist_seq != seq || guard.shutdown {
-                    return;
+                if save_bounds_to_db(&manager.db, &snapshot).is_ok() {
+                    if let Ok(mut guard) = manager.inner.lock() {
+                        if guard.persist_seq == seq {
+                            guard.bounds_dirty = false;
+                        }
+                    }
                 }
-                guard.bounds.clone()
-            };
-            let db = manager.db.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || save_bounds_to_db(&db, &snapshot))
-                .await;
+            })
+            .await;
         });
     }
 
-    /// Synchronizes overlay lock state and global shortcuts whenever `AppConfig` changes.
+    /// Synchronizes overlay lock state and dispatches deadlock-free shortcut reconciliation
+    /// whenever `AppConfig` changes.
     pub fn on_config_updated(&self, app: &AppHandle, config: &AppConfig) {
         let locked_changed = self
             .inner
@@ -422,44 +635,86 @@ impl OverlayManager {
             let _ = self.set_locked(app, config.overlay.click_through_locked, false);
         }
 
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.shortcuts.sync(app, &config.shortcuts);
-        }
+        // Enqueue shortcut sync non-blockingly so we NEVER hold `ConfigStore::write_lock`
+        // or `overlay.inner` while `tauri-plugin-global-shortcut` dispatches onto the main thread.
+        let _ = self.shortcut_tx.send(Some(config.shortcuts.clone()));
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let dirty_bounds = if let Ok(mut guard) = self.inner.lock() {
             guard.shutdown = true;
             guard.visible = false;
+            guard.hover_epoch = guard.hover_epoch.wrapping_add(1);
+            if guard.bounds_dirty {
+                guard.bounds_dirty = false;
+                Some(guard.bounds.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Flush any pending debounced drag position before exit so final bounds are never lost.
+        if let Some(bounds) = dirty_bounds {
+            let _db_guard = self
+                .bounds_db_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = save_bounds_to_db(&self.db, &bounds);
         }
-        self.wake.notify_waiters();
+
+        // Wake the shortcut-sync worker to unregister and exit, and wake the single hit-test loop
+        // with a stored permit (`notify_one`) so shutdown can never lose a wakeup.
+        let _ = self.shortcut_tx.send(None);
+        self.wake.notify_one();
     }
 
     async fn run_hit_test_loop(&self, app: AppHandle) {
         let mut sm = HoverStateMachine::new(LEAVE_DEBOUNCE);
+        let mut local_epoch: u64 = 0;
         let mut ticker = interval(HIT_TEST_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            let (should_poll, shutdown) = self
+            let (should_poll, shutdown, epoch) = self
                 .inner
                 .lock()
-                .map(|g| (g.visible && !g.locked && !g.shutdown, g.shutdown))
-                .unwrap_or((false, true));
+                .map(|g| (g.visible && !g.locked && !g.shutdown, g.shutdown, g.hover_epoch))
+                .unwrap_or((false, true, local_epoch));
 
             if shutdown {
                 break;
             }
 
+            if epoch != local_epoch {
+                let _ = sm.reset();
+                local_epoch = epoch;
+            }
+
             if !should_poll {
                 if let Some(false) = sm.reset() {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.hovered = false;
-                    }
-                    if let Some(overlay) = app.get_webview_window("overlay") {
-                        let _ = overlay.set_ignore_cursor_events(true);
-                    }
-                    let _ = app.emit("overlay:hover-state", OverlayHoverEvent { hovered: false });
+                    let window_op_lock = Arc::clone(&self.window_op_lock);
+                    let inner = Arc::clone(&self.inner);
+                    let app_reset = app.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _op = window_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_hovered = if let Ok(mut guard) = inner.lock() {
+                            let prev = guard.hovered;
+                            guard.hovered = false;
+                            prev
+                        } else {
+                            false
+                        };
+                        if let Some(overlay) = app_reset.get_webview_window("overlay") {
+                            let _ = overlay.set_ignore_cursor_events(true);
+                        }
+                        if was_hovered {
+                            let _ = app_reset
+                                .emit("overlay:hover-state", OverlayHoverEvent { hovered: false });
+                        }
+                    })
+                    .await;
                 }
                 self.wake.notified().await;
                 ticker.reset();
@@ -485,41 +740,111 @@ impl OverlayManager {
             };
             let scale = overlay.scale_factor().unwrap_or(1.0);
 
-            let (rects, active) = match self.inner.lock() {
-                Ok(guard) => (guard.rects.clone(), guard.visible && !guard.locked && !guard.shutdown),
+            let (rects, active, sample_epoch) = match self.inner.lock() {
+                Ok(guard) => (
+                    guard.rects.clone(),
+                    guard.visible && !guard.locked && !guard.shutdown,
+                    guard.hover_epoch,
+                ),
                 Err(_) => break,
             };
+            if sample_epoch != local_epoch {
+                let _ = sm.reset();
+                local_epoch = sample_epoch;
+                continue;
+            }
             if !active {
                 continue;
             }
 
             let is_hit = point_in_logical_rects(cursor_phys, (win_pos.x, win_pos.y), scale, &rects);
             let button_down = platform::is_primary_mouse_button_down();
-            if let Some(next_hovered) = sm.update(is_hit, button_down, Instant::now()) {
-                if let Ok(mut guard) = self.inner.lock() {
-                    // Guard against concurrent hide/lock between sample and transition.
-                    if !guard.visible || guard.locked {
-                        let _ = sm.reset();
-                        guard.hovered = false;
-                        let _ = overlay.set_ignore_cursor_events(true);
-                        continue;
+            let mut candidate_sm = sm.clone();
+            if let Some(next_hovered) = candidate_sm.update(is_hit, button_down, Instant::now()) {
+                let window_op_lock = Arc::clone(&self.window_op_lock);
+                let inner = Arc::clone(&self.inner);
+                let app_apply = app.clone();
+                let apply_outcome = tauri::async_runtime::spawn_blocking(move || {
+                    let _op = window_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    {
+                        let Ok(guard) = inner.lock() else {
+                            return HoverApplyOutcome::Stale;
+                        };
+                        if !guard.visible
+                            || guard.locked
+                            || guard.shutdown
+                            || guard.hover_epoch != sample_epoch
+                        {
+                            return HoverApplyOutcome::Stale;
+                        }
                     }
-                    guard.hovered = next_hovered;
-                }
 
-                let ignore = !next_hovered;
-                if let Err(err) = overlay.set_ignore_cursor_events(ignore) {
-                    debug!(error = %err, ignore, "set_ignore_cursor_events failed");
+                    let ignore = !next_hovered;
+                    if let Err(err) = overlay.set_ignore_cursor_events(ignore) {
+                        debug!(error = %err, ignore, "set_ignore_cursor_events failed; will retry");
+                        return HoverApplyOutcome::Retry;
+                    }
+
+                    if let Ok(mut guard) = inner.lock() {
+                        guard.hovered = next_hovered;
+                    }
+                    let _ = app_apply.emit(
+                        "overlay:hover-state",
+                        OverlayHoverEvent {
+                            hovered: next_hovered,
+                        },
+                    );
+                    HoverApplyOutcome::Applied
+                })
+                .await
+                .unwrap_or(HoverApplyOutcome::Retry);
+
+                match apply_outcome {
+                    HoverApplyOutcome::Applied => {
+                        sm = candidate_sm;
+                    }
+                    HoverApplyOutcome::Stale => {
+                        let _ = sm.reset();
+                    }
+                    HoverApplyOutcome::Retry => {
+                        // Keep previous `sm` state so the next 33ms tick retries the OS call.
+                    }
                 }
-                let _ = app.emit(
-                    "overlay:hover-state",
-                    OverlayHoverEvent {
-                        hovered: next_hovered,
-                    },
-                );
             }
         }
     }
+}
+
+enum HoverApplyOutcome {
+    Applied,
+    Stale,
+    Retry,
+}
+
+fn persist_locked_serialized(
+    config: &Arc<ConfigStore>,
+    inner: &Arc<Mutex<OverlayInner>>,
+    lock_persist_lock: &Arc<Mutex<()>>,
+    expected_seq: u64,
+) {
+    let _persist_guard = lock_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = {
+        let Ok(guard) = inner.lock() else {
+            return;
+        };
+        if guard.lock_persist_seq != expected_seq {
+            // A newer toggle/set_locked has already superseded this write; skip stale value.
+            return;
+        }
+        guard.locked
+    };
+    let _ = config.update_with_if_changed(|cfg| {
+        if cfg.overlay.click_through_locked == latest {
+            return false;
+        }
+        cfg.overlay.click_through_locked = latest;
+        true
+    });
 }
 
 fn collect_monitors(window: &WebviewWindow) -> (Vec<MonitorRect>, usize) {
@@ -636,5 +961,35 @@ mod tests {
         };
         save_bounds_to_db(&db, &updated).expect("update bounds");
         assert_eq!(load_bounds_from_db(&db).expect("reload"), updated);
+    }
+
+    #[test]
+    fn shutdown_flushes_dirty_overlay_bounds_to_db() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kotoba-overlay-shutdown-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Database::open(&tmp.join("app.db")).unwrap();
+        let cfg = Arc::new(ConfigStore::load_or_init(tmp.join("config.json")).unwrap());
+        let mgr = OverlayManager::new(db.clone(), cfg);
+
+        let moved = OverlayBounds {
+            x: 240,
+            y: 520,
+            width: 780.0,
+            height: 190.0,
+            scale_factor: 1.25,
+        };
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.bounds = moved.clone();
+            guard.bounds_dirty = true;
+            guard.persist_seq = 1;
+        }
+
+        mgr.shutdown();
+        assert_eq!(load_bounds_from_db(&db), Some(moved));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

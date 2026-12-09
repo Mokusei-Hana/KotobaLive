@@ -206,7 +206,7 @@ export interface GlossaryImportResult {
 
 export type AudioSourceMode =
   | { mode: "system_device"; device_id?: string | null }
-  | { mode: "process_loopback"; pid: number }
+  | { mode: "process_loopback"; pid: number; window_hwnd?: number | null }
   | { mode: "microphone"; device_id?: string | null };
 
 export interface AudioCaptureCapabilities {
@@ -229,6 +229,7 @@ export interface AudioInputDevice {
 
 export interface AudioProcessSession {
   pid: number;
+  window_hwnd?: number | null;
   process_name: string;
   display_name: string;
   is_active: boolean;
@@ -645,6 +646,22 @@ export interface OverlayLockEvent {
   locked: boolean;
 }
 
+export interface OverlaySettingsPatch {
+  display_mode?: SubtitleDisplayMode;
+  show_furigana?: boolean;
+  click_through_locked?: boolean;
+  opacity?: number;
+  max_lines?: number;
+  font_size?: number;
+  ruby_size?: number;
+}
+
+export interface ShortcutSyncFailure {
+  action: string;
+  shortcut: string;
+  reason: string;
+}
+
 export type AsrStage = "partial" | "final";
 
 export interface AsrOutputEvent {
@@ -747,6 +764,12 @@ export const ipc = {
   configGet: () => invoke<AppConfig>("config_get"),
   configUpdate: (config: AppConfig) =>
     invoke<AppConfig>("config_update", { config }),
+  configSetTheme: (theme: ThemeMode) =>
+    invoke<AppConfig>("config_set_theme", { theme }),
+  scenePresetUpsert: (preset: ScenePreset, activate: boolean) =>
+    invoke<AppConfig>("scene_preset_upsert", { preset, activate }),
+  scenePresetDelete: (id: string) =>
+    invoke<AppConfig>("scene_preset_delete", { id }),
   onConfigUpdated: (handler: (config: AppConfig) => void): Promise<UnlistenFn> =>
     listen<AppConfig>("config:updated", (e) => handler(e.payload)),
 
@@ -781,6 +804,8 @@ export const ipc = {
       profileId: profileId ?? null,
     }),
 
+  overlayPatchSettings: (patch: OverlaySettingsPatch) =>
+    invoke<AppConfig>("overlay_patch_settings", { patch }),
   overlayToggleVisibility: (visible: boolean) =>
     invoke<boolean>("overlay_toggle_visibility", { visible }),
   overlaySetInteractiveRects: (rects: LogicalRect[]) =>
@@ -804,6 +829,12 @@ export const ipc = {
     handler: (event: OverlayLockEvent) => void,
   ): Promise<UnlistenFn> =>
     listen<OverlayLockEvent>("overlay:lock-state", (e) => handler(e.payload)),
+  onOverlayShortcutError: (
+    handler: (failures: ShortcutSyncFailure[]) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ShortcutSyncFailure[]>("overlay:shortcut-error", (e) =>
+      handler(e.payload),
+    ),
   onSubtitleUpdate: (
     handler: (event: SubtitleEvent) => void,
   ): Promise<UnlistenFn> =>
@@ -837,9 +868,11 @@ export const ipc = {
   previewCaptureWindow: async (
     pid: number,
     maxWidth = 480,
+    windowHwnd?: number | null,
   ): Promise<WindowPreviewFrame> => {
     const raw = await invoke<ArrayBuffer>("preview_capture_window", {
       pid,
+      windowHwnd: windowHwnd ?? null,
       maxWidth,
     });
     return parseWindowPreviewPacket(raw);

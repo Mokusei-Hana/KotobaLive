@@ -415,6 +415,7 @@ export function DictionariesSection({
 
                     <div className="mx-1">
                       <Switch
+                        aria-label={`启用词典 ${dict.title}`}
                         checked={dict.enabled}
                         disabled={isBusy}
                         onChange={(checked) =>

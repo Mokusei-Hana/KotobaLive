@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tauri::image::Image;
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
+
+const TRAY_ICON_MASTER_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
 
 use crate::config::AppConfig;
 use crate::AppState;
@@ -40,13 +43,202 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    if let Some(icon) = load_tray_icon(app) {
+        builder = builder.icon(icon);
     }
 
     builder.build(app)?;
     info!("System tray icon initialized");
     Ok(())
+}
+
+pub fn refresh_tray_icon(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Some(icon) = load_tray_icon(app) {
+        if let Err(err) = tray.set_icon(Some(icon)) {
+            warn!(error = %err, "Failed to refresh system tray icon");
+        }
+    }
+}
+
+fn load_tray_icon(app: &AppHandle) -> Option<Image<'static>> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((target_w, target_h)) = resolve_windows_tray_icon_size() {
+            match Image::from_bytes(TRAY_ICON_MASTER_PNG) {
+                Ok(master) => {
+                    let resized = downsample_rgba_lanczos2(
+                        master.rgba(),
+                        master.width(),
+                        master.height(),
+                        target_w,
+                        target_h,
+                    );
+                    return Some(Image::new_owned(resized, target_w, target_h));
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to decode master tray PNG; falling back to default icon");
+                }
+            }
+        }
+    }
+
+    app.default_window_icon()
+        .map(|icon| Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_tray_icon_size() -> Option<(u32, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SM_CYSMICON};
+
+    // SAFETY: Standard Win32 read-only system metrics query for the primary taskbar tray icon size.
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    if cx <= 0 || cy <= 0 {
+        return None;
+    }
+    Some(((cx as u32).clamp(16, 128), (cy as u32).clamp(16, 128)))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn lanczos2_kernel(x: f64) -> f64 {
+    const A: f64 = 2.0;
+    let ax = x.abs();
+    if ax < 1e-9 {
+        1.0
+    } else if ax < A {
+        let px = std::f64::consts::PI * ax;
+        (px.sin() / px) * ((px / A).sin() / (px / A))
+    } else {
+        0.0
+    }
+}
+
+/// High-quality separable Lanczos-2 downsampler in premultiplied alpha space so
+/// small tray icons (16px-48px) stay crisp with minimal ringing around rounded corners.
+#[cfg(any(target_os = "windows", test))]
+fn downsample_rgba_lanczos2(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    // Convert source to premultiplied [0.0, 1.0] RGBA floats.
+    let mut premul = vec![0.0_f64; sw * sh * 4];
+    for i in 0..(sw * sh) {
+        let a = f64::from(src[i * 4 + 3]) / 255.0;
+        premul[i * 4] = (f64::from(src[i * 4]) / 255.0) * a;
+        premul[i * 4 + 1] = (f64::from(src[i * 4 + 1]) / 255.0) * a;
+        premul[i * 4 + 2] = (f64::from(src[i * 4 + 2]) / 255.0) * a;
+        premul[i * 4 + 3] = a;
+    }
+
+    // Horizontal pass: sw x sh -> dw x sh
+    let scale_x = (sw as f64) / (dw as f64);
+    let support_x = 2.0 * scale_x.max(1.0);
+    let mut horiz = vec![0.0_f64; dw * sh * 4];
+
+    for dx in 0..dw {
+        let center = (dx as f64 + 0.5) * scale_x - 0.5;
+        let left = (center - support_x).floor().max(0.0) as usize;
+        let right = (center + support_x).ceil().min((sw - 1) as f64) as usize;
+        let filter_scale = scale_x.max(1.0);
+
+        let mut weights = Vec::with_capacity(right - left + 1);
+        let mut weight_sum = 0.0;
+        for sx in left..=right {
+            let w = lanczos2_kernel((sx as f64 - center) / filter_scale);
+            weights.push(w);
+            weight_sum += w;
+        }
+        if weight_sum.abs() < 1e-12 {
+            weight_sum = 1.0;
+        }
+
+        for y in 0..sh {
+            let mut acc = [0.0_f64; 4];
+            for (k, &w) in weights.iter().enumerate() {
+                let sx = left + k;
+                let idx = (y * sw + sx) * 4;
+                acc[0] += premul[idx] * w;
+                acc[1] += premul[idx + 1] * w;
+                acc[2] += premul[idx + 2] * w;
+                acc[3] += premul[idx + 3] * w;
+            }
+            let out_idx = (y * dw + dx) * 4;
+            horiz[out_idx] = acc[0] / weight_sum;
+            horiz[out_idx + 1] = acc[1] / weight_sum;
+            horiz[out_idx + 2] = acc[2] / weight_sum;
+            horiz[out_idx + 3] = acc[3] / weight_sum;
+        }
+    }
+
+    // Vertical pass: dw x sh -> dw x dh
+    let scale_y = (sh as f64) / (dh as f64);
+    let support_y = 2.0 * scale_y.max(1.0);
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let center = (dy as f64 + 0.5) * scale_y - 0.5;
+        let top = (center - support_y).floor().max(0.0) as usize;
+        let bottom = (center + support_y).ceil().min((sh - 1) as f64) as usize;
+        let filter_scale = scale_y.max(1.0);
+
+        let mut weights = Vec::with_capacity(bottom - top + 1);
+        let mut weight_sum = 0.0;
+        for sy in top..=bottom {
+            let w = lanczos2_kernel((sy as f64 - center) / filter_scale);
+            weights.push(w);
+            weight_sum += w;
+        }
+        if weight_sum.abs() < 1e-12 {
+            weight_sum = 1.0;
+        }
+
+        for dx in 0..dw {
+            let mut acc = [0.0_f64; 4];
+            for (k, &w) in weights.iter().enumerate() {
+                let sy = top + k;
+                let idx = (sy * dw + dx) * 4;
+                acc[0] += horiz[idx] * w;
+                acc[1] += horiz[idx + 1] * w;
+                acc[2] += horiz[idx + 2] * w;
+                acc[3] += horiz[idx + 3] * w;
+            }
+            let a = (acc[3] / weight_sum).clamp(0.0, 1.0);
+            let (r, g, b) = if a > 1e-6 {
+                (
+                    ((acc[0] / weight_sum) / a).clamp(0.0, 1.0),
+                    ((acc[1] / weight_sum) / a).clamp(0.0, 1.0),
+                    ((acc[2] / weight_sum) / a).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let out_idx = (dy * dw + dx) * 4;
+            out[out_idx] = (r * 255.0).round() as u8;
+            out[out_idx + 1] = (g * 255.0).round() as u8;
+            out[out_idx + 2] = (b * 255.0).round() as u8;
+            out[out_idx + 3] = (a * 255.0).round() as u8;
+        }
+    }
+
+    out
 }
 
 pub fn refresh_tray_menu(app: &AppHandle) {
@@ -98,14 +290,40 @@ pub fn graceful_shutdown_and_exit(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
             state.overlay.shutdown();
-            state.translation.cancel_all();
-            state.dictionary.cancel_all_ai_explains();
-            let _ = tokio::time::timeout(Duration::from_secs(4), state.asr.stop()).await;
+            state.dictionary.shutdown();
+
+            // 1. Stop audio capture first so no new PCM frames enter ASR during drain.
             let audio = state.audio.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = audio.stop_capture();
-            })
-            .await;
+            if tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    let _ = audio.stop_capture();
+                }),
+            )
+            .await
+            .is_err()
+            {
+                warn!("Timed out stopping audio capture during graceful shutdown");
+            }
+
+            // 2. Drain ASR trailing Final utterances and close the active recording session.
+            if tokio::time::timeout(Duration::from_secs(4), state.asr.stop())
+                .await
+                .is_err()
+            {
+                warn!("Timed out stopping ASR during graceful shutdown; ending active session record");
+                state.storage.end_live_session_if_any();
+            }
+
+            // 3. Give in-flight trailing Final translations a bounded window to commit before cancelling.
+            let _ = state
+                .translation
+                .drain_in_flight(Duration::from_millis(2500))
+                .await;
+            state.translation.cancel_all();
+            state.translation.clear_context();
+
+            // 4. Flush all queued utterances, translations, and session-end updates before exiting.
             let storage = state.storage.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 storage.shutdown();
@@ -277,25 +495,35 @@ fn apply_scene_preset_from_tray(app: AppHandle, preset_id: String) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        let Ok(mut cfg) = state.config.get() else {
-            return;
-        };
-        let Some(preset) = cfg.scene_presets.iter().find(|p| p.id == preset_id).cloned() else {
-            return;
-        };
-
-        cfg.active_scene_preset_id = preset.id.clone();
-        cfg.translation.enabled = preset.translation_enabled;
-        cfg.overlay.display_mode = preset.display_mode;
-        cfg.overlay.show_furigana = preset.show_furigana;
-        cfg.overlay.opacity = preset.overlay_opacity;
-        cfg.overlay.max_lines = preset.overlay_max_lines;
-        cfg.overlay.font_size = preset.overlay_font_size;
-        cfg.overlay.click_through_locked = preset.lock_click_through_on_start;
-
         let store = state.config.clone();
-        let updated = match tokio::task::spawn_blocking(move || store.update(cfg)).await {
-            Ok(Ok(u)) => u,
+        let target_preset_id = preset_id.clone();
+        let applied_preset = match tokio::task::spawn_blocking(move || {
+            let mut matched = None;
+            store.update_with_if_changed(|cfg| {
+                let Some(preset) = cfg
+                    .scene_presets
+                    .iter()
+                    .find(|p| p.id == target_preset_id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                cfg.active_scene_preset_id = preset.id.clone();
+                cfg.translation.enabled = preset.translation_enabled;
+                cfg.overlay.display_mode = preset.display_mode;
+                cfg.overlay.show_furigana = preset.show_furigana;
+                cfg.overlay.opacity = preset.overlay_opacity;
+                cfg.overlay.max_lines = preset.overlay_max_lines;
+                cfg.overlay.font_size = preset.overlay_font_size;
+                matched = Some(preset);
+                true
+            })?;
+            Ok::<_, crate::error::AppError>(matched)
+        })
+        .await
+        {
+            Ok(Ok(Some(preset))) => preset,
+            Ok(Ok(None)) => return,
             Ok(Err(err)) => {
                 warn!(error = %err, "Failed to persist scene preset switch from tray");
                 return;
@@ -306,17 +534,44 @@ fn apply_scene_preset_from_tray(app: AppHandle, preset_id: String) {
             }
         };
 
-        state.overlay.on_config_updated(&app, &updated);
-        state.translation.on_config_updated(&updated);
-
         let glossary = state.glossary.clone();
-        let profile_id = preset.glossary_profile_id.clone();
+        let profile_id = applied_preset.glossary_profile_id.clone();
         let _ = tokio::task::spawn_blocking(move || glossary.set_active_profile(profile_id)).await;
         state.asr.refresh_glossary_prompt(&state.glossary).await;
 
-        let _ = app.emit("config:updated", &updated);
-        let _ = app.emit("tray:scene-preset-applied", &preset.id);
-        refresh_tray_menu(&app);
-        info!(preset_id = %preset.id, name = %preset.name, "Applied scene preset from system tray");
+        let _ = app.emit("tray:scene-preset-applied", &applied_preset.id);
+        info!(preset_id = %applied_preset.id, name = %applied_preset.name, "Applied scene preset from system tray");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsamples_master_tray_png_to_exact_hidpi_tray_dimensions() {
+        let master = Image::from_bytes(TRAY_ICON_MASTER_PNG).expect("valid master PNG");
+        assert_eq!(master.width(), 256);
+        assert_eq!(master.height(), 256);
+
+        for size in [16u32, 20, 24, 28, 32, 48] {
+            let resized = downsample_rgba_lanczos2(
+                master.rgba(),
+                master.width(),
+                master.height(),
+                size,
+                size,
+            );
+            assert_eq!(resized.len(), (size * size * 4) as usize);
+            // Outer corner pixel must stay transparent (rounded icon corners).
+            assert!(
+                resized[3] <= 4,
+                "top-left corner should stay transparent at {size}px, got alpha={}",
+                resized[3]
+            );
+            // Center pixel must be opaque.
+            let mid = ((size / 2) * size + (size / 2)) as usize * 4;
+            assert_eq!(resized[mid + 3], 255, "center pixel should stay opaque at {size}px");
+        }
+    }
 }

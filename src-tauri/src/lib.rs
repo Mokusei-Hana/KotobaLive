@@ -27,8 +27,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use uuid::Uuid;
 
 use crate::asr::{
-    ActiveBackendInfo, AsrConnectionState, AsrConnectionStatusEvent, AsrEventSink, AsrManager,
-    AsrOutput, AsrOutputEvent, AsrStage, ModelDownloadProgressEvent,
+    ActiveBackendInfo, AsrConnectionStatusEvent, AsrEventSink, AsrManager, AsrOutput,
+    AsrOutputEvent, AsrStage, ModelDownloadProgressEvent,
 };
 use crate::audio::{
     create_audio_capture, AudioCapture, AudioEventSink, AudioLevelEvent, AudioRuntimeStatus,
@@ -111,7 +111,6 @@ struct TauriAsrEventSink {
     active_session_id: Mutex<Option<String>>,
     config: Arc<ConfigStore>,
     audio: Arc<dyn AudioCapture>,
-    glossary: GlossaryStore,
     storage: Arc<StorageService>,
     translation: Arc<TranslationService>,
 }
@@ -121,7 +120,6 @@ impl TauriAsrEventSink {
         app: AppHandle,
         config: Arc<ConfigStore>,
         audio: Arc<dyn AudioCapture>,
-        glossary: GlossaryStore,
         storage: Arc<StorageService>,
         translation: Arc<TranslationService>,
     ) -> Self {
@@ -130,23 +128,27 @@ impl TauriAsrEventSink {
             active_session_id: Mutex::new(None),
             config,
             audio,
-            glossary,
             storage,
             translation,
         }
     }
 
-    fn ensure_active_session(&self, provider_hint: Option<&str>) -> String {
+    fn start_session(&self, provider_hint: Option<&str>, started_at_ms: i64) -> String {
         let mut guard = match self.active_session_id.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(existing) = guard.as_ref() {
-            return existing.clone();
+        if let Some(prev_id) = guard.take() {
+            self.storage.clear_live_session(&prev_id);
+            self.storage.enqueue_end_session(prev_id, now_unix_ms());
         }
 
         let session_id = Uuid::new_v4().to_string();
-        let started_at = now_unix_ms();
+        let started_at = if started_at_ms > 0 {
+            started_at_ms
+        } else {
+            now_unix_ms()
+        };
         let audio_status = self.audio.status();
         let source_mode = match audio_status.active_mode.as_ref() {
             Some(AudioSourceMode::ProcessLoopback { .. }) => "process_loopback",
@@ -173,24 +175,32 @@ impl TauriAsrEventSink {
                 Ok(AsrProviderKind::OpenaiCompat) => "openai_compat".to_string(),
                 Err(_) => "unknown".to_string(),
             });
-        let glossary_profile_id = self
-            .glossary
-            .list_profiles()
-            .ok()
-            .and_then(|profiles| profiles.into_iter().find(|p| p.is_active).map(|p| p.id));
-
-        self.storage.enqueue_begin_session(NewSessionInput {
+        self.storage.set_live_session(Some(session_id.clone()));
+        self.storage.enqueue_begin_session_auto_glossary(NewSessionInput {
             id: session_id.clone(),
             title: source_label.clone(),
             source_label,
             source_mode,
             asr_provider,
-            glossary_profile_id,
+            glossary_profile_id: None,
             started_at,
         });
 
         *guard = Some(session_id.clone());
         session_id
+    }
+
+    fn ensure_active_session(&self, provider_hint: Option<&str>) -> String {
+        {
+            let guard = match self.active_session_id.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(existing) = guard.as_ref() {
+                return existing.clone();
+            }
+        }
+        self.start_session(provider_hint, now_unix_ms())
     }
 
     fn finish_active_session(&self) {
@@ -202,6 +212,7 @@ impl TauriAsrEventSink {
             guard.take()
         };
         if let Some(session_id) = ended {
+            self.storage.clear_live_session(&session_id);
             self.storage.enqueue_end_session(session_id, now_unix_ms());
         }
     }
@@ -252,31 +263,118 @@ impl AsrEventSink for TauriAsrEventSink {
     }
 
     fn on_connection_status(&self, status: AsrConnectionStatusEvent) {
-        if status.state == AsrConnectionState::Connected {
-            let _ = self.ensure_active_session(Some(&status.provider));
-        } else if status.state == AsrConnectionState::Stopped {
-            self.finish_active_session();
-            self.translation.cancel_all();
-            self.translation.clear_context();
-        }
         let _ = self.app.emit("asr:connection-status", &status);
+    }
+
+    fn on_session_started(&self, provider: &str, started_at_ms: i64) {
+        let _ = self.start_session(Some(provider), started_at_ms);
+    }
+
+    fn on_session_drained(&self, _provider: &str) {
+        self.finish_active_session();
     }
 }
 
-fn init_logging(logs_dir: &Path) -> WorkerGuard {
-    let file_appender = tracing_appender::rolling::daily(logs_dir, "kotobalive.log");
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-
+fn init_logging(logs_dir: &Path) -> Option<WorkerGuard> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("kotobalive_lib=info,info"));
 
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().compact())
-        .with(fmt::layer().with_ansi(false).with_writer(non_blocking))
-        .try_init();
+    match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("kotobalive.log")
+        .build(logs_dir)
+    {
+        Ok(file_appender) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().compact())
+                .with(fmt::layer().with_ansi(false).with_writer(non_blocking))
+                .try_init();
+            Some(guard)
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to initialize file logging in {}: {err}; falling back to console logging",
+                logs_dir.display()
+            );
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt::layer().compact())
+                .try_init();
+            None
+        }
+    }
+}
 
-    guard
+#[cfg(target_os = "windows")]
+fn apply_windows_window_icons(window: &tauri::WebviewWindow) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+        WM_SETICON,
+    };
+
+    // Matches `tauri_utils::platform::WINDOWS_APP_ICON_RESOURCE_ID` embedded by `tauri-build`.
+    const APP_ICON_RESOURCE_ID: usize = 32512;
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw_hwnd.0);
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let small_px = match (16.0 * scale).round() as i32 {
+        ..=20 => 16,
+        21..=28 => 24,
+        29..=40 => 32,
+        41..=56 => 48,
+        _ => 64,
+    };
+
+    // SAFETY: Loads OS-owned shared HICON handles (`LR_SHARED`) from the executable's embedded
+    // multi-layer `icon.ico` resource and binds `ICON_BIG` (256x256 for crisp taskbar / Alt+Tab
+    // rendering across all DPI scales) plus DPI-matched `ICON_SMALL` (for the title bar).
+    unsafe {
+        let Ok(hmodule) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinstance = HINSTANCE(hmodule.0);
+        let res_id = PCWSTR(APP_ICON_RESOURCE_ID as *const u16);
+
+        if let Ok(big_icon) = LoadImageW(
+            Some(hinstance),
+            res_id,
+            IMAGE_ICON,
+            256,
+            256,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big_icon.0 as isize)),
+            );
+        }
+
+        if let Ok(small_icon) = LoadImageW(
+            Some(hinstance),
+            res_id,
+            IMAGE_ICON,
+            small_px,
+            small_px,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small_icon.0 as isize)),
+            );
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -351,7 +449,6 @@ pub fn run() {
                 app.handle().clone(),
                 config.clone(),
                 audio.clone(),
-                glossary.clone(),
                 storage.clone(),
                 translation.clone(),
             ));
@@ -362,6 +459,20 @@ pub fn run() {
             )?);
             let overlay = Arc::new(OverlayManager::new(db.clone(), config.clone()));
             let _ = global_analyzer()?;
+
+            {
+                let app_handle = app.handle().clone();
+                let overlay_for_commit = overlay.clone();
+                let translation_for_commit = translation.clone();
+                let storage_for_commit = storage.clone();
+                config.set_on_commit(Arc::new(move |updated| {
+                    overlay_for_commit.on_config_updated(&app_handle, updated);
+                    translation_for_commit.on_config_updated(updated);
+                    storage_for_commit.enqueue_enforce_quota();
+                    let _ = app_handle.emit("config:updated", updated);
+                    tray::refresh_tray_menu(&app_handle);
+                }));
+            }
 
             info!(
                 data_dir = %paths.data_dir.display(),
@@ -381,8 +492,13 @@ pub fn run() {
                 translation,
                 dictionary,
                 overlay: overlay.clone(),
-                _log_guard: Mutex::new(Some(log_guard)),
+                _log_guard: Mutex::new(log_guard),
             });
+
+            #[cfg(target_os = "windows")]
+            if let Some(main) = app.get_webview_window("main") {
+                apply_windows_window_icons(&main);
+            }
 
             overlay.init_window_and_loop(app.handle().clone());
             if let Err(err) = tray::init_tray(app.handle()) {
@@ -392,8 +508,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match window.label() {
-            "main" => {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            "main" => match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let minimize_to_tray = window
                         .try_state::<AppState>()
@@ -407,7 +523,15 @@ pub fn run() {
                         tray::graceful_shutdown_and_exit(window.app_handle().clone());
                     }
                 }
-            }
+                #[cfg(target_os = "windows")]
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(main) = window.app_handle().get_webview_window("main") {
+                        apply_windows_window_icons(&main);
+                    }
+                    tray::refresh_tray_icon(window.app_handle());
+                }
+                _ => {}
+            },
             "overlay" => match event {
                 WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
@@ -432,6 +556,9 @@ pub fn run() {
             commands::app_ping,
             commands::config_get,
             commands::config_update,
+            commands::config_set_theme,
+            commands::scene_preset_upsert,
+            commands::scene_preset_delete,
             commands::glossary_list_profiles,
             commands::glossary_create_profile,
             commands::glossary_update_profile,
@@ -442,6 +569,7 @@ pub fn run() {
             commands::glossary_delete_entry,
             commands::glossary_export,
             commands::glossary_import,
+            commands::overlay_patch_settings,
             commands::overlay_toggle_visibility,
             commands::overlay_set_interactive_rects,
             commands::overlay_set_locked,

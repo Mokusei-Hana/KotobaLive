@@ -1,9 +1,10 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
@@ -306,12 +307,84 @@ impl LlmProfileConfig {
     }
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LlmProfilePatch {
+    id: Option<String>,
+    name: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    temperature: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    top_p: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_tokens: Option<Option<u32>>,
+    timeout_ms: Option<u64>,
+    context_window_sentences: Option<usize>,
+}
+
+fn deserialize_explain_model<'de, D>(deserializer: D) -> Result<LlmProfileConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let patch = LlmProfilePatch::deserialize(deserializer)?;
+    let mut cfg = LlmProfileConfig::default_explain();
+    if let Some(v) = patch.id {
+        cfg.id = v;
+    }
+    if let Some(v) = patch.name {
+        cfg.name = v;
+    }
+    if let Some(v) = patch.base_url {
+        cfg.base_url = v;
+    }
+    if let Some(v) = patch.api_key {
+        cfg.api_key = v;
+    }
+    if let Some(v) = patch.model {
+        cfg.model = v;
+    }
+    if let Some(v) = patch.system_prompt {
+        cfg.system_prompt = v;
+    }
+    if let Some(v) = patch.temperature {
+        cfg.temperature = v;
+    }
+    if let Some(v) = patch.top_p {
+        cfg.top_p = v;
+    }
+    if let Some(v) = patch.max_tokens {
+        cfg.max_tokens = v;
+    }
+    if let Some(v) = patch.timeout_ms {
+        cfg.timeout_ms = v;
+    }
+    if let Some(v) = patch.context_window_sentences {
+        cfg.context_window_sentences = v;
+    }
+    Ok(cfg)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslationSettings {
     pub enabled: bool,
     pub target_language: String,
     pub realtime_model: LlmProfileConfig,
+    #[serde(
+        default = "LlmProfileConfig::default_explain",
+        deserialize_with = "deserialize_explain_model"
+    )]
     pub explain_model: LlmProfileConfig,
     pub explain_follows_realtime: bool,
     #[serde(default)]
@@ -667,9 +740,13 @@ impl Default for AppConfig {
     }
 }
 
+type OnCommitHook = Arc<dyn Fn(&AppConfig) + Send + Sync>;
+
 pub struct ConfigStore {
     path: PathBuf,
     state: RwLock<AppConfig>,
+    write_lock: Mutex<()>,
+    on_commit: RwLock<Option<OnCommitHook>>,
 }
 
 impl ConfigStore {
@@ -686,7 +763,17 @@ impl ConfigStore {
         Ok(Self {
             path,
             state: RwLock::new(config),
+            write_lock: Mutex::new(()),
+            on_commit: RwLock::new(None),
         })
+    }
+
+    /// Registers a single post-commit listener invoked in strict commit order while holding the
+    /// serialized write lock (after disk flush and memory swap, without holding `state`).
+    pub fn set_on_commit(&self, hook: OnCommitHook) {
+        if let Ok(mut slot) = self.on_commit.write() {
+            *slot = Some(hook);
+        }
     }
 
     pub fn get(&self) -> AppResult<AppConfig> {
@@ -698,12 +785,57 @@ impl ConfigStore {
     }
 
     pub fn update(&self, config: AppConfig) -> AppResult<AppConfig> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| AppError::Internal("config lock poisoned".to_string()))?;
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config write lock poisoned".to_string()))?;
+        self.commit_locked(config)
+    }
+
+    /// Atomically reads the latest config, applies `mutate`, persists to disk, updates memory,
+    /// and notifies subscribers in strict commit order.
+    pub fn update_with<F>(&self, mutate: F) -> AppResult<AppConfig>
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config write lock poisoned".to_string()))?;
+        let mut next = self.get()?;
+        mutate(&mut next);
+        self.commit_locked(next)
+    }
+
+    /// Like `update_with`, but skips disk write and subscriber notification when `mutate` returns `false`.
+    pub fn update_with_if_changed<F>(&self, mutate: F) -> AppResult<Option<AppConfig>>
+    where
+        F: FnOnce(&mut AppConfig) -> bool,
+    {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| AppError::Internal("config write lock poisoned".to_string()))?;
+        let mut next = self.get()?;
+        if !mutate(&mut next) {
+            return Ok(None);
+        }
+        self.commit_locked(next).map(Some)
+    }
+
+    fn commit_locked(&self, config: AppConfig) -> AppResult<AppConfig> {
         write_json_atomic(&self.path, &config)?;
-        *guard = config.clone();
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| AppError::Internal("config lock poisoned".to_string()))?;
+            *guard = config.clone();
+        }
+        let hook = self.on_commit.read().ok().and_then(|slot| slot.clone());
+        if let Some(cb) = hook {
+            cb(&config);
+        }
         Ok(config)
     }
 }
@@ -713,14 +845,31 @@ fn write_json_atomic(path: &PathBuf, config: &AppConfig) -> AppResult<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!("{file_name}.{}.{}.tmp", std::process::id(), Uuid::new_v4().simple());
+    let tmp_path = path.with_file_name(tmp_name);
+
     let serialized = serde_json::to_vec_pretty(config)?;
-    {
-        let mut file = File::create(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(&serialized)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -897,5 +1046,34 @@ mod tests {
         let reloaded = ConfigStore::load_or_init(cfg_path).expect("reload");
         let loaded = reloaded.get().expect("get reloaded");
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn partial_explain_model_preserves_explain_defaults_and_explicit_nulls() {
+        let partial_json = r#"{
+            "translation": {
+                "explain_model": {
+                    "model": "deepseek-chat",
+                    "max_tokens": null
+                }
+            }
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(partial_json).expect("deserialize partial");
+        let defaults = LlmProfileConfig::default_explain();
+        assert_eq!(parsed.translation.explain_model.model, "deepseek-chat");
+        assert_eq!(parsed.translation.explain_model.max_tokens, None);
+        assert_eq!(
+            parsed.translation.explain_model.system_prompt,
+            defaults.system_prompt
+        );
+        assert_eq!(
+            parsed.translation.explain_model.timeout_ms,
+            defaults.timeout_ms
+        );
+        assert_eq!(
+            parsed.translation.explain_model.context_window_sentences,
+            defaults.context_window_sentences
+        );
+        assert_eq!(parsed.translation.explain_model.top_p, defaults.top_p);
     }
 }

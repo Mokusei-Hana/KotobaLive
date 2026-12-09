@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   AppWindow,
@@ -21,19 +22,95 @@ import {
   SegmentedTabs,
   Select,
 } from "@/design-system";
-import type {
-  AppConfig,
-  ScenePreset,
-  SubtitleDisplayMode,
+import {
+  type AppConfig,
+  type AudioLevelEvent,
+  type ScenePreset,
+  type SubtitleDisplayMode,
+  ipc,
 } from "@/lib/ipc";
 import {
   type AudioSourceKind,
   DEFAULT_DEVICE_OPTION,
   type WorkbenchRuntime,
+  getProcessOptionKey,
   getScenePresetIcon,
+  isTauriRuntime,
 } from "../layout";
 
 export type WorkbenchDisplayModeOverride = "follow" | SubtitleDisplayMode;
+
+function getSourceKindLabel(kind: AudioSourceKind): string {
+  switch (kind) {
+    case "process_loopback":
+      return "指定应用";
+    case "system_device":
+      return "整机系统音频";
+    case "microphone":
+      return "麦克风";
+  }
+}
+
+/** Isolated real-time audio level micro-bar so 18Hz `audio:level` updates never re-render MainApp or subtitle list. */
+function AudioLevelMeter({ running }: { running: boolean }) {
+  const [level, setLevel] = useState<AudioLevelEvent>({ rms: 0, peak: 0 });
+
+  useEffect(() => {
+    if (!running || !isTauriRuntime()) {
+      setLevel({ rms: 0, peak: 0 });
+      return;
+    }
+
+    let disposed = false;
+    const unlistenPromise = ipc
+      .onAudioLevel((ev) => {
+        if (!disposed) {
+          setLevel(ev);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
+    return () => {
+      disposed = true;
+      setLevel({ rms: 0, peak: 0 });
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [running]);
+
+  const rmsPct = running ? Math.min(100, Math.round(Math.sqrt(level.rms) * 100)) : 0;
+  const peakPct = running ? Math.min(100, Math.round(level.peak * 100)) : 0;
+
+  return (
+    <div className="flex min-w-[110px] max-w-[180px] flex-1 flex-col gap-1">
+      <div
+        aria-label="实时音频输入电平"
+        className="relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
+      >
+        <div
+          className="h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-[60ms]"
+          style={{ width: `${rmsPct}%` }}
+        />
+        {peakPct > 0 && (
+          <div
+            className="absolute top-0 h-full w-0.5 bg-[var(--text-primary)] opacity-55"
+            style={{ left: `${Math.min(99, peakPct)}%` }}
+          />
+        )}
+      </div>
+      <div className="kl-tabular flex items-center justify-between text-[10.5px] leading-none text-[var(--text-muted)]">
+        <span>{running ? "16kHz 实时监听" : "待机"}</span>
+        <span>{rmsPct}%</span>
+      </div>
+    </div>
+  );
+}
 
 export interface LiveControlDockProps {
   config: AppConfig;
@@ -60,19 +137,30 @@ export function LiveControlDock({
   onLocalDisplayModeChange,
   onOpenPresetsTab,
 }: LiveControlDockProps) {
-  const rmsPct = Math.min(100, Math.round(Math.sqrt(runtime.audioLevel.rms) * 100));
-  const peakPct = Math.min(100, Math.round(runtime.audioLevel.peak * 100));
+  const isRunning = runtime.audioStatus.running;
+  const activeMode = isRunning ? runtime.audioStatus.active_mode : null;
+  const displayedSourceKind: AudioSourceKind = activeMode
+    ? activeMode.mode
+    : runtime.sourceKind;
 
   const targetSelectOptions = (() => {
-    if (runtime.sourceKind === "process_loopback") {
+    if (activeMode) {
+      return [
+        {
+          value: "__active__",
+          label: `正在采集：${runtime.audioStatus.target_label ?? getSourceKindLabel(activeMode.mode)}（停止捕获后可切换）`,
+        },
+      ];
+    }
+    if (displayedSourceKind === "process_loopback") {
       return runtime.processes.length > 0
         ? runtime.processes.map((proc) => ({
-            value: String(proc.pid),
+            value: getProcessOptionKey(proc),
             label: `${proc.is_active ? "● " : proc.has_audio_session ? "○ " : "◇ "}${proc.display_name} (${proc.process_name})`,
           }))
         : [{ value: "", label: "未检测到可捕获应用（点右侧刷新）" }];
     }
-    if (runtime.sourceKind === "system_device") {
+    if (displayedSourceKind === "system_device") {
       return [
         { value: DEFAULT_DEVICE_OPTION, label: "跟随系统默认输出设备" },
         ...runtime.outputDevices.map((dev) => ({
@@ -90,17 +178,19 @@ export function LiveControlDock({
     ];
   })();
 
-  const targetSelectValue =
-    runtime.sourceKind === "process_loopback"
+  const targetSelectValue = activeMode
+    ? "__active__"
+    : displayedSourceKind === "process_loopback"
       ? runtime.selectedPid
-      : runtime.sourceKind === "system_device"
+      : displayedSourceKind === "system_device"
         ? runtime.selectedOutputId
         : runtime.selectedInputId;
 
   const handleTargetSelectChange = (value: string) => {
-    if (runtime.sourceKind === "process_loopback") {
+    if (isRunning) return;
+    if (displayedSourceKind === "process_loopback") {
       runtime.setSelectedPid(value);
-    } else if (runtime.sourceKind === "system_device") {
+    } else if (displayedSourceKind === "system_device") {
       runtime.setSelectedOutputId(value);
     } else {
       runtime.setSelectedInputId(value);
@@ -108,7 +198,7 @@ export function LiveControlDock({
   };
 
   const handleApplyPreset = (preset: ScenePreset) => {
-    void runtime.applyScenePreset(preset);
+    void runtime.applyScenePreset(preset).catch(() => {});
   };
 
   return (
@@ -177,12 +267,13 @@ export function LiveControlDock({
           </div>
         </div>
 
-        {/* Middle Row: 3-Source Audio Selector + Target Device/Process + Level Micro-Bar */}
+        {/* Middle Row: 3-Source Audio Selector + Target Device/Process */}
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedTabs<AudioSourceKind>
             aria-label="三源音频模式"
             variant="control"
-            value={runtime.sourceKind}
+            disabled={isRunning}
+            value={displayedSourceKind}
             onChange={runtime.setSourceKind}
             items={[
               {
@@ -213,6 +304,7 @@ export function LiveControlDock({
             <div className="min-w-0 flex-1">
               <Select
                 aria-label="选择音频目标"
+                disabled={isRunning}
                 value={targetSelectValue}
                 onChange={(e) => handleTargetSelectChange(e.target.value)}
                 options={targetSelectOptions}
@@ -239,32 +331,10 @@ export function LiveControlDock({
         {/* Bottom Row: Audio Level Micro-Bar + Status Badges + Overlay Sync + Primary Start/Stop */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Left: Restrained real-time level micro-bar & degraded/capability badges */}
-          <div className="flex min-w-[180px] flex-1 items-center gap-2.5">
-            <LiveDot active={runtime.audioStatus.running} />
+          <div className="flex min-w-[180px] flex-1 flex-wrap items-center gap-2.5">
+            <LiveDot active={isRunning} />
 
-            <div className="flex min-w-[110px] max-w-[180px] flex-1 flex-col gap-1">
-              <div
-                aria-label="实时音频输入电平"
-                className="relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
-              >
-                <div
-                  className="h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-[60ms]"
-                  style={{ width: `${rmsPct}%` }}
-                />
-                {peakPct > 0 && (
-                  <div
-                    className="absolute top-0 h-full w-0.5 bg-[var(--text-primary)] opacity-55"
-                    style={{ left: `${Math.min(99, peakPct)}%` }}
-                  />
-                )}
-              </div>
-              <div className="kl-tabular flex items-center justify-between text-[10.5px] leading-none text-[var(--text-muted)]">
-                <span>
-                  {runtime.audioStatus.running ? "16kHz 实时监听" : "待机"}
-                </span>
-                <span>{rmsPct}%</span>
-              </div>
-            </div>
+            <AudioLevelMeter running={isRunning} />
 
             {runtime.audioStatus.degraded_from_process && (
               <Badge
@@ -275,10 +345,18 @@ export function LiveControlDock({
               </Badge>
             )}
 
+            {isRunning &&
+              runtime.pendingPresetAudioMode &&
+              runtime.pendingPresetAudioMode !== displayedSourceKind && (
+                <Badge tone="neutral">
+                  停止后切至：{getSourceKindLabel(runtime.pendingPresetAudioMode)}
+                </Badge>
+              )}
+
             {!runtime.audioStatus.degraded_from_process &&
               runtime.capabilities &&
               !runtime.capabilities.supports_process_loopback &&
-              runtime.sourceKind === "process_loopback" && (
+              displayedSourceKind === "process_loopback" && (
                 <Badge
                   tone="warn"
                   icon={<AlertTriangle className="h-3 w-3" strokeWidth={1.6} />}
@@ -330,7 +408,7 @@ export function LiveControlDock({
               </Kbd>
             </Button>
 
-            {runtime.audioStatus.running ? (
+            {isRunning ? (
               <Button
                 size="md"
                 variant="danger"

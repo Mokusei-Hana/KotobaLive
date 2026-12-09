@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -163,20 +163,14 @@ impl OpenAiCompatProvider {
 }
 
 pub fn build_openai_transcription_url(base_url: &str) -> AppResult<Url> {
-    let trimmed = base_url.trim().trim_end_matches('/');
+    let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput(
             "OpenAI-compatible ASR base_url cannot be empty".to_string(),
         ));
     }
 
-    let full = if trimmed.ends_with("/audio/transcriptions") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/audio/transcriptions")
-    };
-
-    let parsed = Url::parse(&full).map_err(|err| {
+    let mut parsed = Url::parse(trimmed).map_err(|err| {
         AppError::InvalidInput(format!("invalid OpenAI-compatible ASR base_url: {err}"))
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -184,6 +178,17 @@ pub fn build_openai_transcription_url(base_url: &str) -> AppResult<Url> {
             "OpenAI-compatible ASR base_url must use http:// or https://, got '{}'",
             parsed.scheme()
         )));
+    }
+    parsed.set_fragment(None);
+
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    if !trimmed_path.ends_with("/audio/transcriptions") {
+        let new_path = if trimmed_path.is_empty() {
+            "/audio/transcriptions".to_string()
+        } else {
+            format!("{trimmed_path}/audio/transcriptions")
+        };
+        parsed.set_path(&new_path);
     }
     Ok(parsed)
 }
@@ -252,6 +257,50 @@ impl AsrProvider for OpenAiCompatProvider {
         let upload_stop_rx = stop_tx.subscribe();
         let vad_input = Arc::new(VadInputQueue::new());
         let (seg_tx, seg_rx) = mpsc::channel::<PendingSegment>(PENDING_UPLOAD_CAP);
+        let (vad_ready_tx, vad_ready_rx) = oneshot::channel::<Result<(), String>>();
+
+        let vad_config = VadRuntimeConfig::from(self.config.vad.clone());
+        let vad_rx_queue = Arc::clone(&vad_input);
+        let vad_stop = Arc::clone(&stop_flag);
+        let vad_thread = match thread::Builder::new()
+            .name("kotoba-openai-vad".to_string())
+            .spawn(move || {
+                run_openai_vad_loop(vad_config, vad_rx_queue, seg_tx, vad_stop, vad_ready_tx);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let msg = format!("failed to spawn OpenAI ASR VAD thread: {err}");
+                self.event_sink
+                    .on_connection_status(AsrConnectionStatusEvent::new(
+                        self.id(),
+                        AsrConnectionState::Error,
+                        Some(msg.clone()),
+                    ));
+                return Err(AppError::Asr(msg));
+            }
+        };
+
+        let vad_init = match vad_ready_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(msg),
+            Err(_) => Err("OpenAI ASR VAD 线程在初始化完成前异常退出".to_string()),
+        };
+        if let Err(msg) = vad_init {
+            stop_flag.store(true, Ordering::Release);
+            let _ = stop_tx.send(true);
+            vad_input.close_and_clear();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = vad_thread.join();
+            })
+            .await;
+            self.event_sink
+                .on_connection_status(AsrConnectionStatusEvent::new(
+                    self.id(),
+                    AsrConnectionState::Error,
+                    Some(msg.clone()),
+                ));
+            return Err(AppError::Asr(msg));
+        }
 
         let bridge_vad_input = Arc::clone(&vad_input);
         let bridge_task = tokio::spawn(async move {
@@ -274,16 +323,6 @@ impl AsrProvider for OpenAiCompatProvider {
                 }
             }
         });
-
-        let vad_config = VadRuntimeConfig::from(self.config.vad.clone());
-        let vad_rx_queue = Arc::clone(&vad_input);
-        let vad_stop = Arc::clone(&stop_flag);
-        let vad_thread = thread::Builder::new()
-            .name("kotoba-openai-vad".to_string())
-            .spawn(move || {
-                run_openai_vad_loop(vad_config, vad_rx_queue, seg_tx, vad_stop);
-            })
-            .map_err(|err| AppError::Asr(format!("failed to spawn OpenAI ASR VAD thread: {err}")))?;
 
         let safe_url = sanitize_url_for_log(endpoint_url.as_str());
         info!(
@@ -402,11 +441,17 @@ fn run_openai_vad_loop(
     vad_input: Arc<VadInputQueue>,
     seg_tx: mpsc::Sender<PendingSegment>,
     stop_flag: Arc<AtomicBool>,
+    ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
     let mut segmenter = match VadSegmenter::new(vad_config) {
-        Ok(seg) => seg,
+        Ok(seg) => {
+            let _ = ready_tx.send(Ok(()));
+            seg
+        }
         Err(err) => {
+            let msg = format!("Silero VAD 初始化失败：{err}");
             warn!(error = %err, "Failed to initialize Silero VAD for OpenAI-compatible ASR");
+            let _ = ready_tx.send(Err(msg));
             return;
         }
     };
@@ -492,6 +537,7 @@ async fn run_openai_upload_loop(
 ) {
     let safe_url = sanitize_url_for_log(endpoint_url.as_str());
     let mut had_error = false;
+    let mut prompt_degraded = false;
 
     loop {
         let seg = tokio::select! {
@@ -503,10 +549,14 @@ async fn run_openai_upload_loop(
             }
         };
 
-        let prompt = glossary_prompt
-            .read()
-            .ok()
-            .and_then(|g| sanitize_initial_prompt(&g, OPENAI_PROMPT_CHAR_BUDGET));
+        let mut prompt = if prompt_degraded {
+            None
+        } else {
+            glossary_prompt
+                .read()
+                .ok()
+                .and_then(|g| sanitize_initial_prompt(&g, OPENAI_PROMPT_CHAR_BUDGET))
+        };
 
         let wav_bytes = encode_wav_pcm16_mono_16k(&seg.samples);
         let started_at = Instant::now();
@@ -517,14 +567,48 @@ async fn run_openai_upload_loop(
             &model,
             &language,
             prompt.as_deref(),
-            wav_bytes,
+            &wav_bytes,
         );
 
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             biased;
             _ = stop_rx.wait_for(|&stopped| stopped) => break,
             res = req_fut => res,
         };
+
+        // If an endpoint/model rejects the optional `prompt` field with HTTP 400/422, retry once
+        // without `prompt` and remember the capability fallback for the rest of this session.
+        if prompt.is_some() {
+            if let Err((Some(400 | 422), ref reason)) = result {
+                if reason.to_ascii_lowercase().contains("prompt") {
+                    warn!(
+                        endpoint = %safe_url,
+                        model = %model,
+                        error = %reason,
+                        "OpenAI-compatible ASR rejected prompt parameter; retrying without prompt"
+                    );
+                    let retry_fut = send_transcription_request(
+                        &client,
+                        &endpoint_url,
+                        &api_key,
+                        &model,
+                        &language,
+                        None,
+                        &wav_bytes,
+                    );
+                    let retry_res = tokio::select! {
+                        biased;
+                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                        res = retry_fut => res,
+                    };
+                    if retry_res.is_ok() {
+                        prompt_degraded = true;
+                        prompt = None;
+                        result = retry_res;
+                    }
+                }
+            }
+        }
 
         let elapsed_ms = started_at.elapsed().as_millis();
         match result {
@@ -601,9 +685,9 @@ async fn send_transcription_request(
     model: &str,
     language: &str,
     prompt: Option<&str>,
-    wav_bytes: Vec<u8>,
+    wav_bytes: &[u8],
 ) -> Result<String, (Option<u16>, String)> {
-    let file_part = Part::bytes(wav_bytes)
+    let file_part = Part::bytes(wav_bytes.to_vec())
         .file_name("utterance.wav")
         .mime_str("audio/wav")
         .map_err(|err| (None, format!("failed to build multipart audio payload: {err}")))?;
@@ -627,18 +711,31 @@ async fn send_transcription_request(
         req = req.bearer_auth(api_key);
     }
 
+    let safe_endpoint = sanitize_url_for_log(endpoint_url.as_str());
     let resp = req.send().await.map_err(|err| {
-        let safe = redact_secret_text(&err.to_string(), &[api_key]);
-        if err.is_timeout() {
-            (None, format!("请求超时：请检查网络或端点可达性 ({safe})"))
+        let is_timeout = err.is_timeout();
+        let safe = redact_secret_text(&err.without_url().to_string(), &[api_key]);
+        if is_timeout {
+            (
+                None,
+                format!("请求超时：请检查网络或端点可达性 ({safe_endpoint}: {safe})"),
+            )
         } else {
-            (None, format!("网络请求失败：{safe}"))
+            (None, format!("网络请求失败 ({safe_endpoint}): {safe}"))
         }
     })?;
 
     let status = resp.status();
     let status_code = status.as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().await.map_err(|err| {
+        let is_timeout = err.is_timeout();
+        let safe = redact_secret_text(&err.without_url().to_string(), &[api_key]);
+        if is_timeout {
+            (Some(status_code), format!("读取转录响应超时：{safe}"))
+        } else {
+            (Some(status_code), format!("读取转录响应体失败：{safe}"))
+        }
+    })?;
     let safe_body = redact_secret_text(body.trim(), &[api_key]);
 
     if !status.is_success() {
@@ -646,11 +743,17 @@ async fn send_transcription_request(
         return Err((Some(status_code), message));
     }
 
-    if let Ok(parsed) = serde_json::from_str::<OpenAiTranscriptionResponse>(&body) {
-        return Ok(parsed.text);
-    }
+    let parsed = serde_json::from_str::<OpenAiTranscriptionResponse>(&body).map_err(|_| {
+        let snippet = extract_error_snippet(&safe_body);
+        let detail = if snippet.is_empty() {
+            "响应缺少合法的 JSON `text` 字段".to_string()
+        } else {
+            format!("服务端返回了非标准 JSON 响应：{snippet}")
+        };
+        (Some(status_code), detail)
+    })?;
 
-    Ok(body.trim().to_string())
+    Ok(parsed.text)
 }
 
 fn format_openai_http_error(status: u16, safe_body: &str) -> String {
@@ -752,7 +855,7 @@ pub async fn test_openai_compat_connection(
         model,
         &lang,
         None,
-        wav_bytes,
+        &wav_bytes,
     )
     .await
     {
@@ -796,6 +899,14 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "http://127.0.0.1:8080/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            build_openai_transcription_url(
+                "https://demo.openai.azure.com/openai/deployments/whisper?api-version=2024-06-01#frag"
+            )
+            .unwrap()
+            .as_str(),
+            "https://demo.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-06-01"
         );
         assert!(build_openai_transcription_url("wss://api.openai.com/v1").is_err());
     }

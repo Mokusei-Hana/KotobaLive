@@ -16,6 +16,7 @@ export interface TargetWindowPreviewProps {
   open: boolean;
   isProcessMode: boolean;
   targetPid: number | null;
+  targetHwnd?: number | null;
   targetName: string | null;
   onClose: () => void;
   onSwitchToProcessMode?: () => void;
@@ -36,6 +37,7 @@ export function TargetWindowPreview({
   open,
   isProcessMode,
   targetPid,
+  targetHwnd = null,
   targetName,
   onClose,
   onSwitchToProcessMode,
@@ -178,6 +180,7 @@ export function TargetWindowPreview({
         const frame = await ipc.previewCaptureWindow(
           targetPid,
           PREVIEW_MAX_WIDTH,
+          targetHwnd,
         );
         if (cancelled) return;
 
@@ -229,7 +232,7 @@ export function TargetWindowPreview({
         window.clearTimeout(timerId);
       }
     };
-  }, [drawFrame, fps, isCaptureActive, isProcessMode, open, targetName, targetPid]);
+  }, [drawFrame, fps, isCaptureActive, isProcessMode, open, targetHwnd, targetName, targetPid]);
 
   if (!open) return null;
 

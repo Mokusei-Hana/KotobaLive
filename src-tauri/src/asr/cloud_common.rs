@@ -190,6 +190,61 @@ impl StreamingAudioRingBuffer {
         }
     }
 
+    /// Estimates wall-clock `timestamp_ms` and `duration_ms` without copying PCM samples.
+    pub fn estimate_timing(&self, start_sec: f64, duration_sec: f64) -> (i64, u32) {
+        let rate = TARGET_SAMPLE_RATE as f64;
+        let req_start = (start_sec.max(0.0) * rate).round() as u64;
+        let timestamp_ms = self.estimate_wall_clock_ms(req_start);
+        let duration_ms = if duration_sec > 0.0 {
+            (duration_sec * 1000.0).round() as u32
+        } else {
+            0
+        };
+        (timestamp_ms, duration_ms)
+    }
+
+    /// Extracts a 16kHz PCM slice only when the requested `[start_sec, start_sec + duration_sec)`
+    /// range is completely covered by the ring buffer and non-empty. When the utterance has
+    /// scrolled past the retention window or is truncated, returns `None` for PCM while keeping
+    /// the reconstructed `timestamp_ms` and `duration_ms`.
+    pub fn slice_complete_by_seconds(
+        &self,
+        start_sec: f64,
+        duration_sec: f64,
+    ) -> (Option<Vec<f32>>, i64, u32) {
+        let rate = TARGET_SAMPLE_RATE as f64;
+        let req_start = (start_sec.max(0.0) * rate).round() as u64;
+        let req_len = (duration_sec.max(0.0) * rate).round() as u64;
+        let req_end = req_start.saturating_add(req_len);
+
+        let base = self.base_sample_index;
+        let head = self.total_streamed_samples();
+        let timestamp_ms = self.estimate_wall_clock_ms(req_start);
+        let duration_ms = if duration_sec > 0.0 {
+            (duration_sec * 1000.0).round() as u32
+        } else {
+            0
+        };
+
+        // Allow up to 20ms right-edge rounding slack from server timing offsets.
+        const RIGHT_EDGE_SLACK_SAMPLES: u64 = 320;
+        if req_len == 0 || req_start < base || req_end > head.saturating_add(RIGHT_EDGE_SLACK_SAMPLES)
+        {
+            return (None, timestamp_ms, duration_ms);
+        }
+
+        let clamped_end = req_end.min(head);
+        if clamped_end <= req_start {
+            return (None, timestamp_ms, duration_ms);
+        }
+
+        let rel_start = (req_start - base) as usize;
+        let rel_end = (clamped_end - base) as usize;
+        let mut pcm = Vec::with_capacity(rel_end - rel_start);
+        pcm.extend(self.samples.range(rel_start..rel_end).copied());
+        (Some(pcm), timestamp_ms, duration_ms)
+    }
+
     /// Extracts the 16kHz PCM slice matching `[start_sec, start_sec + duration_sec)` along with
     /// the reconstructed wall-clock `timestamp_ms` and `duration_ms`.
     pub fn slice_by_seconds(&self, start_sec: f64, duration_sec: f64) -> (Vec<f32>, i64, u32) {
@@ -392,6 +447,19 @@ mod tests {
         let (old_pcm, _, _) = ring.slice_by_seconds(2.0, 4.0);
         assert_eq!(old_pcm.len(), 16_000); // only [5s, 6s) overlaps
         assert!((old_pcm[0] - 0.05).abs() < 1e-6);
+
+        // Complete-coverage check returns Some only for un-evicted ranges and None for truncated/expired ranges.
+        let (complete_pcm, ts2, dur2) = ring.slice_complete_by_seconds(32.0, 1.5);
+        assert_eq!(complete_pcm.as_ref().map(|v| v.len()), Some(24_000));
+        assert_eq!(ts2, 1_032_000);
+        assert_eq!(dur2, 1_500);
+
+        let (partial_evicted, _, dur_evicted) = ring.slice_complete_by_seconds(2.0, 4.0);
+        assert!(partial_evicted.is_none());
+        assert_eq!(dur_evicted, 4_000);
+
+        let (fully_evicted, _, _) = ring.slice_complete_by_seconds(0.0, 2.0);
+        assert!(fully_evicted.is_none());
     }
 
     #[test]

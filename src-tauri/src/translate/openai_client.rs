@@ -82,6 +82,8 @@ struct StreamChoice {
     delta: Option<DeltaContent>,
     #[serde(default)]
     message: Option<DeltaContent>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,20 +104,14 @@ struct ApiErrorBody {
 /// e.g. `http://localhost:11434/v1`, `http://localhost:11434/v1/`, or
 /// `https://api.deepseek.com/v1/chat/completions`.
 pub fn build_chat_completions_url(base_url: &str) -> AppResult<Url> {
-    let trimmed = base_url.trim().trim_end_matches('/');
+    let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput(
             "OpenAI-compatible LLM base_url cannot be empty".to_string(),
         ));
     }
 
-    let full = if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/chat/completions")
-    };
-
-    let parsed = Url::parse(&full).map_err(|err| {
+    let mut parsed = Url::parse(trimmed).map_err(|err| {
         AppError::InvalidInput(format!("invalid OpenAI-compatible LLM base_url: {err}"))
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -124,6 +120,16 @@ pub fn build_chat_completions_url(base_url: &str) -> AppResult<Url> {
             parsed.scheme()
         )));
     }
+
+    let path_trimmed = parsed.path().trim_end_matches('/');
+    let normalized_path = if path_trimmed.ends_with("/chat/completions") {
+        path_trimmed.to_string()
+    } else if path_trimmed.is_empty() {
+        "/chat/completions".to_string()
+    } else {
+        format!("{path_trimmed}/chat/completions")
+    };
+    parsed.set_path(&normalized_path);
     Ok(parsed)
 }
 
@@ -297,8 +303,10 @@ impl OpenAiCompatLlmClient {
 
         let mut stream = resp.bytes_stream();
         let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut sse_parser = SseEventParser::default();
         let mut full_text = String::new();
         let mut ttft_ms: Option<u64> = None;
+        let mut received_finish = false;
         let mut done = false;
 
         while !done {
@@ -319,8 +327,9 @@ impl OpenAiCompatLlmClient {
             };
 
             let chunk = chunk_res.map_err(|err| {
-                let safe = redact_secret_text(&err.to_string(), &[api_key.as_str()]);
-                if err.is_timeout() {
+                let is_timeout = err.is_timeout();
+                let safe = format_reqwest_error_safe(err, &api_key);
+                if is_timeout {
                     AppError::Translation(format!("流式响应超时：{safe}"))
                 } else {
                     AppError::Translation(format!("流式读取中断：{safe}"))
@@ -329,18 +338,10 @@ impl OpenAiCompatLlmClient {
 
             raw_buf.extend_from_slice(&chunk);
 
-            while let Some(newline_pos) = raw_buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = raw_buf.drain(..=newline_pos).collect();
+            while let Some(line_bytes) = take_next_sse_line(&mut raw_buf, false) {
                 let line = String::from_utf8_lossy(&line_bytes);
-                let line = line.trim_end_matches(['\r', '\n']);
-
-                match process_sse_line(line, &api_key)? {
-                    SseLineAction::Ignore => {}
-                    SseLineAction::Done => {
-                        done = true;
-                        break;
-                    }
-                    SseLineAction::Delta(piece) => {
+                if let Some(outcome) = sse_parser.feed_line(&line, &api_key)? {
+                    if let Some(piece) = outcome.delta {
                         emit_sanitized_delta(
                             &piece,
                             &mut full_text,
@@ -349,23 +350,65 @@ impl OpenAiCompatLlmClient {
                             &mut on_delta,
                         );
                     }
+                    if outcome.finished {
+                        received_finish = true;
+                    }
+                    if outcome.done {
+                        done = true;
+                        break;
+                    }
                 }
             }
         }
 
-        // Flush any remaining trailing SSE line if the server closed without a final newline.
-        if !done && !raw_buf.is_empty() {
-            let line = String::from_utf8_lossy(&raw_buf);
-            let line = line.trim_end_matches(['\r', '\n']);
-            if let SseLineAction::Delta(piece) = process_sse_line(line, &api_key)? {
-                emit_sanitized_delta(
-                    &piece,
-                    &mut full_text,
-                    &mut ttft_ms,
-                    started_at,
-                    &mut on_delta,
-                );
+        // Flush any remaining buffered SSE lines and pending event at clean EOF.
+        if !done {
+            while let Some(line_bytes) = take_next_sse_line(&mut raw_buf, true) {
+                let line = String::from_utf8_lossy(&line_bytes);
+                if let Some(outcome) = sse_parser.feed_line(&line, &api_key)? {
+                    if let Some(piece) = outcome.delta {
+                        emit_sanitized_delta(
+                            &piece,
+                            &mut full_text,
+                            &mut ttft_ms,
+                            started_at,
+                            &mut on_delta,
+                        );
+                    }
+                    if outcome.finished {
+                        received_finish = true;
+                    }
+                    if outcome.done {
+                        done = true;
+                        break;
+                    }
+                }
             }
+        }
+        if !done {
+            if let Some(outcome) = sse_parser.flush(&api_key)? {
+                if let Some(piece) = outcome.delta {
+                    emit_sanitized_delta(
+                        &piece,
+                        &mut full_text,
+                        &mut ttft_ms,
+                        started_at,
+                        &mut on_delta,
+                    );
+                }
+                if outcome.finished {
+                    received_finish = true;
+                }
+                if outcome.done {
+                    done = true;
+                }
+            }
+        }
+
+        if !done && !received_finish {
+            return Err(AppError::Translation(
+                "流式响应提前中断：未收到结束标记".to_string(),
+            ));
         }
 
         let final_text = full_text.trim().to_string();
@@ -437,8 +480,9 @@ impl OpenAiCompatLlmClient {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
-                let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                let message = if err.is_timeout() {
+                let is_timeout = err.is_timeout();
+                let safe = format_reqwest_error_safe(err, api_key);
+                let message = if is_timeout {
                     format!("连接超时：请检查网络或 Base URL 可达性 ({safe})")
                 } else {
                     format!("网络请求失败：{safe}")
@@ -455,7 +499,25 @@ impl OpenAiCompatLlmClient {
 
         let status = resp.status();
         let status_code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = match resp.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                let is_timeout = err.is_timeout();
+                let safe = format_reqwest_error_safe(err, api_key);
+                let message = if is_timeout {
+                    format!("读取响应超时：{safe}")
+                } else {
+                    format!("读取响应失败：{safe}")
+                };
+                return ConnectionTestResult {
+                    ok: false,
+                    provider: role_label.to_string(),
+                    latency_ms: started_at.elapsed().as_millis() as u64,
+                    status_code: Some(status_code),
+                    message,
+                };
+            }
+        };
         let safe_body = redact_secret_text(body.trim(), &[api_key]);
         let latency_ms = started_at.elapsed().as_millis() as u64;
 
@@ -469,17 +531,39 @@ impl OpenAiCompatLlmClient {
             };
         }
 
-        if let Ok(parsed) = serde_json::from_str::<ChatCompletionChunk>(&body) {
-            if let Some(err_body) = parsed.error {
-                let msg = err_body.message.unwrap_or_else(|| "模型返回错误".to_string());
+        let parsed = match serde_json::from_str::<ChatCompletionChunk>(&body) {
+            Ok(p) => p,
+            Err(err) => {
+                let safe_err = redact_secret_text(&err.to_string(), &[api_key]);
                 return ConnectionTestResult {
                     ok: false,
                     provider: role_label.to_string(),
                     latency_ms,
                     status_code: Some(status_code),
-                    message: redact_secret_text(&msg, &[api_key]),
+                    message: format!("端点未返回有效的 OpenAI 兼容 JSON 响应：{safe_err}"),
                 };
             }
+        };
+
+        if let Some(err_body) = parsed.error {
+            let msg = err_body.message.unwrap_or_else(|| "模型返回错误".to_string());
+            return ConnectionTestResult {
+                ok: false,
+                provider: role_label.to_string(),
+                latency_ms,
+                status_code: Some(status_code),
+                message: redact_secret_text(&msg, &[api_key]),
+            };
+        }
+
+        if parsed.choices.is_empty() {
+            return ConnectionTestResult {
+                ok: false,
+                provider: role_label.to_string(),
+                latency_ms,
+                status_code: Some(status_code),
+                message: "端点响应缺少有效的 choices 字段，请检查 Base URL 与模型名称".to_string(),
+            };
         }
 
         ConnectionTestResult {
@@ -523,49 +607,127 @@ impl TranslationProvider for OpenAiCompatLlmClient {
     }
 }
 
-#[derive(Debug)]
-enum SseLineAction {
-    Ignore,
-    Delta(String),
-    Done,
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SseEventOutcome {
+    delta: Option<String>,
+    finished: bool,
+    done: bool,
 }
 
-fn process_sse_line(line: &str, api_key: &str) -> AppResult<SseLineAction> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') {
-        return Ok(SseLineAction::Ignore);
-    }
+#[derive(Debug, Default)]
+struct SseEventParser {
+    data_lines: Vec<String>,
+}
 
-    let Some(raw_data) = line.strip_prefix("data:") else {
-        return Ok(SseLineAction::Ignore);
-    };
-
-    // Per SSE spec, strip at most one leading space after `data:`.
-    let data = raw_data.strip_prefix(' ').unwrap_or(raw_data).trim();
-    if data.is_empty() {
-        return Ok(SseLineAction::Ignore);
-    }
-    if data == "[DONE]" {
-        return Ok(SseLineAction::Done);
-    }
-
-    let chunk: ChatCompletionChunk = match serde_json::from_str(data) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            // Ignore non-JSON control lines or provider keepalive frames cleanly.
-            return Ok(SseLineAction::Ignore);
+impl SseEventParser {
+    fn feed_line(&mut self, line: &str, api_key: &str) -> AppResult<Option<SseEventOutcome>> {
+        if line.is_empty() {
+            return self.flush(api_key);
         }
-    };
-
-    if let Some(err_body) = chunk.error {
-        let msg = err_body.message.unwrap_or_else(|| "流式推理返回错误".to_string());
-        return Err(AppError::Translation(redact_secret_text(&msg, &[api_key])));
+        if line.starts_with(':') {
+            return Ok(None);
+        }
+        if let Some(raw_data) = line.strip_prefix("data:") {
+            // Per SSE spec, strip at most one leading space after `data:`.
+            let data = raw_data.strip_prefix(' ').unwrap_or(raw_data);
+            if data.trim() == "[DONE]" {
+                let mut outcome = self.flush(api_key)?.unwrap_or_default();
+                outcome.finished = true;
+                outcome.done = true;
+                return Ok(Some(outcome));
+            }
+            self.data_lines.push(data.to_string());
+            return Ok(None);
+        }
+        if line == "data" {
+            self.data_lines.push(String::new());
+            return Ok(None);
+        }
+        Ok(None)
     }
 
-    match extract_choice_content(&chunk) {
-        Some(content) if !content.is_empty() => Ok(SseLineAction::Delta(content)),
-        _ => Ok(SseLineAction::Ignore),
+    fn flush(&mut self, api_key: &str) -> AppResult<Option<SseEventOutcome>> {
+        if self.data_lines.is_empty() {
+            return Ok(None);
+        }
+        let joined = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let data = joined.trim();
+        if data.is_empty() {
+            return Ok(None);
+        }
+        if data == "[DONE]" {
+            return Ok(Some(SseEventOutcome {
+                delta: None,
+                finished: true,
+                done: true,
+            }));
+        }
+
+        let chunk: ChatCompletionChunk = match serde_json::from_str(data) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                // Ignore non-JSON control frames or provider keepalive payloads cleanly.
+                return Ok(None);
+            }
+        };
+
+        if let Some(err_body) = chunk.error {
+            let msg = err_body.message.unwrap_or_else(|| "流式推理返回错误".to_string());
+            return Err(AppError::Translation(redact_secret_text(&msg, &[api_key])));
+        }
+
+        let delta = extract_choice_content(&chunk).filter(|content| !content.is_empty());
+        let finished = chunk.choices.iter().any(|choice| {
+            choice
+                .finish_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty())
+        });
+
+        if delta.is_none() && !finished {
+            Ok(None)
+        } else {
+            Ok(Some(SseEventOutcome {
+                delta,
+                finished,
+                done: false,
+            }))
+        }
     }
+}
+
+/// Extracts the next SSE line separated by `\r\n`, `\n`, or `\r` from raw bytes without
+/// breaking multi-byte UTF-8 sequences or splitting a `\r\n` pair across chunks.
+fn take_next_sse_line(buf: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
+    if let Some(pos) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+        if buf[pos] == b'\r' {
+            if pos + 1 < buf.len() {
+                let consume = if buf[pos + 1] == b'\n' { pos + 2 } else { pos + 1 };
+                let line = buf[..pos].to_vec();
+                buf.drain(..consume);
+                return Some(line);
+            }
+            if !eof {
+                return None;
+            }
+            let line = buf[..pos].to_vec();
+            buf.drain(..=pos);
+            return Some(line);
+        }
+        let line = buf[..pos].to_vec();
+        buf.drain(..=pos);
+        return Some(line);
+    }
+
+    if eof && !buf.is_empty() {
+        return Some(std::mem::take(buf));
+    }
+    None
+}
+
+fn format_reqwest_error_safe(err: reqwest::Error, api_key: &str) -> String {
+    redact_secret_text(&err.without_url().to_string(), &[api_key])
 }
 
 fn emit_sanitized_delta<F: FnMut(String)>(
@@ -634,8 +796,9 @@ async fn send_cancellable(
     };
 
     res.map_err(|err| {
-        let safe = redact_secret_text(&err.to_string(), &[api_key]);
-        if err.is_timeout() {
+        let is_timeout = err.is_timeout();
+        let safe = format_reqwest_error_safe(err, api_key);
+        if is_timeout {
             AppError::Translation(format!("请求超时：请检查网络或端点可达性 ({safe})"))
         } else {
             AppError::Translation(format!("网络请求失败：{safe}"))
@@ -661,7 +824,7 @@ async fn read_text_cancellable(
     };
 
     res.map_err(|err| {
-        let safe = redact_secret_text(&err.to_string(), &[api_key]);
+        let safe = format_reqwest_error_safe(err, api_key);
         AppError::Translation(format!("读取响应失败：{safe}"))
     })
 }
@@ -727,33 +890,68 @@ mod tests {
                 .as_str(),
             "https://api.deepseek.com/v1/chat/completions"
         );
+        assert_eq!(
+            build_chat_completions_url(
+                "https://demo.openai.azure.com/openai/deployments/gpt4?api-version=2024-06-01"
+            )
+            .unwrap()
+            .as_str(),
+            "https://demo.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+        assert_eq!(
+            build_chat_completions_url(
+                "https://demo.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+            )
+            .unwrap()
+            .as_str(),
+            "https://demo.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
         assert!(build_chat_completions_url("").is_err());
         assert!(build_chat_completions_url("ws://localhost:11434/v1").is_err());
     }
 
     #[test]
-    fn parses_sse_lines_and_handles_done_and_errors() {
-        assert!(matches!(
-            process_sse_line("", "").unwrap(),
-            SseLineAction::Ignore
-        ));
-        assert!(matches!(
-            process_sse_line(": keepalive", "").unwrap(),
-            SseLineAction::Ignore
-        ));
-        assert!(matches!(
-            process_sse_line("data: [DONE]", "").unwrap(),
-            SseLineAction::Done
-        ));
+    fn parses_multiline_sse_events_crlf_cr_and_finish_reason() {
+        let mut buf = Vec::new();
+        let mut parser = SseEventParser::default();
 
-        let delta_line = r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#;
-        match process_sse_line(delta_line, "").unwrap() {
-            SseLineAction::Delta(text) => assert_eq!(text, "你好"),
-            _ => panic!("expected delta"),
+        // Multi-line data event with CRLF + standalone CR framing and finish_reason.
+        buf.extend_from_slice(
+            b": keepalive\r\ndata: {\r\ndata:   \"choices\":[{\"delta\":{\"content\":\"\xe4\xbd\xa0\xe5\xa5\xbd\"},\"finish_reason\":\"stop\"}]\r\ndata: }\r\n\r\ndata: [DONE]\r",
+        );
+
+        let mut outcomes = Vec::new();
+        while let Some(line_bytes) = take_next_sse_line(&mut buf, false) {
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(o) = parser.feed_line(&line, "").unwrap() {
+                outcomes.push(o);
+            }
+        }
+        while let Some(line_bytes) = take_next_sse_line(&mut buf, true) {
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(o) = parser.feed_line(&line, "").unwrap() {
+                outcomes.push(o);
+            }
+        }
+        if let Some(o) = parser.flush("").unwrap() {
+            outcomes.push(o);
         }
 
-        let err_line = r#"data: {"error":{"message":"invalid key sk-secret-12345"}}"#;
-        let err = process_sse_line(err_line, "sk-secret-12345").unwrap_err();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].delta.as_deref(), Some("你好"));
+        assert!(outcomes[0].finished);
+        assert!(!outcomes[0].done);
+        assert!(outcomes[1].done);
+
+        let mut err_parser = SseEventParser::default();
+        assert!(err_parser
+            .feed_line(
+                r#"data: {"error":{"message":"invalid key sk-secret-12345"}}"#,
+                "sk-secret-12345"
+            )
+            .unwrap()
+            .is_none());
+        let err = err_parser.feed_line("", "sk-secret-12345").unwrap_err();
         assert!(!err.to_string().contains("sk-secret-12345"));
         assert!(err.to_string().contains("[REDACTED]"));
     }

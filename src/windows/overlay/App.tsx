@@ -22,6 +22,7 @@ import {
   type LogicalRect,
   type OverlayBounds,
   type OverlaySettings,
+  type OverlaySettingsPatch,
   type ShortcutSettings,
   type SubtitleEvent,
   type SubtitleToken,
@@ -64,6 +65,8 @@ const TOOLBAR_RESERVE_LOGICAL = 42;
 const CANVAS_PADDING_LOGICAL = 22;
 const POPOVER_CANVAS_RESERVE_LOGICAL = 408;
 const MIN_TOP_POPOVER_SPACE_LOGICAL = 250;
+const CONTROL_PILL_BRIDGE_GAP_LOGICAL = 10;
+const EMPTY_EXTERNAL_RECTS: LogicalRect[] = [];
 
 type OverlayCanvasMode = "normal" | "expanded-top" | "expanded-bottom";
 
@@ -146,7 +149,7 @@ function toLogicalRect(domRect: DOMRect): LogicalRect | null {
 
 export function OverlayApp({
   onTokenSelect,
-  externalInteractiveRects = [],
+  externalInteractiveRects = EMPTY_EXTERNAL_RECTS,
   onSaveVocab,
   isSavedVocab,
 }: OverlayAppProps = {}) {
@@ -165,14 +168,20 @@ export function OverlayApp({
   const [lockNotice, setLockNotice] = useState<string | null>(null);
 
   const subtitleCardRef = useRef<HTMLDivElement | null>(null);
-  const toolbarBridgeRef = useRef<HTMLDivElement | null>(null);
+  const mainPillRef = useRef<HTMLDivElement | null>(null);
+  const contextPillRef = useRef<HTMLDivElement | null>(null);
   const selectedAnchorElRef = useRef<HTMLSpanElement | null>(null);
   const lastReportedRectsRef = useRef<LogicalRect[]>([]);
+  const rectsInFlightRef = useRef(false);
+  const pendingRectsRef = useRef<LogicalRect[] | null>(null);
   const resizingRef = useRef(false);
-  const resizeRafRef = useRef<number | null>(null);
+  const activeResizeCleanupRef = useRef<((save: boolean) => void) | null>(null);
   const lockNoticeTimerRef = useRef<number | null>(null);
   const boundsCacheRef = useRef<OverlayBounds | null>(null);
   const prePopoverBoundsRef = useRef<OverlayBounds | null>(null);
+  const canvasExpandedRef = useRef(false);
+  const canvasChainRef = useRef<Promise<void>>(Promise.resolve());
+  const activeLookupRef = useRef<ActiveOverlayLookup | null>(null);
   const canvasOpSeqRef = useRef(0);
   const lookupOpenedAtRef = useRef(0);
 
@@ -218,27 +227,40 @@ export function OverlayApp({
     canvasOpSeqRef.current += 1;
     setCanvasMode("normal");
     setPopoverCanvasReady(true);
-    const savedBase = prePopoverBoundsRef.current;
-    prePopoverBoundsRef.current = null;
 
-    if (!isTauri || !savedBase) {
+    if (!isTauri) {
+      prePopoverBoundsRef.current = null;
+      canvasExpandedRef.current = false;
       return;
     }
 
-    void ipc
-      .overlaySetGeometry(
-        savedBase.x,
-        savedBase.y,
-        savedBase.width,
-        savedBase.height,
-      )
-      .then((restored) => {
-        boundsCacheRef.current = restored;
-      })
-      .catch(() => {});
+    canvasChainRef.current = canvasChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        const savedBase = prePopoverBoundsRef.current;
+        if (!savedBase) {
+          canvasExpandedRef.current = false;
+          return;
+        }
+        try {
+          const restored = await ipc.overlaySetGeometry(
+            savedBase.x,
+            savedBase.y,
+            savedBase.width,
+            savedBase.height,
+          );
+          boundsCacheRef.current = restored;
+        } catch {
+          // Ignore transient restore IPC failure; next expand reads authoritative state.
+        } finally {
+          prePopoverBoundsRef.current = null;
+          canvasExpandedRef.current = false;
+        }
+      });
   }, [isTauri]);
 
   const closeLookup = useCallback(() => {
+    activeLookupRef.current = null;
     selectedAnchorElRef.current = null;
     setActiveLookup(null);
     setPopoverRects([]);
@@ -246,96 +268,163 @@ export function OverlayApp({
     restoreCanvasAfterLookup();
   }, [onTokenSelect, restoreCanvasAfterLookup]);
 
-  const expandCanvasForLookup = useCallback(async () => {
+  const expandCanvasForLookup = useCallback(() => {
     if (!isTauri || resizingRef.current) {
       setPopoverCanvasReady(true);
       return;
     }
-    if (prePopoverBoundsRef.current !== null) {
+    if (canvasExpandedRef.current && prePopoverBoundsRef.current !== null) {
       // Already expanded for an active lookup; just resync anchor on next frame.
       setPopoverCanvasReady(true);
       window.requestAnimationFrame(() => syncSelectedAnchorRect());
       return;
     }
 
-    const seq = ++canvasOpSeqRef.current;
     setPopoverCanvasReady(false);
-    const cardDom = subtitleCardRef.current?.getBoundingClientRect();
-    const cardHeight = cardDom?.height ?? 110;
-    const existingTopSpace = Math.max(0, (cardDom?.top ?? 40) - 10);
 
-    let baseBounds = boundsCacheRef.current;
-    try {
-      const state = await ipc.overlayGetState();
-      if (canvasOpSeqRef.current !== seq) return;
-      baseBounds = state.bounds;
-      boundsCacheRef.current = state.bounds;
-    } catch {
-      if (!baseBounds || canvasOpSeqRef.current !== seq) {
-        if (canvasOpSeqRef.current === seq) setPopoverCanvasReady(true);
-        return;
-      }
-    }
-
-    prePopoverBoundsRef.current = baseBounds;
-
-    const targetHeight = Math.min(
-      MAX_HEIGHT_LOGICAL,
-      Math.max(
-        baseBounds.height,
-        Math.ceil(cardHeight + POPOVER_CANVAS_RESERVE_LOGICAL),
-      ),
-    );
-    const extraHeight = Math.max(0, targetHeight - baseBounds.height);
-
-    // Prefer expanding upward so the subtitle card stays visually anchored in place.
-    const desiredTopY =
-      baseBounds.y - Math.round(extraHeight * baseBounds.scale_factor);
-    let appliedTop: OverlayBounds;
-    try {
-      appliedTop = await ipc.overlaySetGeometry(
-        baseBounds.x,
-        desiredTopY,
-        baseBounds.width,
-        targetHeight,
-      );
-    } catch {
-      if (canvasOpSeqRef.current === seq) setPopoverCanvasReady(true);
-      return;
-    }
-    if (canvasOpSeqRef.current !== seq) return;
-
-    const topGainLogical =
-      (baseBounds.y - appliedTop.y) / Math.max(0.5, appliedTop.scale_factor);
-
-    if (existingTopSpace + topGainLogical >= MIN_TOP_POPOVER_SPACE_LOGICAL) {
-      boundsCacheRef.current = appliedTop;
-      setCanvasMode("expanded-top");
-    } else {
-      // Near top edge of screen: flip downward while keeping the top edge anchored.
-      try {
-        const appliedBottom = await ipc.overlaySetGeometry(
-          baseBounds.x,
-          baseBounds.y,
-          baseBounds.width,
-          targetHeight,
-        );
-        if (canvasOpSeqRef.current !== seq) return;
-        boundsCacheRef.current = appliedBottom;
-      } catch {
-        // Fallback to whatever appliedTop gave us.
-      }
-      setCanvasMode("expanded-bottom");
-    }
-
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        if (canvasOpSeqRef.current === seq) {
-          syncSelectedAnchorRect();
-          setPopoverCanvasReady(true);
+    canvasChainRef.current = canvasChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (activeLookupRef.current === null || resizingRef.current) {
+          return;
         }
+        if (canvasExpandedRef.current && prePopoverBoundsRef.current !== null) {
+          window.requestAnimationFrame(() => {
+            if (activeLookupRef.current !== null) {
+              syncSelectedAnchorRect();
+              setPopoverCanvasReady(true);
+            }
+          });
+          return;
+        }
+
+        const seq = ++canvasOpSeqRef.current;
+        const cardDom = subtitleCardRef.current?.getBoundingClientRect();
+        const cardHeight = cardDom?.height ?? 110;
+        const existingTopSpace = Math.max(0, (cardDom?.top ?? 40) - 10);
+
+        let baseBounds = boundsCacheRef.current;
+        try {
+          const state = await ipc.overlayGetState();
+          if (
+            canvasOpSeqRef.current !== seq ||
+            activeLookupRef.current === null
+          ) {
+            return;
+          }
+          baseBounds = state.bounds;
+          boundsCacheRef.current = state.bounds;
+        } catch {
+          if (
+            !baseBounds ||
+            canvasOpSeqRef.current !== seq ||
+            activeLookupRef.current === null
+          ) {
+            if (
+              canvasOpSeqRef.current === seq &&
+              activeLookupRef.current !== null
+            ) {
+              setPopoverCanvasReady(true);
+            }
+            return;
+          }
+        }
+
+        const targetHeight = Math.min(
+          MAX_HEIGHT_LOGICAL,
+          Math.max(
+            baseBounds.height,
+            Math.ceil(cardHeight + POPOVER_CANVAS_RESERVE_LOGICAL),
+          ),
+        );
+        const extraHeight = Math.max(0, targetHeight - baseBounds.height);
+
+        // Prefer expanding upward so the subtitle card stays visually anchored in place.
+        const desiredTopY =
+          baseBounds.y - Math.round(extraHeight * baseBounds.scale_factor);
+        let appliedTop: OverlayBounds;
+        try {
+          appliedTop = await ipc.overlaySetGeometry(
+            baseBounds.x,
+            desiredTopY,
+            baseBounds.width,
+            targetHeight,
+          );
+        } catch {
+          // Expansion failed; do not store stale prePopoverBoundsRef so future lookups can retry.
+          prePopoverBoundsRef.current = null;
+          canvasExpandedRef.current = false;
+          if (
+            canvasOpSeqRef.current === seq &&
+            activeLookupRef.current !== null
+          ) {
+            setCanvasMode("normal");
+            setPopoverCanvasReady(true);
+          }
+          return;
+        }
+
+        // Window geometry changed; always record original bounds so any queued restore can undo it.
+        prePopoverBoundsRef.current = baseBounds;
+
+        if (
+          canvasOpSeqRef.current !== seq ||
+          activeLookupRef.current === null
+        ) {
+          return;
+        }
+
+        const topGainLogical =
+          (baseBounds.y - appliedTop.y) / Math.max(0.5, appliedTop.scale_factor);
+
+        if (existingTopSpace + topGainLogical >= MIN_TOP_POPOVER_SPACE_LOGICAL) {
+          boundsCacheRef.current = appliedTop;
+          canvasExpandedRef.current = true;
+          setCanvasMode("expanded-top");
+        } else {
+          // Near top edge of screen: flip downward while keeping the top edge anchored.
+          try {
+            const appliedBottom = await ipc.overlaySetGeometry(
+              baseBounds.x,
+              baseBounds.y,
+              baseBounds.width,
+              targetHeight,
+            );
+            if (
+              canvasOpSeqRef.current !== seq ||
+              activeLookupRef.current === null
+            ) {
+              return;
+            }
+            boundsCacheRef.current = appliedBottom;
+            canvasExpandedRef.current = true;
+            setCanvasMode("expanded-bottom");
+          } catch {
+            if (
+              canvasOpSeqRef.current !== seq ||
+              activeLookupRef.current === null
+            ) {
+              return;
+            }
+            // Downward flip failed; window remains at `appliedTop`, reflect actual top geometry.
+            boundsCacheRef.current = appliedTop;
+            canvasExpandedRef.current = true;
+            setCanvasMode(topGainLogical > 0 ? "expanded-top" : "normal");
+          }
+        }
+
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            if (
+              canvasOpSeqRef.current === seq &&
+              activeLookupRef.current !== null
+            ) {
+              syncSelectedAnchorRect();
+              setPopoverCanvasReady(true);
+            }
+          });
+        });
       });
-    });
   }, [isTauri, syncSelectedAnchorRect]);
 
   const handlePopoverRectsChange = useCallback((nextRects: LogicalRect[]) => {
@@ -383,6 +472,7 @@ export function OverlayApp({
         if (disposed) return;
         setLocked(ev.locked);
         if (ev.locked) {
+          activeResizeCleanupRef.current?.(false);
           setHovered(false);
           closeLookup();
         }
@@ -396,6 +486,7 @@ export function OverlayApp({
       .onOverlayVisibility((visible) => {
         if (disposed) return;
         if (!visible) {
+          activeResizeCleanupRef.current?.(false);
           setHovered(false);
           closeLookup();
         } else {
@@ -414,6 +505,7 @@ export function OverlayApp({
 
     return () => {
       disposed = true;
+      activeResizeCleanupRef.current?.(false);
       if (lockNoticeTimerRef.current !== null) {
         window.clearTimeout(lockNoticeTimerRef.current);
       }
@@ -426,12 +518,36 @@ export function OverlayApp({
   // Close lookup popover when user clicks outside onto an underlying desktop window.
   useEffect(() => {
     if (!isTauri || !activeLookup) return;
+    const openedAt = lookupOpenedAtRef.current;
+    let deferredBlurTimer: number | null = null;
+
     const handleWindowBlur = () => {
-      if (Date.now() - lookupOpenedAtRef.current < 180) return;
+      const elapsed = Date.now() - lookupOpenedAtRef.current;
+      if (elapsed < 180) {
+        if (deferredBlurTimer !== null) {
+          window.clearTimeout(deferredBlurTimer);
+        }
+        deferredBlurTimer = window.setTimeout(() => {
+          deferredBlurTimer = null;
+          if (
+            lookupOpenedAtRef.current === openedAt &&
+            activeLookupRef.current !== null &&
+            !document.hasFocus()
+          ) {
+            closeLookup();
+          }
+        }, 180 - elapsed + 10);
+        return;
+      }
       closeLookup();
     };
     window.addEventListener("blur", handleWindowBlur);
-    return () => window.removeEventListener("blur", handleWindowBlur);
+    return () => {
+      if (deferredBlurTimer !== null) {
+        window.clearTimeout(deferredBlurTimer);
+      }
+      window.removeEventListener("blur", handleWindowBlur);
+    };
   }, [activeLookup, closeLookup, isTauri]);
 
   const overlay = config?.overlay ?? fallbackOverlay;
@@ -458,7 +574,34 @@ export function OverlayApp({
     [displayItems, overlay.max_lines, overlay.display_mode],
   );
 
-  // Report accurate interactive DOM rectangles to Rust 30Hz hit-tester.
+  const flushInteractiveRects = useCallback(() => {
+    if (!isTauri || rectsInFlightRef.current) return;
+    const next = pendingRectsRef.current;
+    if (!next) return;
+    pendingRectsRef.current = null;
+    if (rectsEqual(lastReportedRectsRef.current, next)) {
+      return;
+    }
+
+    rectsInFlightRef.current = true;
+    void ipc
+      .overlaySetInteractiveRects(next)
+      .then(() => {
+        lastReportedRectsRef.current = next;
+      })
+      .catch(() => {
+        // Leave lastReportedRectsRef unchanged so the next layout tick retries.
+      })
+      .finally(() => {
+        rectsInFlightRef.current = false;
+        if (pendingRectsRef.current !== null) {
+          flushInteractiveRects();
+        }
+      });
+  }, [isTauri]);
+
+  // Report accurate interactive DOM rectangles to Rust 30Hz hit-tester (strictly serialized,
+  // excluding transparent right-hand empty space on the control bar).
   const pushInteractiveRects = useCallback(() => {
     if (!isTauri) return;
 
@@ -469,11 +612,29 @@ export function OverlayApp({
       );
       if (cardRect) rects.push(cardRect);
     }
-    if (isHoverToolbarVisible && toolbarBridgeRef.current) {
-      const barRect = toLogicalRect(
-        toolbarBridgeRef.current.getBoundingClientRect(),
-      );
-      if (barRect) rects.push(barRect);
+    if (isHoverToolbarVisible) {
+      if (mainPillRef.current) {
+        const pillRect = toLogicalRect(
+          mainPillRef.current.getBoundingClientRect(),
+        );
+        if (pillRect) {
+          rects.push({
+            ...pillRect,
+            height: pillRect.height + CONTROL_PILL_BRIDGE_GAP_LOGICAL,
+          });
+        }
+      }
+      if (contextPillRef.current) {
+        const ctxRect = toLogicalRect(
+          contextPillRef.current.getBoundingClientRect(),
+        );
+        if (ctxRect) {
+          rects.push({
+            ...ctxRect,
+            height: ctxRect.height + CONTROL_PILL_BRIDGE_GAP_LOGICAL,
+          });
+        }
+      }
     }
     for (const popRect of popoverRects) {
       if (popRect.width > 0 && popRect.height > 0) {
@@ -486,11 +647,15 @@ export function OverlayApp({
       }
     }
 
-    if (!rectsEqual(lastReportedRectsRef.current, rects)) {
-      lastReportedRectsRef.current = rects;
-      void ipc.overlaySetInteractiveRects(rects).catch(() => {});
-    }
-  }, [externalInteractiveRects, isHoverToolbarVisible, isTauri, popoverRects]);
+    pendingRectsRef.current = rects;
+    flushInteractiveRects();
+  }, [
+    externalInteractiveRects,
+    flushInteractiveRects,
+    isHoverToolbarVisible,
+    isTauri,
+    popoverRects,
+  ]);
 
   // Fit window height smoothly if large font_size / 3 lines exceed current canvas,
   // keeping the bottom edge pinned above video player controls.
@@ -499,6 +664,8 @@ export function OverlayApp({
       !isTauri ||
       resizingRef.current ||
       activeLookup !== null ||
+      activeLookupRef.current !== null ||
+      canvasExpandedRef.current ||
       prePopoverBoundsRef.current !== null ||
       !subtitleCardRef.current
     ) {
@@ -522,10 +689,17 @@ export function OverlayApp({
       return;
     }
 
+    const seq = ++canvasOpSeqRef.current;
     void ipc
       .overlayGetState()
       .then((state) => {
-        if (resizingRef.current) return;
+        if (
+          canvasOpSeqRef.current !== seq ||
+          resizingRef.current ||
+          prePopoverBoundsRef.current !== null
+        ) {
+          return;
+        }
         const b = state.bounds;
         const deltaLogical = neededHeight - b.height;
         if (Math.abs(deltaLogical) < 12) return;
@@ -533,7 +707,9 @@ export function OverlayApp({
         return ipc
           .overlaySetGeometry(b.x, nextY, b.width, neededHeight)
           .then((updated) => {
-            boundsCacheRef.current = updated;
+            if (canvasOpSeqRef.current === seq) {
+              boundsCacheRef.current = updated;
+            }
           });
       })
       .catch(() => {});
@@ -556,7 +732,8 @@ export function OverlayApp({
     });
 
     if (subtitleCardRef.current) observer.observe(subtitleCardRef.current);
-    if (toolbarBridgeRef.current) observer.observe(toolbarBridgeRef.current);
+    if (mainPillRef.current) observer.observe(mainPillRef.current);
+    if (contextPillRef.current) observer.observe(contextPillRef.current);
 
     const handleResize = () => {
       window.cancelAnimationFrame(rafId);
@@ -586,27 +763,36 @@ export function OverlayApp({
   ]);
 
   const patchOverlayConfig = useCallback(
-    async (patch: Partial<OverlaySettings>) => {
+    async (patch: OverlaySettingsPatch) => {
       setFallbackOverlay((prev) => ({ ...prev, ...patch }));
-      if (!config) return;
-      const next: AppConfig = {
-        ...config,
-        overlay: {
-          ...config.overlay,
-          ...patch,
-        },
-      };
-      setConfig(next);
+      setConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              overlay: {
+                ...prev.overlay,
+                ...patch,
+              },
+            }
+          : prev,
+      );
       if (!isTauri) return;
       try {
-        const saved = await ipc.configUpdate(next);
+        const saved = await ipc.overlayPatchSettings(patch);
         setConfig(saved);
         setFallbackOverlay(saved.overlay);
       } catch {
-        // Keep responsive optimistic UI; next config sync reconciles.
+        // Roll back optimistic local state from authoritative backend config.
+        void ipc
+          .configGet()
+          .then((fresh) => {
+            setConfig(fresh);
+            setFallbackOverlay(fresh.overlay);
+          })
+          .catch(() => {});
       }
     },
-    [config, isTauri],
+    [isTauri],
   );
 
   const handleStartDrag = useCallback(() => {
@@ -619,13 +805,15 @@ export function OverlayApp({
       .catch(() => {});
   }, [activeLookup, closeLookup, isTauri, locked]);
 
-  // Smooth left/right edge resize keeping opposite edge anchored.
+  // Smooth left/right edge resize keeping opposite edge anchored (single-flight geometry queue
+  // with guaranteed final-target flush before `overlaySaveBounds` and full session cleanup).
   const handleResizePointerDown = useCallback(
     (edge: "left" | "right", event: ReactPointerEvent<HTMLDivElement>) => {
       if (!isTauri || locked || event.button !== 0) return;
       if (activeLookup) {
         closeLookup();
       }
+      activeResizeCleanupRef.current?.(false);
       event.preventDefault();
       event.stopPropagation();
 
@@ -637,12 +825,42 @@ export function OverlayApp({
 
       let startBounds: OverlayBounds | null = boundsCacheRef.current;
       let latestBounds: OverlayBounds | null = startBounds;
-      let disposed = false;
+      let pendingTarget: { x: number; y: number; width: number; height: number } | null = null;
+      let geometryInFlight: Promise<void> | null = null;
+      let ended = false;
+      let rafId: number | null = null;
+
+      const pumpGeometry = (): Promise<void> => {
+        if (geometryInFlight) {
+          return geometryInFlight;
+        }
+        geometryInFlight = (async () => {
+          while (pendingTarget !== null) {
+            const next = pendingTarget;
+            pendingTarget = null;
+            try {
+              const applied = await ipc.overlaySetGeometry(
+                next.x,
+                next.y,
+                next.width,
+                next.height,
+              );
+              latestBounds = applied;
+              boundsCacheRef.current = applied;
+            } catch {
+              // Ignore transient resize IPC error; next pointer delta or save recovers.
+            }
+          }
+        })().finally(() => {
+          geometryInFlight = null;
+        });
+        return geometryInFlight;
+      };
 
       void ipc
         .overlayGetState()
         .then((st) => {
-          if (!disposed) {
+          if (!ended) {
             startBounds = st.bounds;
             latestBounds = st.bounds;
             boundsCacheRef.current = st.bounds;
@@ -651,7 +869,7 @@ export function OverlayApp({
         .catch(() => {});
 
       const onMove = (moveEvent: PointerEvent) => {
-        if (!startBounds) return;
+        if (ended || !startBounds) return;
         const base = startBounds;
         const deltaLogical = moveEvent.screenX - startScreenX;
 
@@ -672,31 +890,36 @@ export function OverlayApp({
             ? base.x
             : base.x + Math.round((base.width - nextWidth) * base.scale_factor);
 
-        if (resizeRafRef.current !== null) {
-          window.cancelAnimationFrame(resizeRafRef.current);
+        pendingTarget = {
+          x: nextX,
+          y: base.y,
+          width: nextWidth,
+          height: base.height,
+        };
+
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            void pumpGeometry();
+          });
         }
-        resizeRafRef.current = window.requestAnimationFrame(() => {
-          resizeRafRef.current = null;
-          void ipc
-            .overlaySetGeometry(nextX, base.y, nextWidth, base.height)
-            .then((applied) => {
-              latestBounds = applied;
-              boundsCacheRef.current = applied;
-            })
-            .catch(() => {});
-        });
       };
 
-      const finish = () => {
-        disposed = true;
+      const finish = (shouldSave: boolean) => {
+        if (ended) return;
+        ended = true;
         resizingRef.current = false;
-        if (resizeRafRef.current !== null) {
-          window.cancelAnimationFrame(resizeRafRef.current);
-          resizeRafRef.current = null;
+        if (activeResizeCleanupRef.current === finish) {
+          activeResizeCleanupRef.current = null;
+        }
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
         }
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", finish);
-        window.removeEventListener("pointercancel", finish);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerEnd);
+        target.removeEventListener("lostpointercapture", onLostCapture);
         try {
           if (target.hasPointerCapture(pointerId)) {
             target.releasePointerCapture(pointerId);
@@ -704,20 +927,34 @@ export function OverlayApp({
         } catch {
           // Ignore release errors when window loses focus.
         }
-        if (latestBounds) {
-          void ipc
-            .overlaySaveBounds(latestBounds)
-            .then((saved) => {
-              boundsCacheRef.current = saved;
+
+        if (shouldSave) {
+          // Flush any pending final pointer target and wait for in-flight geometry before persisting.
+          void pumpGeometry()
+            .then(() => {
+              if (!latestBounds) return;
+              return ipc.overlaySaveBounds(latestBounds).then((saved) => {
+                boundsCacheRef.current = saved;
+              });
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              pushInteractiveRects();
+            });
+        } else {
+          pendingTarget = null;
+          pushInteractiveRects();
         }
-        pushInteractiveRects();
       };
 
+      const onPointerEnd = () => finish(true);
+      const onLostCapture = () => finish(true);
+
+      activeResizeCleanupRef.current = finish;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", finish);
-      window.addEventListener("pointercancel", finish);
+      window.addEventListener("pointerup", onPointerEnd);
+      window.addEventListener("pointercancel", onPointerEnd);
+      target.addEventListener("lostpointercapture", onLostCapture);
     },
     [activeLookup, closeLookup, isTauri, locked, pushInteractiveRects],
   );
@@ -758,12 +995,14 @@ export function OverlayApp({
       selectedAnchorElRef.current = event.currentTarget;
       lookupOpenedAtRef.current = Date.now();
 
-      setActiveLookup({
+      const nextLookup: ActiveOverlayLookup = {
         utterance,
         tokenIndex,
         token: fullToken,
         anchorRect: toAnchorRectLike(domRect),
-      });
+      };
+      activeLookupRef.current = nextLookup;
+      setActiveLookup(nextLookup);
 
       onTokenSelect?.({
         token: fullToken,
@@ -772,7 +1011,7 @@ export function OverlayApp({
         anchorRect: domRect,
       });
 
-      void expandCanvasForLookup();
+      expandCanvasForLookup();
     },
     [activeLookup, closeLookup, expandCanvasForLookup, locked, onTokenSelect],
   );
@@ -850,7 +1089,8 @@ export function OverlayApp({
     >
       {/* Floating minimal hover micro-toolbar */}
       <OverlayControlBar
-        bridgeRef={toolbarBridgeRef}
+        mainPillRef={mainPillRef}
+        contextPillRef={contextPillRef}
         visible={isHoverToolbarVisible}
         overlay={overlay}
         shortcuts={shortcuts}

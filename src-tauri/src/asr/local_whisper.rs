@@ -11,7 +11,8 @@ use tracing::{debug, info, warn};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState, WhisperTokenId};
 
 use crate::asr::backend::{
-    load_whisper_context_with_fallback, resolve_backend, ActiveBackendInfo, BackendProbe,
+    backend_to_str, load_whisper_context_with_fallback, resolve_backend, ActiveBackendInfo,
+    BackendProbe,
 };
 use crate::asr::hallucination::{
     compute_rms, filter_decoded_segments, sanitize_initial_prompt, DecodedSegment,
@@ -246,11 +247,16 @@ pub struct LocalWhisperProvider {
 
 impl LocalWhisperProvider {
     pub fn new(config: LocalWhisperConfig, event_sink: Arc<dyn AsrEventSink>) -> Self {
-        let probe = config
-            .probe_override
-            .clone()
-            .unwrap_or_else(BackendProbe::detect);
-        let initial_info = resolve_backend(config.backend_preference, &probe).info;
+        let initial_info = if let Some(ref probe) = config.probe_override {
+            resolve_backend(config.backend_preference, probe).info
+        } else {
+            ActiveBackendInfo {
+                requested: backend_to_str(config.backend_preference).to_string(),
+                active: "cpu".to_string(),
+                device_name: "CPU".to_string(),
+                fallback_reason: None,
+            }
+        };
         let glossary_prompt = match &config.shared_glossary_prompt {
             Some(shared) => Arc::clone(shared),
             None => Arc::new(RwLock::new(config.initial_glossary_prompt.clone())),
@@ -303,15 +309,12 @@ impl AsrProvider for LocalWhisperProvider {
 
         let model_path = self.config.model_path.clone();
         let preference = self.config.backend_preference;
-        let probe = self
-            .config
-            .probe_override
-            .clone()
-            .unwrap_or_else(BackendProbe::detect);
+        let probe_override = self.config.probe_override.clone();
 
-        // Load BOTH WhisperContext and WhisperState off Tokio threads so GPU OOM during
-        // state/KV-cache allocation cleanly falls back to CPU before start() returns Ok.
+        // Probe hardware and load BOTH WhisperContext and WhisperState off Tokio threads so
+        // DLL/driver probing and GPU OOM fallback never block the async runtime.
         let (whisper_ctx, whisper_state, active_info) = tokio::task::spawn_blocking(move || {
+            let probe = probe_override.unwrap_or_else(BackendProbe::detect);
             load_whisper_context_with_fallback(&model_path, preference, &probe)
         })
         .await
@@ -356,12 +359,49 @@ impl AsrProvider for LocalWhisperProvider {
         let vad_rx_queue = Arc::clone(&vad_input);
         let vad_queue = Arc::clone(&queue);
         let vad_stop = Arc::clone(&stop_flag);
-        let vad_thread = thread::Builder::new()
+        let (vad_ready_tx, vad_ready_rx) = std::sync::mpsc::sync_channel::<AppResult<()>>(1);
+        let vad_thread = match thread::Builder::new()
             .name("kotoba-vad".to_string())
             .spawn(move || {
-                run_vad_loop(vad_config, vad_rx_queue, vad_queue, vad_stop);
-            })
-            .map_err(|err| AppError::Asr(format!("failed to spawn VAD thread: {err}")))?;
+                run_vad_loop(vad_config, vad_rx_queue, vad_queue, vad_stop, vad_ready_tx);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = stop_tx.send(true);
+                vad_input.close_and_clear();
+                queue.close_and_clear();
+                let _ = bridge_task.await;
+                return Err(AppError::Asr(format!("failed to spawn VAD thread: {err}")));
+            }
+        };
+
+        let vad_init_result = tokio::task::spawn_blocking(move || vad_ready_rx.recv())
+            .await
+            .map_err(|err| AppError::Asr(format!("VAD readiness wait failed: {err}")))?;
+        match vad_init_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = stop_tx.send(true);
+                vad_input.close_and_clear();
+                queue.close_and_clear();
+                let _ = bridge_task.await;
+                let _ = tokio::task::spawn_blocking(move || vad_thread.join()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = stop_tx.send(true);
+                vad_input.close_and_clear();
+                queue.close_and_clear();
+                let _ = bridge_task.await;
+                let _ = tokio::task::spawn_blocking(move || vad_thread.join()).await;
+                return Err(AppError::Asr(
+                    "Silero VAD thread exited before initialization completed".to_string(),
+                ));
+            }
+        }
 
         let infer_queue = Arc::clone(&queue);
         let infer_stop = Arc::clone(&stop_flag);
@@ -373,7 +413,7 @@ impl AsrProvider for LocalWhisperProvider {
         };
         let is_gpu = active_info.active != "cpu";
 
-        let infer_thread = thread::Builder::new()
+        let infer_thread = match thread::Builder::new()
             .name("kotoba-whisper".to_string())
             .spawn(move || {
                 run_whisper_loop(
@@ -386,8 +426,20 @@ impl AsrProvider for LocalWhisperProvider {
                     tx,
                     infer_stop,
                 );
-            })
-            .map_err(|err| AppError::Asr(format!("failed to spawn Whisper thread: {err}")))?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = stop_tx.send(true);
+                vad_input.close_and_clear();
+                queue.close_and_clear();
+                let _ = bridge_task.await;
+                let _ = tokio::task::spawn_blocking(move || vad_thread.join()).await;
+                return Err(AppError::Asr(format!(
+                    "failed to spawn Whisper thread: {err}"
+                )));
+            }
+        };
 
         self.running = Some(RunningPipeline {
             stop_flag,
@@ -468,11 +520,16 @@ fn run_vad_loop(
     vad_input: Arc<VadInputQueue>,
     queue: Arc<InferenceQueue>,
     stop_flag: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::SyncSender<AppResult<()>>,
 ) {
     let mut segmenter = match VadSegmenter::new(vad_config) {
-        Ok(seg) => seg,
+        Ok(seg) => {
+            let _ = ready_tx.send(Ok(()));
+            seg
+        }
         Err(err) => {
             warn!(error = %err, "Failed to create Silero VAD segmenter");
+            let _ = ready_tx.send(Err(err));
             queue.close_gracefully();
             return;
         }
@@ -673,6 +730,13 @@ fn send_output_interruptible(
             Ok(()) => return true,
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
             Err(mpsc::error::TrySendError::Full(returned)) => {
+                if returned.stage == AsrStage::Partial {
+                    debug!(
+                        utterance_id = %returned.utterance_id,
+                        "Dropping Partial Whisper output because downstream channel is full"
+                    );
+                    return true;
+                }
                 pending = Some(returned);
                 thread::sleep(Duration::from_millis(10));
             }

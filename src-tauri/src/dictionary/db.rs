@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,10 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::db::now_unix_ms;
-use crate::dictionary::yomitan::{extract_glosses, open_yomitan_zip, parse_term_bank_json};
+use crate::dictionary::yomitan::{
+    extract_glosses, open_yomitan_zip, stream_term_bank_json, BoundedReader, MAX_TERM_BANK_BYTES,
+    MAX_TOTAL_UNCOMPRESSED_BYTES,
+};
 use crate::dictionary::{
     DictImportProgressEvent, DictLookupEntry, DictLookupResult, DictionaryEventSink, DictionaryInfo,
 };
@@ -19,6 +22,8 @@ use crate::error::{AppError, AppResult};
 
 const BUILTIN_DICT_GZ: &[u8] = include_bytes!("../../resources/builtin_dict.jsonl.gz");
 const BUILTIN_META_KEY: &str = "builtin_seeded_revision";
+const KANA_INDEX_META_KEY: &str = "kana_index_version";
+const KANA_INDEX_VERSION: &str = "1";
 const PROGRESS_BATCH_INTERVAL: u64 = 2_000;
 const MAX_ENTRIES_PER_DICT: usize = 12;
 const MAX_TOTAL_ENTRIES: usize = 40;
@@ -48,9 +53,9 @@ impl DictDb {
             std::fs::create_dir_all(parent)?;
         }
 
-        let write_conn = Connection::open(path)?;
+        let mut write_conn = Connection::open(path)?;
         configure_write_connection(&write_conn)?;
-        init_schema(&write_conn)?;
+        init_schema(&mut write_conn)?;
 
         let query_conn = Connection::open(path)?;
         configure_read_connection(&query_conn)?;
@@ -112,8 +117,8 @@ impl DictDb {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO dict_terms
-                    (dictionary_id, expression, reading, definition_tags, rules, score, glossary_json, sequence)
-                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7)",
+                    (dictionary_id, expression, reading, expression_hira, reading_hira, definition_tags, rules, score, glossary_json, sequence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9)",
             )?;
 
             let mut line = String::new();
@@ -130,11 +135,15 @@ impl DictDb {
                 let row: BuiltinRow = serde_json::from_str(trimmed).map_err(|err| {
                     AppError::Dictionary(format!("内置词典词条解析失败：{err}"))
                 })?;
+                let expr_hira = to_hiragana(&row.0);
+                let read_hira = to_hiragana(&row.1);
                 let glossary_json = serde_json::to_string(&row.4)?;
                 stmt.execute(params![
                     header.id,
                     row.0,
                     row.1,
+                    expr_hira,
+                    read_hira,
                     row.2,
                     row.3,
                     glossary_json,
@@ -306,11 +315,12 @@ impl DictDb {
             status: "starting".to_string(),
         });
 
-        let result = self.import_yomitan_inner(zip_path, &filename, sink);
+        let mut processed_entries: u64 = 0;
+        let result = self.import_yomitan_inner(zip_path, &filename, sink, &mut processed_entries);
         if result.is_err() {
             sink.on_import_progress(DictImportProgressEvent {
                 filename,
-                processed_entries: 0,
+                processed_entries,
                 status: "failed".to_string(),
             });
         }
@@ -322,6 +332,7 @@ impl DictDb {
         zip_path: &Path,
         filename: &str,
         sink: &dyn DictionaryEventSink,
+        total_entries: &mut u64,
     ) -> AppResult<DictionaryInfo> {
         let started = std::time::Instant::now();
         let (mut archive, index, term_banks) = open_yomitan_zip(zip_path)?;
@@ -355,53 +366,59 @@ impl DictDb {
             params![dict_id, title, revision, priority, now],
         )?;
 
-        let mut total_entries: u64 = 0;
         let mut last_reported: u64 = 0;
+        let mut total_uncompressed_bytes: u64 = 0;
 
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO dict_terms
-                    (dictionary_id, expression, reading, definition_tags, rules, score, glossary_json, sequence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (dictionary_id, expression, reading, expression_hira, reading_hira, definition_tags, rules, score, glossary_json, sequence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
 
             for bank_name in &term_banks {
-                let mut bytes = Vec::new();
-                {
-                    let mut entry = archive.by_name(bank_name).map_err(|err| {
-                        AppError::Dictionary(format!("读取 {bank_name} 失败：{err}"))
-                    })?;
-                    entry.read_to_end(&mut bytes)?;
-                }
+                let entry = archive.by_name(bank_name).map_err(|err| {
+                    AppError::Dictionary(format!("读取 {bank_name} 失败：{err}"))
+                })?;
+                let bounded = BoundedReader::new(
+                    entry,
+                    MAX_TERM_BANK_BYTES,
+                    &mut total_uncompressed_bytes,
+                    MAX_TOTAL_UNCOMPRESSED_BYTES,
+                );
 
-                let parsed = parse_term_bank_json(&bytes)?;
-                for term in parsed {
+                stream_term_bank_json(bounded, bank_name, |term| {
+                    let expr_hira = to_hiragana(&term.expression);
+                    let read_hira = to_hiragana(&term.reading);
                     let glossary_json = serde_json::to_string(&term.glosses)?;
                     stmt.execute(params![
                         dict_id,
                         term.expression,
                         term.reading,
+                        expr_hira,
+                        read_hira,
                         term.definition_tags,
                         term.rules,
                         term.score,
                         glossary_json,
                         term.sequence,
                     ])?;
-                    total_entries += 1;
+                    *total_entries += 1;
 
-                    if total_entries - last_reported >= PROGRESS_BATCH_INTERVAL {
-                        last_reported = total_entries;
+                    if *total_entries - last_reported >= PROGRESS_BATCH_INTERVAL {
+                        last_reported = *total_entries;
                         sink.on_import_progress(DictImportProgressEvent {
                             filename: filename.to_string(),
-                            processed_entries: total_entries,
+                            processed_entries: *total_entries,
                             status: "parsing".to_string(),
                         });
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
 
-        if total_entries == 0 {
+        if *total_entries == 0 {
             return Err(AppError::Dictionary(
                 "该 Yomitan 词典包中未解析到任何有效词条".to_string(),
             ));
@@ -409,12 +426,12 @@ impl DictDb {
 
         tx.execute(
             "UPDATE dictionaries SET entry_count = ?1 WHERE id = ?2",
-            params![total_entries as i64, dict_id],
+            params![*total_entries as i64, dict_id],
         )?;
 
         sink.on_import_progress(DictImportProgressEvent {
             filename: filename.to_string(),
-            processed_entries: total_entries,
+            processed_entries: *total_entries,
             status: "indexing".to_string(),
         });
 
@@ -422,14 +439,14 @@ impl DictDb {
 
         sink.on_import_progress(DictImportProgressEvent {
             filename: filename.to_string(),
-            processed_entries: total_entries,
+            processed_entries: *total_entries,
             status: "completed".to_string(),
         });
 
         info!(
             dict_id = %dict_id,
             title = %title,
-            entries = total_entries,
+            entries = *total_entries,
             banks = term_banks.len(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Imported Yomitan dictionary"
@@ -442,7 +459,7 @@ impl DictDb {
             source_type: "yomitan".to_string(),
             enabled: true,
             priority,
-            entry_count: total_entries,
+            entry_count: *total_entries,
         })
     }
 
@@ -475,50 +492,47 @@ impl DictDb {
         let surface_hira = to_hiragana(surface_clean);
         let reading_hira = reading_clean.map(to_hiragana);
 
-        let mut expr_keys: Vec<String> = Vec::new();
-        push_unique_non_empty(&mut expr_keys, effective_lemma);
-        push_unique_non_empty(&mut expr_keys, surface_clean);
-        push_unique_non_empty(&mut expr_keys, &lemma_hira);
-        push_unique_non_empty(&mut expr_keys, &surface_hira);
-
-        let mut reading_keys: Vec<String> = Vec::new();
-        if let Some(r) = reading_clean {
-            push_unique_non_empty(&mut reading_keys, r);
-        }
+        let mut expr_hira_keys: Vec<String> = Vec::new();
+        push_unique_non_empty(&mut expr_hira_keys, &lemma_hira);
+        push_unique_non_empty(&mut expr_hira_keys, &surface_hira);
         if let Some(ref rh) = reading_hira {
-            push_unique_non_empty(&mut reading_keys, rh);
+            // Also match kana-only entries stored with `reading == ""` (e.g. "ありがとう" or "ライブ").
+            push_unique_non_empty(&mut expr_hira_keys, rh);
+        }
+
+        let mut reading_hira_keys: Vec<String> = Vec::new();
+        if let Some(ref rh) = reading_hira {
+            push_unique_non_empty(&mut reading_hira_keys, rh);
         }
         if is_kana_only(effective_lemma) {
-            push_unique_non_empty(&mut reading_keys, effective_lemma);
-            push_unique_non_empty(&mut reading_keys, &lemma_hira);
+            push_unique_non_empty(&mut reading_hira_keys, &lemma_hira);
         }
         if is_kana_only(surface_clean) {
-            push_unique_non_empty(&mut reading_keys, surface_clean);
-            push_unique_non_empty(&mut reading_keys, &surface_hira);
+            push_unique_non_empty(&mut reading_hira_keys, &surface_hira);
         }
 
-        // Build an index-backed UNION query so both idx_dict_terms_expression and
-        // idx_dict_terms_reading are always used directly.
+        // Build an index-backed UNION query using normalized hiragana columns so both
+        // katakana/hiragana cross-script lookups and kana-only entries match in O(log N).
         let mut sql_branches: Vec<String> = Vec::new();
         let mut params_vec: Vec<SqlValue> = Vec::new();
 
-        if !expr_keys.is_empty() {
+        if !expr_hira_keys.is_empty() {
             let start = params_vec.len() + 1;
-            let placeholders = make_placeholders(start, expr_keys.len());
+            let placeholders = make_placeholders(start, expr_hira_keys.len());
             sql_branches.push(format!(
-                "SELECT id FROM dict_terms WHERE expression IN ({placeholders})"
+                "SELECT id FROM dict_terms WHERE expression_hira IN ({placeholders})"
             ));
-            for k in &expr_keys {
+            for k in &expr_hira_keys {
                 params_vec.push(SqlValue::Text(k.clone()));
             }
         }
-        if !reading_keys.is_empty() {
+        if !reading_hira_keys.is_empty() {
             let start = params_vec.len() + 1;
-            let placeholders = make_placeholders(start, reading_keys.len());
+            let placeholders = make_placeholders(start, reading_hira_keys.len());
             sql_branches.push(format!(
-                "SELECT id FROM dict_terms WHERE reading IN ({placeholders})"
+                "SELECT id FROM dict_terms WHERE reading_hira IN ({placeholders})"
             ));
-            for k in &reading_keys {
+            for k in &reading_hira_keys {
                 params_vec.push(SqlValue::Text(k.clone()));
             }
         }
@@ -559,7 +573,7 @@ impl DictDb {
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        raw_hits.sort_by_key(|h| {
+        raw_hits.sort_by_cached_key(|h| {
             let rank = compute_match_rank(
                 h,
                 effective_lemma,
@@ -620,7 +634,9 @@ impl DictDb {
                 continue;
             }
             if entries.len() >= MAX_TOTAL_ENTRIES {
-                break;
+                // Skip new keys, but continue iterating so remaining lower-score rows for
+                // already-selected keys in `key_to_idx` still merge their tags and glosses.
+                continue;
             }
             *dict_count += 1;
 
@@ -732,7 +748,7 @@ fn configure_read_connection(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> AppResult<()> {
+fn init_schema(conn: &mut Connection) -> AppResult<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS dict_meta (
@@ -756,6 +772,8 @@ fn init_schema(conn: &Connection) -> AppResult<()> {
             dictionary_id TEXT NOT NULL,
             expression TEXT NOT NULL,
             reading TEXT NOT NULL,
+            expression_hira TEXT NOT NULL DEFAULT '',
+            reading_hira TEXT NOT NULL DEFAULT '',
             definition_tags TEXT NOT NULL DEFAULT '',
             rules TEXT NOT NULL DEFAULT '',
             score INTEGER NOT NULL DEFAULT 0,
@@ -769,6 +787,81 @@ fn init_schema(conn: &Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS idx_dict_terms_dict_id ON dict_terms(dictionary_id);
         ",
     )?;
+
+    ensure_kana_columns_and_backfill(conn)?;
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_dict_terms_expression_hira ON dict_terms(expression_hira);
+        CREATE INDEX IF NOT EXISTS idx_dict_terms_reading_hira ON dict_terms(reading_hira);
+        ",
+    )?;
+    Ok(())
+}
+
+fn ensure_kana_columns_and_backfill(conn: &mut Connection) -> AppResult<()> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(dict_terms)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+    if !existing_cols.contains("expression_hira") {
+        conn.execute(
+            "ALTER TABLE dict_terms ADD COLUMN expression_hira TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("reading_hira") {
+        conn.execute(
+            "ALTER TABLE dict_terms ADD COLUMN reading_hira TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    let current_ver: Option<String> = conn
+        .query_row(
+            "SELECT value FROM dict_meta WHERE key = ?1",
+            params![KANA_INDEX_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current_ver.as_deref() == Some(KANA_INDEX_VERSION) {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let to_update: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, expression, reading FROM dict_terms WHERE expression_hira = ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !to_update.is_empty() {
+        let mut update_stmt = tx.prepare_cached(
+            "UPDATE dict_terms SET expression_hira = ?1, reading_hira = ?2 WHERE id = ?3",
+        )?;
+        for (id, expr, reading) in to_update {
+            let expr_hira = to_hiragana(&expr);
+            let read_hira = to_hiragana(&reading);
+            update_stmt.execute(params![expr_hira, read_hira, id])?;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO dict_meta (key, value) VALUES (?1, ?2)",
+        params![KANA_INDEX_META_KEY, KANA_INDEX_VERSION],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -937,5 +1030,59 @@ mod tests {
         assert_eq!(db.list_dictionaries().unwrap().len(), 1);
         let res4 = db.lookup("ライブ", "ライブ", None).unwrap();
         assert!(res4.entries.iter().all(|e| e.dictionary_id != imported.id));
+    }
+
+    #[test]
+    fn matches_katakana_entries_by_hiragana_and_kana_only_entries_by_reading() {
+        let dir = tempdir().unwrap();
+        let db = DictDb::open(&dir.path().join("dictionaries.db")).unwrap();
+
+        let zip_path = dir.path().join("kana_cross.zip");
+        let bank = r#"[
+            ["ライブ", "ライブ", "n", "", 150, ["演唱会"], 1, ""],
+            ["おおきに", "", "int", "", 120, ["多谢（关西腔）"], 2, ""]
+        ]"#;
+        write_sample_yomitan_zip(&zip_path, "假名交叉测试", bank);
+        let sink = RecordingDictSink::default();
+        let imported = db.import_yomitan(&zip_path, &sink).unwrap();
+
+        // Lookup katakana entry via hiragana query.
+        let res_kata = db.lookup("らいぶ", "らいぶ", None).unwrap();
+        assert!(res_kata
+            .entries
+            .iter()
+            .any(|e| e.dictionary_id == imported.id && e.expression == "ライブ"));
+
+        // Lookup pure-kana (empty reading) entry via kanji surface + katakana reading.
+        let res_kana = db.lookup("大きに", "大きに", Some("オオキニ")).unwrap();
+        assert!(res_kana
+            .entries
+            .iter()
+            .any(|e| e.dictionary_id == imported.id && e.expression == "おおきに"));
+    }
+
+    #[test]
+    fn rejects_zip_with_multiple_index_json_directories() {
+        let dir = tempdir().unwrap();
+        let db = DictDb::open(&dir.path().join("dictionaries.db")).unwrap();
+        let zip_path = dir.path().join("multi.zip");
+
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("dict_a/index.json", opts).unwrap();
+        zip.write_all(br#"{"title":"A","revision":"1","format":3}"#)
+            .unwrap();
+        zip.start_file("dict_a/term_bank_1.json", opts).unwrap();
+        zip.write_all(r#"[["猫","ねこ","", "", 1, ["cat"], 1, ""]]"#.as_bytes())
+            .unwrap();
+        zip.start_file("dict_b/index.json", opts).unwrap();
+        zip.write_all(br#"{"title":"B","revision":"1","format":3}"#)
+            .unwrap();
+        zip.finish().unwrap();
+
+        let sink = RecordingDictSink::default();
+        let err = db.import_yomitan(&zip_path, &sink).unwrap_err();
+        assert!(err.to_string().contains("多个词典目录"));
     }
 }

@@ -105,6 +105,8 @@ export interface SwitchProps {
   label?: string;
   description?: string;
   disabled?: boolean;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
 }
 
 export function Switch({
@@ -113,12 +115,16 @@ export function Switch({
   label,
   description,
   disabled = false,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
 }: SwitchProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className="group inline-flex items-center gap-2.5 text-left disabled:pointer-events-none disabled:opacity-45 cursor-pointer"

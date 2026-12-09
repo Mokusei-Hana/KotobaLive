@@ -4,9 +4,10 @@ pub mod models;
 pub mod repository;
 pub mod scheduler;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tracing::warn;
@@ -16,7 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::paths::AppPaths;
 use crate::storage::{
     encode_base64, resolve_managed_audio_path, transcode_clip_to_pcm16_wav, AudioClipData,
-    StorageService, VOCAB_AUDIO_PREFIX,
+    PromotedVocabClip, StorageService, VOCAB_AUDIO_PREFIX,
 };
 
 pub use models::{
@@ -27,7 +28,7 @@ pub use models::{
     MASTERED_STABILITY_DAYS,
 };
 
-use scheduler::{start_of_local_day_ms, FsrsScheduler};
+use scheduler::{start_of_local_day_ms_for, FsrsScheduler};
 
 /// Vocabulary book, open-source FSRS flashcard scheduler (`rs-fsrs`), AnkiConnect JSON-RPC v6
 /// publisher, and UTF-8 TSV exporter (`T12`).
@@ -37,6 +38,11 @@ pub struct VocabService {
     storage: Arc<StorageService>,
     scheduler: FsrsScheduler,
     http: reqwest::Client,
+    /// Serializes `vocab_audio/` creation, DB reference commits, rollback, and unreferenced deletion
+    /// so concurrent add/delete operations can never delete a shared permanent audio clip in use.
+    audio_lifecycle_lock: Mutex<()>,
+    /// Serializes AnkiConnect batch pushes so concurrent invocations cannot double-create notes.
+    anki_push_lock: tokio::sync::Mutex<()>,
 }
 
 impl VocabService {
@@ -54,6 +60,8 @@ impl VocabService {
             storage,
             scheduler: FsrsScheduler::new(),
             http,
+            audio_lifecycle_lock: Mutex::new(()),
+            anki_push_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -69,25 +77,30 @@ impl VocabService {
             return Err(AppError::InvalidInput("lemma must not be empty".to_string()));
         }
 
-        let promoted_audio = self.resolve_audio_for_add(&input)?;
+        let _audio_guard = self
+            .audio_lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
-        if input.duplicate_strategy == DuplicateStrategy::UpdateExisting {
-            if let Some(existing) = repository::find_by_lemma(&self.db, lemma)? {
-                let (updated, replaced_audio) = repository::merge_existing_vocab(
-                    &self.db,
-                    &existing.id,
-                    &input,
-                    promoted_audio,
-                    now_ms,
-                )?;
+        let promoted_clip = self.resolve_audio_for_add(&input)?;
+        let audio_rel_path = promoted_clip.as_ref().map(|c| c.relative_path.clone());
+
+        match repository::upsert_vocab_tx(&self.db, &input, audio_rel_path, now_ms) {
+            Ok((saved, replaced_audio)) => {
                 if let Some(old_path) = replaced_audio {
-                    self.cleanup_unreferenced_vocab_audio(&old_path);
+                    self.cleanup_unreferenced_vocab_audio_locked(&old_path);
                 }
-                return Ok(updated);
+                Ok(saved)
+            }
+            Err(err) => {
+                if let Some(clip) = promoted_clip {
+                    if clip.newly_created {
+                        self.cleanup_unreferenced_vocab_audio_locked(&clip.relative_path);
+                    }
+                }
+                Err(err)
             }
         }
-
-        repository::insert_vocab(&self.db, &input, promoted_audio, now_ms)
     }
 
     pub fn list(&self, filter: VocabListFilter) -> AppResult<Vec<VocabItem>> {
@@ -105,9 +118,14 @@ impl VocabService {
     /// Deletes a vocabulary item and removes its permanent `vocab_audio/` file only when no
     /// other vocabulary item references that same path.
     pub fn delete(&self, id: &str) -> AppResult<()> {
+        let _audio_guard = self
+            .audio_lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         let removed_audio = repository::delete_vocab(&self.db, id)?;
         if let Some(rel_path) = removed_audio {
-            self.cleanup_unreferenced_vocab_audio(&rel_path);
+            self.cleanup_unreferenced_vocab_audio_locked(&rel_path);
         }
         Ok(())
     }
@@ -136,7 +154,9 @@ impl VocabService {
 
     /// Returns due flashcards (`due_at <= now`) with 4-rating FSRS interval previews and summary stats.
     pub fn get_review_queue(&self, limit: u32) -> AppResult<ReviewQueueResponse> {
-        self.get_review_queue_at(limit, now_unix_ms(), start_of_local_day_ms())
+        let now_ms = now_unix_ms();
+        let today_start_ms = start_of_local_day_ms_for(now_ms);
+        self.get_review_queue_at(limit, now_ms, today_start_ms)
     }
 
     pub(crate) fn get_review_queue_at(
@@ -157,7 +177,8 @@ impl VocabService {
         Ok(ReviewQueueResponse { items, stats })
     }
 
-    /// Applies an FSRS review rating, atomically updating `vocab_items` and inserting a `review_logs` entry.
+    /// Applies an FSRS review rating, atomically reading the latest card, computing the transition,
+    /// updating `vocab_items`, and inserting a `review_logs` entry within a single write transaction.
     pub fn submit_review(&self, vocab_id: &str, rating: ReviewRating) -> AppResult<VocabItem> {
         self.submit_review_at(vocab_id, rating, now_unix_ms())
     }
@@ -168,14 +189,15 @@ impl VocabService {
         rating: ReviewRating,
         now_ms: i64,
     ) -> AppResult<VocabItem> {
-        let existing = repository::get_vocab(&self.db, vocab_id)?
-            .ok_or_else(|| AppError::NotFound(format!("vocab item not found: {vocab_id}")))?;
-        let scheduled = self.scheduler.schedule_review(&existing, rating, now_ms);
-        repository::apply_review_tx(&self.db, vocab_id, &scheduled)
+        repository::submit_review_tx(&self.db, vocab_id, |existing| {
+            self.scheduler.schedule_review(existing, rating, now_ms)
+        })
     }
 
     pub fn get_stats(&self) -> AppResult<VocabStats> {
-        self.get_stats_at(now_unix_ms(), start_of_local_day_ms())
+        let now_ms = now_unix_ms();
+        let today_start_ms = start_of_local_day_ms_for(now_ms);
+        self.get_stats_at(now_ms, today_start_ms)
     }
 
     pub(crate) fn get_stats_at(&self, now_ms: i64, today_start_ms: i64) -> AppResult<VocabStats> {
@@ -199,8 +221,9 @@ impl VocabService {
     }
 
     /// Pushes one or more vocabulary items to Anki via AnkiConnect JSON-RPC v6.
-    /// Transcodes attached `vocab_audio/` clips to PCM16 WAV, uploads via `storeMediaFile`,
-    /// creates notes via `addNote`, and persists returned `anki_note_id` to avoid duplicates.
+    /// Serializes concurrent push calls, deduplicates input IDs, offloads SQLite/FS/audio transcoding
+    /// onto blocking threads, uploads via `storeMediaFile`, creates notes via `addNote`, and persists
+    /// returned `anki_note_id` without aborting the batch on partial writeback errors.
     pub async fn anki_push_vocab(
         &self,
         vocab_ids: &[String],
@@ -225,20 +248,41 @@ impl VocabService {
             return Ok(summary);
         }
 
-        let loaded = repository::get_vocab_by_ids(&self.db, vocab_ids)?;
-        let by_id: std::collections::HashMap<String, VocabItem> =
-            loaded.into_iter().map(|item| (item.id.clone(), item)).collect();
+        // Preserve input order while deduplicating repeated IDs in the same request.
+        let mut seen = HashSet::with_capacity(vocab_ids.len());
+        let unique_ids: Vec<String> = vocab_ids
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect();
 
-        for vocab_id in vocab_ids {
-            let Some(item) = by_id.get(vocab_id) else {
+        let _push_guard = self.anki_push_lock.lock().await;
+
+        let wants_audio = options.include_audio
+            && options
+                .field_mapping
+                .audio
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        for vocab_id in unique_ids {
+            let db_for_get = self.db.clone();
+            let id_for_get = vocab_id.clone();
+            let item_opt = tokio::task::spawn_blocking(move || {
+                repository::get_vocab(&db_for_get, &id_for_get)
+            })
+            .await
+            .map_err(|err| AppError::Internal(format!("vocab lookup task failed: {err}")))??;
+
+            let Some(item) = item_opt else {
                 summary.failed_count += 1;
                 summary.results.push(AnkiPushItemResult {
-                    vocab_id: vocab_id.clone(),
+                    vocab_id,
                     lemma: String::new(),
                     anki_note_id: None,
                     skipped: false,
                     uploaded_audio: None,
-                    error: Some(format!("未找到生词记录：{vocab_id}")),
+                    error: Some("未找到生词记录".to_string()),
                 });
                 continue;
             };
@@ -257,13 +301,6 @@ impl VocabService {
             }
 
             let mut uploaded_audio: Option<String> = None;
-            let wants_audio = options.include_audio
-                && options
-                    .field_mapping
-                    .audio
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-
             if wants_audio {
                 if let Some(rel_path) = item.audio_path.as_deref() {
                     match self.upload_vocab_audio_to_anki(&endpoint, &item.id, rel_path).await {
@@ -285,7 +322,7 @@ impl VocabService {
             }
 
             let fields = anki::build_note_fields(
-                item,
+                &item,
                 &options.field_mapping,
                 uploaded_audio.as_deref(),
             );
@@ -315,16 +352,44 @@ impl VocabService {
             .await
             {
                 Ok(note_id) => {
-                    repository::set_anki_note_id(&self.db, &item.id, note_id, now_unix_ms())?;
-                    summary.pushed_count += 1;
-                    summary.results.push(AnkiPushItemResult {
-                        vocab_id: item.id.clone(),
-                        lemma: item.lemma.clone(),
-                        anki_note_id: Some(note_id),
-                        skipped: false,
-                        uploaded_audio,
-                        error: None,
-                    });
+                    let db_for_save = self.db.clone();
+                    let id_for_save = item.id.clone();
+                    let save_ts = now_unix_ms();
+                    let persist_res = tokio::task::spawn_blocking(move || {
+                        repository::set_anki_note_id(&db_for_save, &id_for_save, note_id, save_ts)
+                    })
+                    .await
+                    .map_err(|err| {
+                        AppError::Internal(format!("anki note id writeback task failed: {err}"))
+                    })
+                    .and_then(|inner| inner);
+
+                    match persist_res {
+                        Ok(()) => {
+                            summary.pushed_count += 1;
+                            summary.results.push(AnkiPushItemResult {
+                                vocab_id: item.id.clone(),
+                                lemma: item.lemma.clone(),
+                                anki_note_id: Some(note_id),
+                                skipped: false,
+                                uploaded_audio,
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            summary.failed_count += 1;
+                            summary.results.push(AnkiPushItemResult {
+                                vocab_id: item.id.clone(),
+                                lemma: item.lemma.clone(),
+                                anki_note_id: Some(note_id),
+                                skipped: false,
+                                uploaded_audio,
+                                error: Some(format!(
+                                    "Anki 笔记已创建（ID: {note_id}），但本地回写同步状态失败：{err}"
+                                )),
+                            });
+                        }
+                    }
                 }
                 Err(err) => {
                     summary.failed_count += 1;
@@ -352,18 +417,21 @@ impl VocabService {
         exporter::export_vocab_to_tsv(&items, output_path)
     }
 
-    fn resolve_audio_for_add(&self, input: &CreateVocabInput) -> AppResult<Option<String>> {
+    fn resolve_audio_for_add(&self, input: &CreateVocabInput) -> AppResult<Option<PromotedVocabClip>> {
+        let mut promote_err: Option<AppError> = None;
+
         if let Some(uid) = input
             .source_utterance_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.storage.promote_clip_to_vocab(uid) {
+            match self.storage.promote_clip_to_vocab_detailed(uid) {
                 Ok(Some(promoted)) => return Ok(Some(promoted)),
                 Ok(None) => {}
                 Err(err) => {
                     warn!(utterance_id = %uid, error = %err, "Failed to promote utterance clip to vocab_audio");
+                    promote_err = Some(err);
                 }
             }
         }
@@ -374,16 +442,47 @@ impl VocabService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let normalized = rel.replace('\\', "/");
-            if normalized.starts_with(&format!("{VOCAB_AUDIO_PREFIX}/")) {
-                let full = resolve_managed_audio_path(&self.paths, &normalized)?;
-                if full.exists() {
-                    return Ok(Some(normalized));
-                }
+            if let Some(canonical_rel) = self.canonicalize_existing_vocab_audio(rel)? {
+                return Ok(Some(PromotedVocabClip {
+                    relative_path: canonical_rel,
+                    newly_created: false,
+                }));
             }
         }
 
+        if let Some(err) = promote_err {
+            return Err(err);
+        }
+
         Ok(None)
+    }
+
+    /// Normalizes a caller-supplied `vocab_audio/...` relative path against canonicalized
+    /// `vocab_audio_dir` so repeated slashes or Windows case variants collapse to one DB key.
+    fn canonicalize_existing_vocab_audio(&self, raw_rel: &str) -> AppResult<Option<String>> {
+        let normalized = raw_rel.trim().replace('\\', "/");
+        if !normalized.starts_with(&format!("{VOCAB_AUDIO_PREFIX}/")) {
+            return Ok(None);
+        }
+        let full = resolve_managed_audio_path(&self.paths, &normalized)?;
+        if !full.exists() {
+            return Ok(None);
+        }
+        let canon_root = fs::canonicalize(&self.paths.vocab_audio_dir)?;
+        let canon_target = fs::canonicalize(&full)?;
+        let rel_sub = canon_target.strip_prefix(&canon_root).map_err(|_| {
+            AppError::InvalidInput(format!("audio path escapes vocab_audio/: {raw_rel}"))
+        })?;
+        let mut parts = Vec::new();
+        for comp in rel_sub.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                parts.push(seg.to_string_lossy().to_string());
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!("{VOCAB_AUDIO_PREFIX}/{}", parts.join("/"))))
     }
 
     fn require_vocab_audio_path(&self, vocab_id: &str) -> AppResult<String> {
@@ -396,7 +495,8 @@ impl VocabService {
             })
     }
 
-    fn cleanup_unreferenced_vocab_audio(&self, rel_path: &str) {
+    /// Must be invoked while holding `self.audio_lifecycle_lock`.
+    fn cleanup_unreferenced_vocab_audio_locked(&self, rel_path: &str) {
         let normalized = rel_path.trim().replace('\\', "/");
         if !normalized.starts_with(&format!("{VOCAB_AUDIO_PREFIX}/")) {
             return;
@@ -420,18 +520,31 @@ impl VocabService {
         vocab_id: &str,
         rel_path: &str,
     ) -> AppResult<String> {
-        let full_path = resolve_managed_audio_path(&self.paths, rel_path)?;
-        if !full_path.exists() {
-            return Err(AppError::NotFound(format!(
-                "生词原声文件不存在，无法上传至 Anki：{rel_path}"
-            )));
+        let paths = self.paths.clone();
+        let rel_owned = rel_path.to_string();
+        let vocab_id_owned = vocab_id.to_string();
+        let (filename, data_base64) = tokio::task::spawn_blocking(move || -> AppResult<(String, String)> {
+            let full_path = resolve_managed_audio_path(&paths, &rel_owned)?;
+            if !full_path.exists() {
+                return Err(AppError::NotFound(format!(
+                    "生词原声文件不存在，无法上传至 Anki：{rel_owned}"
+                )));
+            }
+            let raw_bytes = fs::read(&full_path)?;
+            let (_sample_rate, _duration_ms, pcm16_wav) = transcode_clip_to_pcm16_wav(&raw_bytes)?;
+            let data_base64 = encode_base64(&pcm16_wav);
+            let filename = anki::build_anki_audio_filename(&vocab_id_owned, &rel_owned);
+            Ok((filename, data_base64))
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("vocab audio transcode task failed: {err}")))??;
+
+        let stored_name = anki::store_media_file(&self.http, endpoint, &filename, &data_base64).await?;
+        if stored_name.trim().is_empty() {
+            Ok(filename)
+        } else {
+            Ok(stored_name)
         }
-        let raw_bytes = fs::read(&full_path)?;
-        let (_sample_rate, _duration_ms, pcm16_wav) = transcode_clip_to_pcm16_wav(&raw_bytes)?;
-        let data_base64 = encode_base64(&pcm16_wav);
-        let filename = anki::build_anki_audio_filename(vocab_id, rel_path);
-        anki::store_media_file(&self.http, endpoint, &filename, &data_base64).await?;
-        Ok(filename)
     }
 }
 
@@ -566,6 +679,7 @@ mod tests {
         assert_eq!(merged.id, created.id);
         assert_eq!(merged.meaning_summary, "全力应援、支持喜欢的成员");
         assert_eq!(merged.example_sentence_ja, "ずっと推し続けます！");
+        assert_eq!(merged.example_translation, None);
         assert_eq!(merged.tags, vec!["idol", "live", "mc"]);
         assert_eq!(merged.reps, 1);
         assert_eq!(merged.state, VocabState::Learning);
@@ -767,9 +881,15 @@ mod tests {
         assert_eq!(logs[0].state_before, VocabState::Review);
         assert_eq!(logs[0].state_after, VocabState::Relearning);
 
-        let stats = reopened_vocab
+        // `get_stats_at` enforces upper bound `reviewed_at <= now_ms`
+        let stats_at_t0 = reopened_vocab
             .get_stats_at(t0 + 1000, today_start)
-            .expect("stats");
+            .expect("stats at t0");
+        assert_eq!(stats_at_t0.reviewed_today, 1);
+
+        let stats = reopened_vocab
+            .get_stats_at(t2 + 1000, today_start)
+            .expect("stats at t2");
         assert_eq!(stats.reviewed_today, 3);
         assert_eq!(stats.learning_count, 1);
     }
@@ -1055,5 +1175,90 @@ mod tests {
         assert!(lines[1].contains("打 Call 应援喊声 现场互动"));
         assert!(lines[1].contains("第一行 第二行 补充"));
         assert!(lines[1].contains("サビで大きなコール お願いします！"));
+    }
+
+    #[test]
+    fn tsv_quotes_fields_with_double_quotes_and_anki_escapes_html_and_avoids_media_collisions() {
+        let (_dir, _paths, _db, _storage, vocab) = open_test_env();
+        let item = vocab
+            .add(CreateVocabInput {
+                lemma: "推し".to_string(),
+                pos: "<名>".to_string(),
+                meaning_summary: "\"推し\" & 应援\n第二行".to_string(),
+                example_sentence_ja: "\"絶対\"に勝つ！".to_string(),
+                ..Default::default()
+            })
+            .expect("add item with quotes and html chars");
+
+        // TSV must parse cleanly into 11 columns via standard tab-delimited CSV reader
+        let tsv = exporter::format_vocab_tsv(std::slice::from_ref(&item));
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(b'\t')
+            .from_reader(tsv.as_bytes());
+        let rows: Vec<csv::StringRecord> = rdr.records().map(|r| r.expect("valid tsv row")).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 11);
+        assert_eq!(&rows[0][3], "<名>");
+        assert_eq!(&rows[0][4], "\"推し\" & 应援 第二行");
+        assert_eq!(&rows[0][6], "\"絶対\"に勝つ！");
+
+        // Anki HTML fields must escape `<名>` and `&` while preserving raw `[sound:...]`
+        let fields = anki::build_note_fields(
+            &item,
+            &AnkiFieldMapping {
+                pos: Some("Pos".to_string()),
+                meaning: Some("Meaning".to_string()),
+                audio: Some("Audio".to_string()),
+                ..Default::default()
+            },
+            Some("kotobalive_clip.wav"),
+        );
+        assert_eq!(fields.get("Pos").map(String::as_str), Some("&lt;名&gt;"));
+        assert_eq!(
+            fields.get("Meaning").map(String::as_str),
+            Some("&quot;推し&quot; &amp; 应援<br>第二行")
+        );
+        assert_eq!(
+            fields.get("Audio").map(String::as_str),
+            Some("[sound:kotobalive_clip.wav]")
+        );
+
+        // Sanitized punctuation paths must not collide
+        let f1 = anki::build_anki_audio_filename("v1", "vocab_audio/a.b.wav");
+        let f2 = anki::build_anki_audio_filename("v2", "vocab_audio/a_b.wav");
+        assert_ne!(f1, f2);
+    }
+
+    #[test]
+    fn update_existing_replacing_sentence_releases_orphaned_old_audio() {
+        let (_dir, paths, _db, storage, vocab) = open_test_env();
+        seed_utterance_with_audio(&storage, "sess-merge-1", "utt-merge-1");
+
+        let v1 = vocab
+            .add(CreateVocabInput {
+                lemma: "チェキ".to_string(),
+                example_sentence_ja: "今日は推しに会えて本当に嬉しいです！".to_string(),
+                example_translation: Some("今天见到推太开心了".to_string()),
+                source_utterance_id: Some("utt-merge-1".to_string()),
+                ..Default::default()
+            })
+            .expect("add with audio");
+        let old_rel = v1.audio_path.clone().expect("promoted audio");
+        let old_full = resolve_managed_audio_path(&paths, &old_rel).expect("resolve");
+        assert!(old_full.exists());
+
+        // Replace with a completely different sentence without audio
+        let merged = vocab
+            .add(CreateVocabInput {
+                lemma: "チェキ".to_string(),
+                example_sentence_ja: "特典会でチェキを撮りました。".to_string(),
+                duplicate_strategy: DuplicateStrategy::UpdateExisting,
+                ..Default::default()
+            })
+            .expect("replace sentence");
+        assert_eq!(merged.example_sentence_ja, "特典会でチェキを撮りました。");
+        assert_eq!(merged.example_translation, None);
+        assert_eq!(merged.audio_path, None);
+        assert!(!old_full.exists(), "old exclusive vocab audio must be cleaned up");
     }
 }

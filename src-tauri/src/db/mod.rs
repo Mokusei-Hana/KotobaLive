@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::error::{AppError, AppResult};
 
@@ -66,7 +66,8 @@ fn configure_connection(conn: &Connection) -> AppResult<()> {
 }
 
 fn run_migrations(conn: &mut Connection) -> AppResult<()> {
-    conn.execute_batch(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY NOT NULL,
@@ -76,7 +77,7 @@ fn run_migrations(conn: &mut Connection) -> AppResult<()> {
         ",
     )?;
 
-    let current_version: i64 = conn.query_row(
+    let current_version: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |row| row.get(0),
@@ -86,15 +87,14 @@ fn run_migrations(conn: &mut Connection) -> AppResult<()> {
         if version <= current_version {
             continue;
         }
-        let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![version, name, now_unix_ms()],
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
 

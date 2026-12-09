@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -77,11 +78,81 @@ struct CustomModelRecord {
     file_name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PartResumeMeta {
+    url: String,
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+const GGML_MAGIC: [u8; 4] = *b"lmgg";
+
+fn is_safe_model_file_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || trimmed.contains(['/', '\\']) {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let mut comps = path.components();
+    matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+}
+
+fn part_meta_path(part_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta", part_path.to_string_lossy()))
+}
+
+fn read_part_meta(part_path: &Path) -> Option<PartResumeMeta> {
+    let content = fs::read_to_string(part_meta_path(part_path)).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn write_part_meta(part_path: &Path, meta: &PartResumeMeta) {
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        let _ = fs::write(part_meta_path(part_path), bytes);
+    }
+}
+
+fn remove_part_meta(part_path: &Path) {
+    let _ = fs::remove_file(part_meta_path(part_path));
+}
+
+fn extract_strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers.get(ETAG)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = ct.to_ascii_lowercase();
+    lower.contains("text/html") || lower.contains("application/xhtml")
+}
+
+fn has_valid_ggml_magic(path: &Path) -> std::io::Result<bool> {
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 4];
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header == GGML_MAGIC),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownloadPhase {
     Running,
     Cancelled { remove_part: bool },
     Finalized,
+    Deleting,
 }
 
 #[derive(Clone)]
@@ -97,6 +168,21 @@ impl CancelSignal {
             phase: Arc::new(Mutex::new(DownloadPhase::Running)),
             tx,
         }
+    }
+
+    fn deleting() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self {
+            phase: Arc::new(Mutex::new(DownloadPhase::Deleting)),
+            tx,
+        }
+    }
+
+    fn is_deleting(&self) -> bool {
+        self.phase
+            .lock()
+            .map(|p| *p == DownloadPhase::Deleting)
+            .unwrap_or(false)
     }
 
     /// Transitions `Running -> Cancelled` atomically. Returns `false` if already finalized
@@ -133,6 +219,8 @@ impl CancelSignal {
 
     /// Atomically checks cancellation and publishes `part_path -> final_path` under the
     /// same lock used by `cancel()`, eliminating cancel-vs-rename races during `Verifying`.
+    /// Uses direct same-volume rename (no pre-delete) so an existing working model is preserved
+    /// if the rename fails or the process terminates mid-operation.
     fn commit_file(&self, part_path: &Path, final_path: &Path) -> Result<(), DownloadAttemptError> {
         let mut guard = self
             .phase
@@ -141,11 +229,9 @@ impl CancelSignal {
         if matches!(*guard, DownloadPhase::Cancelled { .. }) {
             return Err(DownloadAttemptError::Cancelled);
         }
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-        }
         fs::rename(part_path, final_path)
             .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+        remove_part_meta(part_path);
         *guard = DownloadPhase::Finalized;
         Ok(())
     }
@@ -342,7 +428,13 @@ impl ModelManager {
             });
         }
 
-        let custom_records = self.read_custom_records()?;
+        let custom_records = {
+            let _guard = self
+                .custom_lock
+                .lock()
+                .map_err(|_| AppError::Internal("custom model lock poisoned".to_string()))?;
+            self.read_custom_records()?
+        };
         for rec in custom_records {
             let file_path = self.models_dir.join(&rec.file_name);
             let Some(meta) = fs::metadata(&file_path)
@@ -483,6 +575,7 @@ impl ModelManager {
             spec.file_name,
             spec.expected_size_bytes,
             &url_refs,
+            true,
             on_progress,
         )
         .await?;
@@ -510,11 +603,13 @@ impl ModelManager {
             file_name,
             expected_size_bytes,
             urls,
+            false,
             on_progress,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_from_urls_with_client<F>(
         &self,
         client: &reqwest::Client,
@@ -522,6 +617,7 @@ impl ModelManager {
         file_name: &str,
         expected_size_bytes: u64,
         urls: &[&str],
+        verify_ggml_magic: bool,
         on_progress: F,
     ) -> AppResult<PathBuf>
     where
@@ -537,10 +633,13 @@ impl ModelManager {
                 .active_downloads
                 .lock()
                 .map_err(|_| AppError::Internal("download state lock poisoned".to_string()))?;
-            if active.contains_key(model_id) {
-                return Err(AppError::InvalidInput(format!(
-                    "model '{model_id}' is already downloading"
-                )));
+            if let Some(existing) = active.get(model_id) {
+                let msg = if existing.is_deleting() {
+                    format!("model '{model_id}' is currently being deleted")
+                } else {
+                    format!("model '{model_id}' is already downloading")
+                };
+                return Err(AppError::InvalidInput(msg));
             }
             active.insert(model_id.to_string(), cancel_signal.clone());
         }
@@ -574,6 +673,7 @@ impl ModelManager {
             if cancel_signal.is_cancelled() {
                 if cancel_signal.should_remove_part_on_cancel() {
                     let _ = fs::remove_file(&part_path);
+                    remove_part_meta(&part_path);
                 }
                 let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                 on_progress(ModelDownloadProgressEvent {
@@ -594,6 +694,7 @@ impl ModelManager {
                     &part_path,
                     &final_path,
                     expected_size_bytes,
+                    verify_ggml_magic,
                     &cancel_signal,
                     &on_progress,
                 )
@@ -607,6 +708,7 @@ impl ModelManager {
                 Err(DownloadAttemptError::Cancelled) => {
                     if cancel_signal.should_remove_part_on_cancel() {
                         let _ = fs::remove_file(&part_path);
+                        remove_part_meta(&part_path);
                     }
                     let remaining_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                     on_progress(ModelDownloadProgressEvent {
@@ -655,6 +757,7 @@ impl ModelManager {
         part_path: &Path,
         final_path: &Path,
         expected_size_bytes: u64,
+        verify_ggml_magic: bool,
         cancel_signal: &CancelSignal,
         on_progress: &F,
     ) -> Result<PathBuf, DownloadAttemptError>
@@ -670,7 +773,8 @@ impl ModelManager {
                 return Err(DownloadAttemptError::Cancelled);
             }
 
-            let existing_bytes = if allow_range {
+            let part_meta = read_part_meta(part_path);
+            let mut existing_bytes = if allow_range {
                 fs::metadata(part_path)
                     .ok()
                     .filter(|m| m.is_file())
@@ -679,6 +783,28 @@ impl ModelManager {
             } else {
                 0
             };
+
+            // When switching mirror/URL without a strong ETag validator, reset `.part` so
+            // incompatible byte streams across floating `/resolve/main/` mirrors are never stitched.
+            let mut resume_etag: Option<String> = None;
+            if existing_bytes > 0 {
+                if let Some(ref meta) = part_meta {
+                    if meta.url != url && meta.etag.is_none() {
+                        warn!(
+                            model_id,
+                            prev_url = %meta.url,
+                            next_url = url,
+                            "Download URL switched without strong ETag; restarting from byte 0"
+                        );
+                        let _ = fs::remove_file(part_path);
+                        remove_part_meta(part_path);
+                        existing_bytes = 0;
+                    } else {
+                        resume_etag = meta.etag.clone();
+                    }
+                }
+            }
+
             let resume_offset = if expected_size_bytes > 0 && existing_bytes >= expected_size_bytes
             {
                 0
@@ -689,6 +815,9 @@ impl ModelManager {
             let mut req = client.get(url);
             if resume_offset > 0 {
                 req = req.header(RANGE, format!("bytes={resume_offset}-"));
+                if let Some(ref etag) = resume_etag {
+                    req = req.header(IF_RANGE, etag);
+                }
             }
 
             let response = tokio::select! {
@@ -705,6 +834,7 @@ impl ModelManager {
                     "Server returned 416 Range Not Satisfiable; clearing stale .part and restarting full download"
                 );
                 let _ = fs::remove_file(part_path);
+                remove_part_meta(part_path);
                 allow_range = false;
                 continue;
             }
@@ -713,9 +843,16 @@ impl ModelManager {
                     "HTTP status {status}"
                 )));
             }
+            if is_html_content_type(response.headers()) {
+                return Err(DownloadAttemptError::Failed(
+                    "服务器返回了 HTML 页面而非模型二进制文件（可能被镜像站或代理拦截）"
+                        .to_string(),
+                ));
+            }
 
+            let response_etag = extract_strong_etag(response.headers());
             let (is_partial, mut downloaded, total_bytes) =
-                if status == reqwest::StatusCode::PARTIAL_CONTENT && resume_offset > 0 {
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     let parsed_range = response
                         .headers()
                         .get(CONTENT_RANGE)
@@ -723,23 +860,37 @@ impl ModelManager {
                         .and_then(parse_content_range);
                     match parsed_range {
                         Some((start, _end, authoritative_total)) if start == resume_offset => {
-                            (true, resume_offset, authoritative_total)
+                            (resume_offset > 0, resume_offset, authoritative_total)
                         }
-                        _ => {
+                        _ if allow_range && resume_offset > 0 => {
                             warn!(
                                 model_id,
                                 resume_offset,
                                 "HTTP 206 missing or mismatched Content-Range; restarting full download"
                             );
                             let _ = fs::remove_file(part_path);
+                            remove_part_meta(part_path);
                             allow_range = false;
                             continue;
+                        }
+                        _ => {
+                            return Err(DownloadAttemptError::Failed(
+                                "HTTP 206 响应缺少合法 Content-Range 或起始偏移不匹配".to_string(),
+                            ));
                         }
                     }
                 } else {
                     let total = response.content_length().unwrap_or(expected_size_bytes);
                     (false, 0, total)
                 };
+
+            write_part_meta(
+                part_path,
+                &PartResumeMeta {
+                    url: url.to_string(),
+                    etag: response_etag.or(resume_etag),
+                },
+            );
 
             let mut file = if is_partial {
                 tokio::fs::OpenOptions::new()
@@ -832,6 +983,19 @@ impl ModelManager {
                 )));
             }
 
+            if verify_ggml_magic {
+                let valid = has_valid_ggml_magic(part_path)
+                    .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+                if !valid {
+                    let _ = fs::remove_file(part_path);
+                    remove_part_meta(part_path);
+                    return Err(DownloadAttemptError::Failed(
+                        "下载内容不是有效的 Whisper GGML 模型文件（文件头校验失败），已清理临时文件"
+                            .to_string(),
+                    ));
+                }
+            }
+
             // Atomically check cancellation and rename `.part -> .bin`.
             cancel_signal.commit_file(part_path, final_path)?;
 
@@ -877,16 +1041,26 @@ impl ModelManager {
 
     pub fn delete_model(&self, model_id: &str) -> AppResult<()> {
         {
-            let active = self
+            let mut active = self
                 .active_downloads
                 .lock()
                 .map_err(|_| AppError::Internal("download state lock poisoned".to_string()))?;
-            if active.contains_key(model_id) {
+            if let Some(existing) = active.get(model_id) {
+                if existing.is_deleting() {
+                    return Err(AppError::InvalidInput(format!(
+                        "模型 '{model_id}' 正在删除中"
+                    )));
+                }
                 return Err(AppError::InvalidInput(format!(
                     "模型 '{model_id}' 正在下载中，请先取消下载后再删除"
                 )));
             }
+            active.insert(model_id.to_string(), CancelSignal::deleting());
         }
+        let _delete_guard = ActiveDownloadGuard {
+            active: Arc::clone(&self.active_downloads),
+            model_id: model_id.to_string(),
+        };
 
         let target = self
             .list_models()?
@@ -894,18 +1068,28 @@ impl ModelManager {
             .find(|m| m.id == model_id)
             .ok_or_else(|| AppError::NotFound(format!("未找到模型 '{model_id}'")))?;
 
+        if !is_safe_model_file_name(&target.file_name) {
+            return Err(AppError::InvalidInput(format!(
+                "非法模型文件名 '{}'",
+                target.file_name
+            )));
+        }
+
         let file_path = self.models_dir.join(&target.file_name);
         let part_path = self.models_dir.join(format!("{}.part", target.file_name));
 
         let mut removed_any = false;
-        if file_path.exists() {
-            fs::remove_file(&file_path)?;
-            removed_any = true;
+        match fs::remove_file(&file_path) {
+            Ok(()) => removed_any = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        if part_path.exists() {
-            let _ = fs::remove_file(&part_path);
-            removed_any = true;
+        match fs::remove_file(&part_path) {
+            Ok(()) => removed_any = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
+        remove_part_meta(&part_path);
 
         if target.is_custom {
             let _guard = self
@@ -975,21 +1159,33 @@ impl ModelManager {
         let temp_dest = self.models_dir.join(format!("{file_name}.part"));
 
         fs::create_dir_all(&self.models_dir)?;
-        fs::copy(&src, &temp_dest)?;
-        fs::rename(&temp_dest, &dest)?;
+        if let Err(err) = fs::copy(&src, &temp_dest) {
+            let _ = fs::remove_file(&temp_dest);
+            return Err(err.into());
+        }
 
         {
             let _guard = self
                 .custom_lock
                 .lock()
                 .map_err(|_| AppError::Internal("custom model lock poisoned".to_string()))?;
-            let mut records = self.read_custom_records()?;
-            records.push(CustomModelRecord {
-                id: id.clone(),
-                name: display_name.clone(),
-                file_name: file_name.clone(),
-            });
-            self.write_custom_records(&records)?;
+            if let Err(err) = fs::rename(&temp_dest, &dest) {
+                let _ = fs::remove_file(&temp_dest);
+                return Err(err.into());
+            }
+            let manifest_res = (|| -> AppResult<()> {
+                let mut records = self.read_custom_records()?;
+                records.push(CustomModelRecord {
+                    id: id.clone(),
+                    name: display_name.clone(),
+                    file_name: file_name.clone(),
+                });
+                self.write_custom_records(&records)
+            })();
+            if let Err(err) = manifest_res {
+                let _ = fs::remove_file(&dest);
+                return Err(err);
+            }
         }
 
         let size = fs::metadata(&dest)?.len();
@@ -1019,18 +1215,46 @@ impl ModelManager {
         }
         let content = fs::read_to_string(manifest_path)?;
         let records = serde_json::from_str::<Vec<CustomModelRecord>>(&content)?;
-        Ok(records)
+        let safe_records = records
+            .into_iter()
+            .filter(|rec| {
+                let ok = is_safe_model_file_name(&rec.file_name);
+                if !ok {
+                    warn!(
+                        model_id = %rec.id,
+                        file_name = %rec.file_name,
+                        "Ignoring custom model record with unsafe file_name"
+                    );
+                }
+                ok
+            })
+            .collect();
+        Ok(safe_records)
     }
 
     fn write_custom_records(&self, records: &[CustomModelRecord]) -> AppResult<()> {
         let manifest_path = self.models_dir.join(CUSTOM_MODELS_MANIFEST);
-        let tmp = self.models_dir.join("custom_models.json.tmp");
+        let tmp_name = format!(
+            "custom_models.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp = self.models_dir.join(tmp_name);
         let bytes = serde_json::to_vec_pretty(records)?;
-        fs::write(&tmp, bytes)?;
-        if manifest_path.exists() {
-            let _ = fs::remove_file(&manifest_path);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
         }
-        fs::rename(&tmp, &manifest_path)?;
+        if let Err(err) = fs::rename(&tmp, &manifest_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

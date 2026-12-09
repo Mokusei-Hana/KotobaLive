@@ -105,12 +105,14 @@ pub fn end_session(db: &Database, session_id: &str, ended_at: i64) -> AppResult<
     })
 }
 
+/// Inserts or updates an utterance and returns the previous `audio_clip_bytes` value
+/// (`0` for newly inserted rows) so the storage writer can track total cached audio bytes in O(1).
 pub fn insert_utterance(
     db: &Database,
     input: &NewUtteranceInput,
     audio_clip_path: Option<&str>,
     audio_clip_bytes: u64,
-) -> AppResult<()> {
+) -> AppResult<u64> {
     let tokens_json = serde_json::to_string(&input.tokens)?;
     let created_at = if input.created_at > 0 {
         input.created_at
@@ -121,13 +123,15 @@ pub fn insert_utterance(
     db.with_conn(|conn| {
         let tx = conn.transaction()?;
 
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM utterances WHERE id = ?1)",
-            params![input.id],
-            |row| row.get(0),
-        )?;
+        let existing_bytes: Option<i64> = tx
+            .query_row(
+                "SELECT audio_clip_bytes FROM utterances WHERE id = ?1",
+                params![input.id],
+                |row| row.get(0),
+            )
+            .optional()?;
 
-        if exists {
+        if let Some(prev_bytes) = existing_bytes {
             tx.execute(
                 "UPDATE utterances
                  SET timestamp_ms = ?2,
@@ -149,6 +153,12 @@ pub fn insert_utterance(
                     audio_clip_bytes as i64,
                 ],
             )?;
+            tx.commit()?;
+            Ok(if audio_clip_path.is_some() {
+                prev_bytes.max(0) as u64
+            } else {
+                0
+            })
         } else {
             tx.execute(
                 "INSERT INTO utterances (
@@ -172,10 +182,9 @@ pub fn insert_utterance(
                 "UPDATE sessions SET utterance_count = utterance_count + 1 WHERE id = ?1",
                 params![input.session_id],
             )?;
+            tx.commit()?;
+            Ok(0)
         }
-
-        tx.commit()?;
-        Ok(())
     })
 }
 

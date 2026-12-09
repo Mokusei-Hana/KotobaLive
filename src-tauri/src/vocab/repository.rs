@@ -1,15 +1,44 @@
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::vocab::models::{
-    normalize_optional_text, normalize_tags, CreateVocabInput, ReviewLogRecord, ReviewRating,
-    UpdateVocabInput, VocabItem, VocabListFilter, VocabState, VocabStats,
+    normalize_optional_text, normalize_tags, CreateVocabInput, DuplicateStrategy, ReviewLogRecord,
+    ReviewRating, UpdateVocabInput, VocabItem, VocabListFilter, VocabState, VocabStats,
     MASTERED_STABILITY_DAYS,
 };
 use crate::vocab::scheduler::ScheduledReview;
+
+fn same_vocab_audio_path(a: &str, b: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+fn find_by_lemma_on_conn(conn: &Connection, lemma: &str) -> AppResult<Option<VocabItem>> {
+    let trimmed = lemma.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {SELECT_VOCAB_COLS}
+         FROM vocab_items
+         WHERE lemma = ?1
+         ORDER BY updated_at DESC, created_at DESC, rowid DESC
+         LIMIT 1"
+    );
+    let item = conn
+        .query_row(&sql, params![trimmed], map_vocab_row)
+        .optional()?;
+    Ok(item)
+}
 
 const SELECT_VOCAB_COLS: &str = "
     id, lemma, surface, reading, pos, meaning_summary, ai_note,
@@ -78,8 +107,8 @@ fn resolve_existing_utterance_id(
     Ok(exists.map(|_| uid.to_string()))
 }
 
-pub fn insert_vocab(
-    db: &Database,
+fn insert_vocab_on_conn(
+    conn: &Connection,
     input: &CreateVocabInput,
     audio_path: Option<String>,
     now_ms: i64,
@@ -103,44 +132,201 @@ pub fn insert_vocab(
     let tags_json = serde_json::to_string(&tags)?;
     let id = Uuid::new_v4().to_string();
 
+    let valid_utterance_id =
+        resolve_existing_utterance_id(conn, input.source_utterance_id.as_deref())?;
+
+    conn.execute(
+        "INSERT INTO vocab_items (
+            id, lemma, surface, reading, pos, meaning_summary, ai_note,
+            example_sentence_ja, example_translation, utterance_id, audio_clip_path,
+            tags_json, anki_note_id, state, due_at, stability, difficulty,
+            reps, lapses, last_review_at, created_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11,
+            ?12, NULL, 0, ?13, 0.0, 0.0,
+            0, 0, NULL, ?14, ?15
+         )",
+        params![
+            id,
+            lemma,
+            surface,
+            reading,
+            pos,
+            meaning_summary,
+            ai_note,
+            example_sentence_ja,
+            example_translation,
+            valid_utterance_id,
+            audio_path,
+            tags_json,
+            now_ms,
+            now_ms,
+            now_ms,
+        ],
+    )?;
+
+    get_vocab_on_conn(conn, &id)?
+        .ok_or_else(|| AppError::Internal("failed to load newly inserted vocab item".to_string()))
+}
+
+fn merge_existing_vocab_on_conn(
+    conn: &Connection,
+    existing: VocabItem,
+    input: &CreateVocabInput,
+    promoted_audio_path: Option<String>,
+    now_ms: i64,
+) -> AppResult<(VocabItem, Option<String>)> {
+    let existing_id = existing.id.clone();
+
+    let surface = if input.surface.trim().is_empty() {
+        existing.surface.clone()
+    } else {
+        input.surface.trim().to_string()
+    };
+    let reading = if input.reading.trim().is_empty() {
+        existing.reading.clone()
+    } else {
+        input.reading.trim().to_string()
+    };
+    let pos = if input.pos.trim().is_empty() {
+        existing.pos.clone()
+    } else {
+        input.pos.trim().to_string()
+    };
+    let meaning_summary = if input.meaning_summary.trim().is_empty() {
+        existing.meaning_summary.clone()
+    } else {
+        input.meaning_summary.trim().to_string()
+    };
+    let ai_note = normalize_optional_text(input.ai_note.clone()).or(existing.ai_note.clone());
+
+    // Treat example sentence + translation + source utterance + audio clip as one cohesive context:
+    // if a distinct new sentence replaces the old one, replace all context fields together so an old
+    // translation or old audio clip is never left mismatched with the new sentence.
+    let incoming_sentence = input.example_sentence_ja.trim();
+    let sentence_replaced =
+        !incoming_sentence.is_empty() && incoming_sentence != existing.example_sentence_ja;
+
+    let valid_new_utterance =
+        resolve_existing_utterance_id(conn, input.source_utterance_id.as_deref())?;
+
+    let (example_sentence_ja, example_translation, utterance_id, next_audio_path, replaced_audio) =
+        if sentence_replaced {
+            let next_translation = normalize_optional_text(input.example_translation.clone());
+            let replaced = match (&existing.audio_path, &promoted_audio_path) {
+                (Some(old), Some(new_path)) if !same_vocab_audio_path(old, new_path) => {
+                    Some(old.clone())
+                }
+                (Some(old), None) => Some(old.clone()),
+                _ => None,
+            };
+            (
+                incoming_sentence.to_string(),
+                next_translation,
+                valid_new_utterance,
+                promoted_audio_path,
+                replaced,
+            )
+        } else {
+            let next_sentence = existing.example_sentence_ja.clone();
+            let next_translation = normalize_optional_text(input.example_translation.clone())
+                .or(existing.example_translation.clone());
+            let next_utterance = valid_new_utterance.or(existing.source_utterance_id.clone());
+            let (next_audio, replaced) = match promoted_audio_path {
+                Some(new_path) => {
+                    let replaced = existing
+                        .audio_path
+                        .clone()
+                        .filter(|old| !same_vocab_audio_path(old, &new_path));
+                    (Some(new_path), replaced)
+                }
+                None => (existing.audio_path.clone(), None),
+            };
+            (
+                next_sentence,
+                next_translation,
+                next_utterance,
+                next_audio,
+                replaced,
+            )
+        };
+
+    let merged_tags = normalize_tags(existing.tags.into_iter().chain(input.tags.clone()));
+    let tags_json = serde_json::to_string(&merged_tags)?;
+
+    conn.execute(
+        "UPDATE vocab_items
+         SET surface = ?1,
+             reading = ?2,
+             pos = ?3,
+             meaning_summary = ?4,
+             ai_note = ?5,
+             example_sentence_ja = ?6,
+             example_translation = ?7,
+             utterance_id = ?8,
+             audio_clip_path = ?9,
+             tags_json = ?10,
+             updated_at = ?11
+         WHERE id = ?12",
+        params![
+            surface,
+            reading,
+            pos,
+            meaning_summary,
+            ai_note,
+            example_sentence_ja,
+            example_translation,
+            utterance_id,
+            next_audio_path,
+            tags_json,
+            now_ms,
+            existing_id,
+        ],
+    )?;
+
+    let updated = get_vocab_on_conn(conn, &existing_id)?
+        .ok_or_else(|| AppError::NotFound(format!("vocab item not found: {existing_id}")))?;
+    Ok((updated, replaced_audio))
+}
+
+/// Atomically inserts a new vocab item or merges into an existing item with the same lemma
+/// (`DuplicateStrategy::UpdateExisting`) inside a single `IMMEDIATE` write transaction.
+/// Returns `(saved_item, replaced_old_audio_path)`.
+pub fn upsert_vocab_tx(
+    db: &Database,
+    input: &CreateVocabInput,
+    audio_path: Option<String>,
+    now_ms: i64,
+) -> AppResult<(VocabItem, Option<String>)> {
+    let lemma = input.lemma.trim();
+    if lemma.is_empty() {
+        return Err(AppError::InvalidInput("lemma must not be empty".to_string()));
+    }
+
     db.with_conn(|conn| {
-        let valid_utterance_id =
-            resolve_existing_utterance_id(conn, input.source_utterance_id.as_deref())?;
-
-        conn.execute(
-            "INSERT INTO vocab_items (
-                id, lemma, surface, reading, pos, meaning_summary, ai_note,
-                example_sentence_ja, example_translation, utterance_id, audio_clip_path,
-                tags_json, anki_note_id, state, due_at, stability, difficulty,
-                reps, lapses, last_review_at, created_at, updated_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11,
-                ?12, NULL, 0, ?13, 0.0, 0.0,
-                0, 0, NULL, ?14, ?15
-             )",
-            params![
-                id,
-                lemma,
-                surface,
-                reading,
-                pos,
-                meaning_summary,
-                ai_note,
-                example_sentence_ja,
-                example_translation,
-                valid_utterance_id,
-                audio_path,
-                tags_json,
-                now_ms,
-                now_ms,
-                now_ms,
-            ],
-        )?;
-
-        get_vocab_on_conn(conn, &id)?
-            .ok_or_else(|| AppError::Internal("failed to load newly inserted vocab item".to_string()))
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = if input.duplicate_strategy == DuplicateStrategy::UpdateExisting {
+            if let Some(existing) = find_by_lemma_on_conn(&tx, lemma)? {
+                merge_existing_vocab_on_conn(&tx, existing, input, audio_path, now_ms)?
+            } else {
+                (insert_vocab_on_conn(&tx, input, audio_path, now_ms)?, None)
+            }
+        } else {
+            (insert_vocab_on_conn(&tx, input, audio_path, now_ms)?, None)
+        };
+        tx.commit()?;
+        Ok(result)
     })
+}
+
+pub fn insert_vocab(
+    db: &Database,
+    input: &CreateVocabInput,
+    audio_path: Option<String>,
+    now_ms: i64,
+) -> AppResult<VocabItem> {
+    db.with_conn(|conn| insert_vocab_on_conn(conn, input, audio_path, now_ms))
 }
 
 /// Updates an existing vocab item when saving a duplicate lemma with `UpdateExisting`.
@@ -154,89 +340,12 @@ pub fn merge_existing_vocab(
     now_ms: i64,
 ) -> AppResult<(VocabItem, Option<String>)> {
     db.with_conn(|conn| {
-        let existing = get_vocab_on_conn(conn, existing_id)?
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = get_vocab_on_conn(&tx, existing_id)?
             .ok_or_else(|| AppError::NotFound(format!("vocab item not found: {existing_id}")))?;
-
-        let surface = if input.surface.trim().is_empty() {
-            existing.surface.clone()
-        } else {
-            input.surface.trim().to_string()
-        };
-        let reading = if input.reading.trim().is_empty() {
-            existing.reading.clone()
-        } else {
-            input.reading.trim().to_string()
-        };
-        let pos = if input.pos.trim().is_empty() {
-            existing.pos.clone()
-        } else {
-            input.pos.trim().to_string()
-        };
-        let meaning_summary = if input.meaning_summary.trim().is_empty() {
-            existing.meaning_summary.clone()
-        } else {
-            input.meaning_summary.trim().to_string()
-        };
-        let ai_note = normalize_optional_text(input.ai_note.clone()).or(existing.ai_note.clone());
-        let example_sentence_ja = if input.example_sentence_ja.trim().is_empty() {
-            existing.example_sentence_ja.clone()
-        } else {
-            input.example_sentence_ja.trim().to_string()
-        };
-        let example_translation = normalize_optional_text(input.example_translation.clone())
-            .or(existing.example_translation.clone());
-
-        let valid_new_utterance =
-            resolve_existing_utterance_id(conn, input.source_utterance_id.as_deref())?;
-        let utterance_id = valid_new_utterance.or(existing.source_utterance_id.clone());
-
-        let (next_audio_path, replaced_audio) = match promoted_audio_path {
-            Some(new_path) => {
-                let replaced = existing
-                    .audio_path
-                    .clone()
-                    .filter(|old| old != &new_path);
-                (Some(new_path), replaced)
-            }
-            None => (existing.audio_path.clone(), None),
-        };
-
-        let merged_tags = normalize_tags(existing.tags.into_iter().chain(input.tags.clone()));
-        let tags_json = serde_json::to_string(&merged_tags)?;
-
-        conn.execute(
-            "UPDATE vocab_items
-             SET surface = ?1,
-                 reading = ?2,
-                 pos = ?3,
-                 meaning_summary = ?4,
-                 ai_note = ?5,
-                 example_sentence_ja = ?6,
-                 example_translation = ?7,
-                 utterance_id = ?8,
-                 audio_clip_path = ?9,
-                 tags_json = ?10,
-                 updated_at = ?11
-             WHERE id = ?12",
-            params![
-                surface,
-                reading,
-                pos,
-                meaning_summary,
-                ai_note,
-                example_sentence_ja,
-                example_translation,
-                utterance_id,
-                next_audio_path,
-                tags_json,
-                now_ms,
-                existing_id,
-            ],
-        )?;
-
-        let updated = get_vocab_on_conn(conn, existing_id)?
-            .ok_or_else(|| AppError::NotFound(format!("vocab item not found: {existing_id}")))?;
-        Ok((updated, replaced_audio))
+        let res = merge_existing_vocab_on_conn(&tx, existing, input, promoted_audio_path, now_ms)?;
+        tx.commit()?;
+        Ok(res)
     })
 }
 
@@ -260,30 +369,10 @@ pub fn get_vocab_by_ids(db: &Database, ids: &[String]) -> AppResult<Vec<VocabIte
 }
 
 pub fn find_by_lemma(db: &Database, lemma: &str) -> AppResult<Option<VocabItem>> {
-    let trimmed = lemma.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let sql = format!(
-        "SELECT {SELECT_VOCAB_COLS}
-         FROM vocab_items
-         WHERE lemma = ?1
-         ORDER BY updated_at DESC, created_at DESC, rowid DESC
-         LIMIT 1"
-    );
-    db.with_conn(|conn| {
-        let item = conn
-            .query_row(&sql, params![trimmed], map_vocab_row)
-            .optional()?;
-        Ok(item)
-    })
+    db.with_conn(|conn| find_by_lemma_on_conn(conn, lemma))
 }
 
-pub fn list_vocab(
-    db: &Database,
-    filter: &VocabListFilter,
-    now_ms: i64,
-) -> AppResult<Vec<VocabItem>> {
+fn build_vocab_filter_where(filter: &VocabListFilter, now_ms: i64) -> (String, Vec<Value>) {
     let mut conditions = Vec::<String>::new();
     let mut values = Vec::<Value>::new();
 
@@ -327,6 +416,15 @@ pub fn list_vocab(
     } else {
         format!("WHERE {}", conditions.join(" AND "))
     };
+    (where_clause, values)
+}
+
+pub fn list_vocab(
+    db: &Database,
+    filter: &VocabListFilter,
+    now_ms: i64,
+) -> AppResult<Vec<VocabItem>> {
+    let (where_clause, mut values) = build_vocab_filter_where(filter, now_ms);
 
     let limit = filter.limit.unwrap_or(200).clamp(1, 5000) as i64;
     let offset = filter.offset.unwrap_or(0) as i64;
@@ -350,16 +448,44 @@ pub fn list_vocab(
     })
 }
 
+/// Queries ALL matching vocabulary items without any 5000-row cap (used by TSV export).
+/// Respects explicit `limit`/`offset` only if the caller explicitly set them.
 pub fn list_all_matching_vocab(
     db: &Database,
     filter: Option<&VocabListFilter>,
     now_ms: i64,
 ) -> AppResult<Vec<VocabItem>> {
-    let mut effective = filter.cloned().unwrap_or_default();
-    if effective.limit.is_none() {
-        effective.limit = Some(5000);
-    }
-    list_vocab(db, &effective, now_ms)
+    let effective = filter.cloned().unwrap_or_default();
+    let (where_clause, mut values) = build_vocab_filter_where(&effective, now_ms);
+
+    let sql = if let Some(limit) = effective.limit {
+        let clamped_limit = limit.max(1) as i64;
+        let offset = effective.offset.unwrap_or(0) as i64;
+        values.push(Value::Integer(clamped_limit));
+        values.push(Value::Integer(offset));
+        format!(
+            "SELECT {SELECT_VOCAB_COLS}
+             FROM vocab_items
+             {where_clause}
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ? OFFSET ?"
+        )
+    } else {
+        format!(
+            "SELECT {SELECT_VOCAB_COLS}
+             FROM vocab_items
+             {where_clause}
+             ORDER BY created_at DESC, rowid DESC"
+        )
+    };
+
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), map_vocab_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
 }
 
 pub fn update_vocab(
@@ -466,12 +592,13 @@ pub fn delete_vocab(db: &Database, id: &str) -> AppResult<Option<String>> {
 }
 
 pub fn count_vocab_audio_refs(db: &Database, audio_path: &str) -> AppResult<u64> {
+    #[cfg(target_os = "windows")]
+    let sql = "SELECT COUNT(*) FROM vocab_items WHERE audio_clip_path = ?1 COLLATE NOCASE";
+    #[cfg(not(target_os = "windows"))]
+    let sql = "SELECT COUNT(*) FROM vocab_items WHERE audio_clip_path = ?1";
+
     db.with_conn(|conn| {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM vocab_items WHERE audio_clip_path = ?1",
-            params![audio_path],
-            |row| row.get(0),
-        )?;
+        let count: i64 = conn.query_row(sql, params![audio_path], |row| row.get(0))?;
         Ok(count.max(0) as u64)
     })
 }
@@ -483,10 +610,15 @@ pub fn set_anki_note_id(
     now_ms: i64,
 ) -> AppResult<()> {
     db.with_conn(|conn| {
-        conn.execute(
+        let affected = conn.execute(
             "UPDATE vocab_items SET anki_note_id = ?1, updated_at = ?2 WHERE id = ?3",
             params![anki_note_id, now_ms, vocab_id],
         )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!(
+                "vocab item not found: {vocab_id}"
+            )));
+        }
         Ok(())
     })
 }
@@ -541,8 +673,8 @@ pub fn get_stats(db: &Database, now_ms: i64, today_start_ms: i64) -> AppResult<V
         )?;
 
         let reviewed_today: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM review_logs WHERE reviewed_at >= ?1",
-            params![today_start_ms],
+            "SELECT COUNT(*) FROM review_logs WHERE reviewed_at >= ?1 AND reviewed_at <= ?2",
+            params![today_start_ms, now_ms],
             |row| row.get(0),
         )?;
 
@@ -558,16 +690,20 @@ pub fn get_stats(db: &Database, now_ms: i64, today_start_ms: i64) -> AppResult<V
     })
 }
 
-/// Atomically updates `vocab_items` FSRS fields and inserts a `review_logs` row inside a SQLite transaction.
-pub fn apply_review_tx(
-    db: &Database,
-    vocab_id: &str,
-    scheduled: &ScheduledReview,
-) -> AppResult<VocabItem> {
+/// Atomically reads the latest `vocab_items` row, computes the next FSRS state via `schedule`,
+/// updates `vocab_items`, and inserts a matching `review_logs` row inside a single `IMMEDIATE`
+/// SQLite transaction so concurrent reviews can never overwrite each other or split state/logs.
+pub fn submit_review_tx<F>(db: &Database, vocab_id: &str, schedule: F) -> AppResult<VocabItem>
+where
+    F: FnOnce(&VocabItem) -> ScheduledReview,
+{
     let log_id = Uuid::new_v4().to_string();
 
     db.with_conn(|conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = get_vocab_on_conn(&tx, vocab_id)?
+            .ok_or_else(|| AppError::NotFound(format!("vocab item not found: {vocab_id}")))?;
+        let scheduled = schedule(&existing);
 
         let affected = tx.execute(
             "UPDATE vocab_items
@@ -630,6 +766,15 @@ pub fn apply_review_tx(
         tx.commit()?;
         Ok(updated)
     })
+}
+
+/// Atomically updates `vocab_items` FSRS fields and inserts a `review_logs` row inside a SQLite transaction.
+pub fn apply_review_tx(
+    db: &Database,
+    vocab_id: &str,
+    scheduled: &ScheduledReview,
+) -> AppResult<VocabItem> {
+    submit_review_tx(db, vocab_id, |_| scheduled.clone())
 }
 
 pub fn list_review_logs(db: &Database, vocab_id: &str) -> AppResult<Vec<ReviewLogRecord>> {

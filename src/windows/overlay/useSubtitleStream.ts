@@ -264,11 +264,15 @@ export interface SubtitleStreamState {
   clearSubtitles: () => void;
 }
 
+interface FrozenSubtitleSnapshot {
+  items: SubtitleEvent[];
+  wasStandby: boolean;
+}
+
 export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
   const [liveItems, setLiveItems] = useState<SubtitleEvent[]>([]);
-  const [frozenSnapshot, setFrozenSnapshot] = useState<SubtitleEvent[] | null>(
-    null,
-  );
+  const [frozenSnapshot, setFrozenSnapshot] =
+    useState<FrozenSubtitleSnapshot | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
 
   const isFrozenRef = useRef(isFrozen);
@@ -280,7 +284,11 @@ export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
     isFrozenRef.current = isFrozen;
 
     if (!wasFrozen && isFrozen) {
-      setFrozenSnapshot(liveItemsRef.current);
+      if (liveItemsRef.current.length === 0) {
+        setFrozenSnapshot({ items: STANDBY_PREVIEW_ITEMS, wasStandby: true });
+      } else {
+        setFrozenSnapshot({ items: liveItemsRef.current, wasStandby: false });
+      }
       setPendingCount(0);
     } else if (wasFrozen && !isFrozen) {
       setFrozenSnapshot(null);
@@ -328,9 +336,14 @@ export function useSubtitleStream(isFrozen: boolean): SubtitleStreamState {
     setPendingCount(0);
   }, []);
 
-  const activeList = isFrozen && frozenSnapshot !== null ? frozenSnapshot : liveItems;
-  const hasLiveSubtitles = liveItems.length > 0;
-  const displayItems = hasLiveSubtitles ? activeList : STANDBY_PREVIEW_ITEMS;
+  const isFrozenStandby = isFrozen && frozenSnapshot?.wasStandby === true;
+  const hasLiveSubtitles = !isFrozenStandby && liveItems.length > 0;
+  const displayItems =
+    isFrozen && frozenSnapshot !== null
+      ? frozenSnapshot.items
+      : liveItems.length > 0
+        ? liveItems
+        : STANDBY_PREVIEW_ITEMS;
 
   return {
     displayItems,

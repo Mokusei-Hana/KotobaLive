@@ -1,18 +1,143 @@
 use super::RubySegment;
 
-/// Converts Katakana characters (`ァ`..=`ヶ`) to Hiragana (`ぁ`..=`ゖ`),
-/// leaving all other characters (including `ー`, Hiragana, ASCII, punctuation) unchanged.
+/// Converts full-width Katakana (`ァ`..=`ヶ`, `ヽ`, `ヾ`) and half-width Katakana
+/// (`ｦ`..=`ﾟ`, including voiced/semi-voiced combinations like `ｶﾞ` → `が`, `ﾊﾟ` → `ぱ`)
+/// into Hiragana, leaving other characters (including `ー`, Hiragana, ASCII, punctuation) intact.
 pub fn katakana_to_hiragana(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if ('\u{30A1}'..='\u{30F6}').contains(&c) {
-                char::from_u32(c as u32 - 0x60).unwrap_or(c)
-            } else {
-                c
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if ('\u{30A1}'..='\u{30F6}').contains(&c) || matches!(c, '\u{30FD}' | '\u{30FE}') {
+            out.push(char::from_u32(c as u32 - 0x60).unwrap_or(c));
+            continue;
+        }
+        if ('\u{FF66}'..='\u{FF9F}').contains(&c) {
+            let next = chars.peek().copied();
+            if let Some((hira, consumed_next)) = halfwidth_katakana_to_hiragana(c, next) {
+                out.push(hira);
+                if consumed_next {
+                    chars.next();
+                }
+                continue;
             }
-        })
-        .collect()
+        }
+        out.push(c);
+    }
+
+    out
+}
+
+fn halfwidth_katakana_to_hiragana(c: char, next: Option<char>) -> Option<(char, bool)> {
+    let voiced = next == Some('\u{FF9E}');
+    let semi_voiced = next == Some('\u{FF9F}');
+
+    if voiced {
+        let combined = match c {
+            'ｳ' => Some('ゔ'),
+            'ｶ' => Some('が'),
+            'ｷ' => Some('ぎ'),
+            'ｸ' => Some('ぐ'),
+            'ｹ' => Some('げ'),
+            'ｺ' => Some('ご'),
+            'ｻ' => Some('ざ'),
+            'ｼ' => Some('じ'),
+            'ｽ' => Some('ず'),
+            'ｾ' => Some('ぜ'),
+            'ｿ' => Some('ぞ'),
+            'ﾀ' => Some('だ'),
+            'ﾁ' => Some('ぢ'),
+            'ﾂ' => Some('づ'),
+            'ﾃ' => Some('で'),
+            'ﾄ' => Some('ど'),
+            'ﾊ' => Some('ば'),
+            'ﾋ' => Some('び'),
+            'ﾌ' => Some('ぶ'),
+            'ﾍ' => Some('べ'),
+            'ﾎ' => Some('ぼ'),
+            _ => None,
+        };
+        if let Some(hira) = combined {
+            return Some((hira, true));
+        }
+    }
+
+    if semi_voiced {
+        let combined = match c {
+            'ﾊ' => Some('ぱ'),
+            'ﾋ' => Some('ぴ'),
+            'ﾌ' => Some('ぷ'),
+            'ﾍ' => Some('ぺ'),
+            'ﾎ' => Some('ぽ'),
+            _ => None,
+        };
+        if let Some(hira) = combined {
+            return Some((hira, true));
+        }
+    }
+
+    let base = match c {
+        'ｦ' => 'を',
+        'ｧ' => 'ぁ',
+        'ｨ' => 'ぃ',
+        'ｩ' => 'ぅ',
+        'ｪ' => 'ぇ',
+        'ｫ' => 'ぉ',
+        'ｬ' => 'ゃ',
+        'ｭ' => 'ゅ',
+        'ｮ' => 'ょ',
+        'ｯ' => 'っ',
+        'ｰ' => 'ー',
+        'ｱ' => 'あ',
+        'ｲ' => 'い',
+        'ｳ' => 'う',
+        'ｴ' => 'え',
+        'ｵ' => 'お',
+        'ｶ' => 'か',
+        'ｷ' => 'き',
+        'ｸ' => 'く',
+        'ｹ' => 'け',
+        'ｺ' => 'こ',
+        'ｻ' => 'さ',
+        'ｼ' => 'し',
+        'ｽ' => 'す',
+        'ｾ' => 'せ',
+        'ｿ' => 'そ',
+        'ﾀ' => 'た',
+        'ﾁ' => 'ち',
+        'ﾂ' => 'つ',
+        'ﾃ' => 'て',
+        'ﾄ' => 'と',
+        'ﾅ' => 'な',
+        'ﾆ' => 'に',
+        'ﾇ' => 'ぬ',
+        'ﾈ' => 'ね',
+        'ﾉ' => 'の',
+        'ﾊ' => 'は',
+        'ﾋ' => 'ひ',
+        'ﾌ' => 'ふ',
+        'ﾍ' => 'へ',
+        'ﾎ' => 'ほ',
+        'ﾏ' => 'ま',
+        'ﾐ' => 'み',
+        'ﾑ' => 'む',
+        'ﾒ' => 'め',
+        'ﾓ' => 'も',
+        'ﾔ' => 'や',
+        'ﾕ' => 'ゆ',
+        'ﾖ' => 'よ',
+        'ﾗ' => 'ら',
+        'ﾘ' => 'り',
+        'ﾙ' => 'る',
+        'ﾚ' => 'れ',
+        'ﾛ' => 'ろ',
+        'ﾜ' => 'わ',
+        'ﾝ' => 'ん',
+        'ﾞ' => '゛',
+        'ﾟ' => '゜',
+        _ => return None,
+    };
+    Some((base, false))
 }
 
 /// Returns true if `c` is a CJK ideograph or ideographic iteration/symbol mark (`々`, `〆`, `〇`).
@@ -30,10 +155,12 @@ pub fn is_hiragana(c: char) -> bool {
     ('\u{3041}'..='\u{3096}').contains(&c) || matches!(c, '\u{309D}' | '\u{309E}')
 }
 
-/// Returns true if `c` is a Katakana character or prolonged sound mark (`ー`).
+/// Returns true if `c` is a full/half-width Katakana character or prolonged sound mark (`ー`).
 #[inline]
 pub fn is_katakana_or_prolonged(c: char) -> bool {
-    ('\u{30A1}'..='\u{30FA}').contains(&c) || matches!(c, '\u{30FC}' | '\u{30FD}' | '\u{30FE}')
+    ('\u{30A1}'..='\u{30FA}').contains(&c)
+        || matches!(c, '\u{30FC}' | '\u{30FD}' | '\u{30FE}')
+        || ('\u{FF66}'..='\u{FF9F}').contains(&c)
 }
 
 /// Returns true if `s` consists solely of Hiragana/Katakana (and prolonged sound marks).
@@ -106,51 +233,71 @@ fn split_surface_runs(surface: &str) -> Vec<SurfaceRun> {
     runs
 }
 
-fn match_runs(
+#[allow(clippy::too_many_arguments)]
+fn collect_alignments(
     runs: &[SurfaceRun],
     reading: &[char],
     min_suffix: &[usize],
     run_idx: usize,
     read_pos: usize,
-    failed: &mut [bool],
-    out: &mut Vec<RubySegment>,
-) -> bool {
+    dead: &mut [bool],
+    current: &mut Vec<RubySegment>,
+    solutions: &mut Vec<Vec<RubySegment>>,
+    limit: usize,
+) {
+    if solutions.len() >= limit {
+        return;
+    }
     if run_idx == runs.len() {
-        return read_pos == reading.len();
+        if read_pos == reading.len() {
+            solutions.push(current.clone());
+        }
+        return;
     }
     if read_pos + min_suffix[run_idx] > reading.len() {
-        return false;
+        return;
     }
 
     let stride = reading.len() + 1;
     let state_key = run_idx * stride + read_pos;
-    if failed[state_key] {
-        return false;
+    if dead[state_key] {
+        return;
     }
+
+    let solutions_before = solutions.len();
 
     match &runs[run_idx] {
         SurfaceRun::NonKanji { text, match_chars } => {
             let end = read_pos + match_chars.len();
             if end <= reading.len() && reading[read_pos..end] == match_chars[..] {
-                out.push(RubySegment {
+                current.push(RubySegment {
                     text: text.clone(),
                     reading: None,
                 });
-                if match_runs(runs, reading, min_suffix, run_idx + 1, end, failed, out) {
-                    return true;
-                }
-                out.pop();
+                collect_alignments(
+                    runs,
+                    reading,
+                    min_suffix,
+                    run_idx + 1,
+                    end,
+                    dead,
+                    current,
+                    solutions,
+                    limit,
+                );
+                current.pop();
             }
         }
         SurfaceRun::Kanji { text, char_count } => {
             if run_idx + 1 == runs.len() {
                 if read_pos < reading.len() {
                     let seg_reading: String = reading[read_pos..].iter().collect();
-                    out.push(RubySegment {
+                    current.push(RubySegment {
                         text: text.clone(),
                         reading: Some(seg_reading),
                     });
-                    return true;
+                    solutions.push(current.clone());
+                    current.pop();
                 }
             } else {
                 let max_end = reading.len() - min_suffix[run_idx + 1];
@@ -165,6 +312,9 @@ fn match_runs(
                 let fallback_range = (read_pos + 1)..min_preferred;
 
                 for end in primary_range.chain(fallback_range) {
+                    if solutions.len() >= limit {
+                        break;
+                    }
                     if !next_anchor.is_empty()
                         && (end + next_anchor.len() > reading.len()
                             || reading[end..end + next_anchor.len()] != *next_anchor)
@@ -172,21 +322,30 @@ fn match_runs(
                         continue;
                     }
                     let seg_reading: String = reading[read_pos..end].iter().collect();
-                    out.push(RubySegment {
+                    current.push(RubySegment {
                         text: text.clone(),
                         reading: Some(seg_reading),
                     });
-                    if match_runs(runs, reading, min_suffix, run_idx + 1, end, failed, out) {
-                        return true;
-                    }
-                    out.pop();
+                    collect_alignments(
+                        runs,
+                        reading,
+                        min_suffix,
+                        run_idx + 1,
+                        end,
+                        dead,
+                        current,
+                        solutions,
+                        limit,
+                    );
+                    current.pop();
                 }
             }
         }
     }
 
-    failed[state_key] = true;
-    false
+    if solutions.len() == solutions_before {
+        dead[state_key] = true;
+    }
 }
 
 /// Aligns a token's `surface` with its Hiragana `reading_hira` to produce minimal,
@@ -223,18 +382,24 @@ pub fn align_ruby(surface: &str, reading_hira: &str) -> Vec<RubySegment> {
         min_suffix[idx] = min_suffix[idx + 1] + min_here;
     }
 
-    let mut failed = vec![false; runs.len() * (reading_chars.len() + 1)];
-    let mut aligned = Vec::with_capacity(runs.len());
-    if match_runs(
+    let mut dead = vec![false; runs.len() * (reading_chars.len() + 1)];
+    let mut current = Vec::with_capacity(runs.len());
+    let mut solutions = Vec::with_capacity(2);
+    collect_alignments(
         &runs,
         &reading_chars,
         &min_suffix,
         0,
         0,
-        &mut failed,
-        &mut aligned,
-    ) {
-        return aligned;
+        &mut dead,
+        &mut current,
+        &mut solutions,
+        2,
+    );
+    // Only commit fine-grained kanji/okurigana alignment when the split is unambiguous;
+    // ambiguous infix kana (e.g. `物の怪` -> `もののけ`) safely fall through to whole-middle ruby.
+    if solutions.len() == 1 {
+        return solutions.pop().unwrap();
     }
 
     // Partial fallback: strip matching leading/trailing kana anchors if possible,

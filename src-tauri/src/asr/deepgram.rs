@@ -30,11 +30,16 @@ use crate::error::{AppError, AppResult};
 pub const MAX_DEEPGRAM_KEYTERMS: usize = 50;
 pub const MAX_DEEPGRAM_KEYTERM_CHARS: usize = 250;
 
-const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(15);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(600);
+const CLOSE_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_millis(900);
+const CLOSE_FRAME_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+const HEALTHY_SESSION_MIN_DURATION: Duration = Duration::from_secs(5);
+const CONFIGURE_ERROR_WINDOW: Duration = Duration::from_secs(5);
 const SILENCE_PEAK_THRESHOLD: f32 = 1e-4;
 const PRE_ROLL_CHUNKS: usize = 10; // ~320ms at 32ms/chunk to prevent clipping initial syllables
 
@@ -134,8 +139,9 @@ impl ConnectError {
 
 enum SessionExit {
     Stopped,
+    ConfigureFallbackReconnect,
     KeytermDegradeReconnect,
-    Reconnect(String),
+    Reconnect { reason: String, was_healthy: bool },
 }
 
 struct RunningDeepgramSession {
@@ -432,6 +438,10 @@ impl AsrProvider for DeepgramProvider {
         let parsed = parse_keyterms_from_prompt(&prompt);
         self.update_keyterms(parsed)
     }
+
+    async fn update_glossary_keyterms(&mut self, keyterms: Vec<String>) -> AppResult<()> {
+        self.update_keyterms(keyterms)
+    }
 }
 
 impl DeepgramProvider {
@@ -470,6 +480,7 @@ async fn run_deepgram_supervisor(
 ) {
     let mut current_ws = Some(initial_ws);
     let mut reconnect_attempt: u32 = 0;
+    let mut configure_disabled = false;
 
     loop {
         if *stop_rx.borrow() {
@@ -553,7 +564,6 @@ async fn run_deepgram_supervisor(
                 match connect_result {
                     Ok((ws, degraded)) => {
                         keyterms_degraded = degraded;
-                        reconnect_attempt = 0;
                         event_sink.on_connection_status(AsrConnectionStatusEvent::new(
                             "deepgram",
                             AsrConnectionState::Connected,
@@ -561,9 +571,9 @@ async fn run_deepgram_supervisor(
                         ));
                         ws
                     }
-                    Err(err @ ConnectError::Auth { .. }) => {
+                    Err(err @ (ConnectError::Auth { .. } | ConnectError::Client { .. })) => {
                         let msg = err.message().to_string();
-                        warn!(error = %msg, "Deepgram authentication failed; halting reconnect");
+                        warn!(error = %msg, "Deepgram fatal client/auth error; halting reconnect");
                         event_sink.on_connection_status(AsrConnectionStatusEvent::new(
                             "deepgram",
                             AsrConnectionState::Error,
@@ -595,6 +605,7 @@ async fn run_deepgram_supervisor(
             &config,
             &keyterms,
             keyterms_degraded,
+            configure_disabled,
             &mut pcm_rx,
             &out_tx,
             &mut stop_rx,
@@ -611,6 +622,15 @@ async fn run_deepgram_supervisor(
                 ));
                 return;
             }
+            SessionExit::ConfigureFallbackReconnect => {
+                configure_disabled = true;
+                reconnect_attempt = 0;
+                event_sink.on_connection_status(AsrConnectionStatusEvent::new(
+                    "deepgram",
+                    AsrConnectionState::Reconnecting,
+                    Some("Deepgram 服务端不支持运行中 Configure 热更新，正在携最新术语重连".to_string()),
+                ));
+            }
             SessionExit::KeytermDegradeReconnect => {
                 keyterms_degraded = true;
                 reconnect_attempt = 0;
@@ -620,10 +640,18 @@ async fn run_deepgram_supervisor(
                     Some("Deepgram 服务端拒绝 keyterm 参数，已自动降级重连".to_string()),
                 ));
             }
-            SessionExit::Reconnect(reason) => {
-                reconnect_attempt = reconnect_attempt.saturating_add(1);
+            SessionExit::Reconnect {
+                reason,
+                was_healthy,
+            } => {
+                reconnect_attempt = if was_healthy {
+                    1
+                } else {
+                    reconnect_attempt.saturating_add(1)
+                };
                 warn!(
                     attempt = reconnect_attempt,
+                    was_healthy,
                     reason = %reason,
                     "Deepgram WebSocket disconnected; scheduling reconnect"
                 );
@@ -637,12 +665,43 @@ async fn run_deepgram_supervisor(
     }
 }
 
+enum WsWriteOutcome {
+    Sent,
+    Stopped,
+    Failed(String),
+}
+
+async fn send_ws_message_cancellable(
+    ws_sink: &mut SplitSink<WsStream, Message>,
+    msg: Message,
+    stop_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    api_key: &str,
+) -> WsWriteOutcome {
+    if *stop_rx.borrow() {
+        return WsWriteOutcome::Stopped;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => WsWriteOutcome::Stopped,
+        res = tokio::time::timeout(timeout, ws_sink.send(msg)) => match res {
+            Ok(Ok(())) => WsWriteOutcome::Sent,
+            Ok(Err(err)) => WsWriteOutcome::Failed(redact_secret_text(&err.to_string(), &[api_key])),
+            Err(_) => WsWriteOutcome::Failed(format!(
+                "WebSocket 写入超时（{}ms）",
+                timeout.as_millis()
+            )),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_connected_stream(
     ws_stream: WsStream,
     config: &DeepgramConfig,
     keyterms: &Arc<RwLock<Vec<String>>>,
     keyterms_degraded: bool,
+    configure_disabled: bool,
     pcm_rx: &mut PcmSubscription,
     out_tx: &mpsc::Sender<AsrOutput>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -654,21 +713,46 @@ async fn run_connected_stream(
 
     let api_key = config.endpoint.api_key.trim();
     let keepalive_interval = config.keepalive_interval.max(Duration::from_millis(50));
-    let tick_period = (keepalive_interval / 2).clamp(Duration::from_millis(25), Duration::from_secs(2));
+    let tick_period =
+        (keepalive_interval / 2).clamp(Duration::from_millis(25), Duration::from_secs(1));
     let mut keepalive_ticker = tokio::time::interval(tick_period);
     keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let trailing_silence_limit = Duration::from_millis(
         (u64::from(config.endpoint.endpointing_ms) + 600).max(1_200),
     );
+    let connected_at = Instant::now();
+    let mut received_valid_frame = false;
+    let mut sent_any_audio = false;
+    let mut pending_configure_at: Option<Instant> = None;
     let mut last_sent_at = Instant::now();
     let mut last_audible_at: Option<Instant> = None;
     let mut pre_roll: VecDeque<Arc<AudioChunk>> = VecDeque::with_capacity(PRE_ROLL_CHUNKS + 1);
     let mut silence_gate_paused = false;
 
+    let keyterms_active = config.endpoint.enable_keyterms
+        && !keyterms_degraded
+        && deepgram_supports_keyterm(&config.endpoint.model, &config.language);
+
     loop {
+        if *stop_rx.borrow() {
+            graceful_close_stream(
+                &mut ws_sink,
+                &mut ws_read,
+                &ring,
+                &mut current_utterance_id,
+                out_tx,
+                api_key,
+            )
+            .await;
+            return SessionExit::Stopped;
+        }
+
+        let is_healthy =
+            received_valid_frame || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION;
+
+        // Use fair (non-biased) select so heavy PCM input can never starve inbound Results/Ping/Close frames.
         tokio::select! {
-            biased;
             _ = wait_for_stop(stop_rx) => {
                 graceful_close_stream(
                     &mut ws_sink,
@@ -682,11 +766,15 @@ async fn run_connected_stream(
                 return SessionExit::Stopped;
             }
             changed = glossary_rx.changed() => {
-                if changed.is_ok()
-                    && config.endpoint.enable_keyterms
-                    && !keyterms_degraded
-                    && deepgram_supports_keyterm(&config.endpoint.model, &config.language)
-                {
+                if changed.is_ok() && keyterms_active {
+                    if configure_disabled {
+                        let _ = tokio::time::timeout(
+                            CLOSE_FRAME_WRITE_TIMEOUT,
+                            ws_sink.send(Message::Close(None)),
+                        )
+                        .await;
+                        return SessionExit::ConfigureFallbackReconnect;
+                    }
                     let terms = keyterms
                         .read()
                         .map(|g| normalize_keyterms(&g))
@@ -695,21 +783,74 @@ async fn run_connected_stream(
                         "type": "Configure",
                         "keyterms": terms,
                     });
-                    if let Err(err) = ws_sink.send(Message::Text(payload.to_string().into())).await {
-                        let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                        return SessionExit::Reconnect(format!("发送术语热更新失败：{safe}"));
+                    match send_ws_message_cancellable(
+                        &mut ws_sink,
+                        Message::Text(payload.to_string().into()),
+                        stop_rx,
+                        WS_WRITE_TIMEOUT,
+                        api_key,
+                    )
+                    .await
+                    {
+                        WsWriteOutcome::Sent => {
+                            pending_configure_at = Some(Instant::now());
+                            last_sent_at = Instant::now();
+                        }
+                        WsWriteOutcome::Stopped => {
+                            graceful_close_stream(
+                                &mut ws_sink,
+                                &mut ws_read,
+                                &ring,
+                                &mut current_utterance_id,
+                                out_tx,
+                                api_key,
+                            )
+                            .await;
+                            return SessionExit::Stopped;
+                        }
+                        WsWriteOutcome::Failed(safe) => {
+                            return SessionExit::Reconnect {
+                                reason: format!("发送术语热更新失败：{safe}"),
+                                was_healthy: is_healthy,
+                            };
+                        }
                     }
-                    last_sent_at = Instant::now();
                 }
             }
             _ = keepalive_ticker.tick() => {
                 if last_sent_at.elapsed() >= keepalive_interval {
                     debug!("Sending Deepgram KeepAlive frame during idle/silence");
-                    if let Err(err) = ws_sink.send(Message::Text(KEEPALIVE_FRAME.into())).await {
-                        let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                        return SessionExit::Reconnect(format!("发送 KeepAlive 失败：{safe}"));
+                    match send_ws_message_cancellable(
+                        &mut ws_sink,
+                        Message::Text(KEEPALIVE_FRAME.into()),
+                        stop_rx,
+                        WS_WRITE_TIMEOUT,
+                        api_key,
+                    )
+                    .await
+                    {
+                        WsWriteOutcome::Sent => {
+                            last_sent_at = Instant::now();
+                        }
+                        WsWriteOutcome::Stopped => {
+                            graceful_close_stream(
+                                &mut ws_sink,
+                                &mut ws_read,
+                                &ring,
+                                &mut current_utterance_id,
+                                out_tx,
+                                api_key,
+                            )
+                            .await;
+                            return SessionExit::Stopped;
+                        }
+                        WsWriteOutcome::Failed(safe) => {
+                            return SessionExit::Reconnect {
+                                reason: format!("发送 KeepAlive 失败：{safe}"),
+                                was_healthy: is_healthy,
+                            };
+                        }
                     }
-                    last_sent_at = Instant::now();
                 }
             }
             maybe_chunk = pcm_rx.recv() => {
@@ -733,32 +874,126 @@ async fn run_connected_stream(
                     .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
                 let is_audible = peak >= SILENCE_PEAK_THRESHOLD;
 
+                // Prime every freshly opened Deepgram stream with at least one real audio chunk
+                // (even if silent) before engaging silence gating, preventing NET-0001 timeout.
+                if !sent_any_audio {
+                    match send_audio_chunk_cancellable(&mut ws_sink, &mut ring, &chunk, stop_rx, api_key).await {
+                        WsWriteOutcome::Sent => {
+                            sent_any_audio = true;
+                            last_sent_at = now;
+                            if is_audible {
+                                last_audible_at = Some(now);
+                            }
+                        }
+                        WsWriteOutcome::Stopped => {
+                            graceful_close_stream(
+                                &mut ws_sink,
+                                &mut ws_read,
+                                &ring,
+                                &mut current_utterance_id,
+                                out_tx,
+                                api_key,
+                            )
+                            .await;
+                            return SessionExit::Stopped;
+                        }
+                        WsWriteOutcome::Failed(safe) => {
+                            return SessionExit::Reconnect {
+                                reason: format!("推送首帧音频失败：{safe}"),
+                                was_healthy: is_healthy,
+                            };
+                        }
+                    }
+                    continue;
+                }
+
                 if is_audible {
                     last_audible_at = Some(now);
                     if silence_gate_paused {
                         while let Some(prev) = pre_roll.pop_front() {
-                            if let Err(err) = send_audio_chunk(&mut ws_sink, &mut ring, &prev).await {
-                                let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                                return SessionExit::Reconnect(format!("推送预卷音频失败：{safe}"));
+                            match send_audio_chunk_cancellable(
+                                &mut ws_sink,
+                                &mut ring,
+                                &prev,
+                                stop_rx,
+                                api_key,
+                            )
+                            .await
+                            {
+                                WsWriteOutcome::Sent => {}
+                                WsWriteOutcome::Stopped => {
+                                    graceful_close_stream(
+                                        &mut ws_sink,
+                                        &mut ws_read,
+                                        &ring,
+                                        &mut current_utterance_id,
+                                        out_tx,
+                                        api_key,
+                                    )
+                                    .await;
+                                    return SessionExit::Stopped;
+                                }
+                                WsWriteOutcome::Failed(safe) => {
+                                    return SessionExit::Reconnect {
+                                        reason: format!("推送预卷音频失败：{safe}"),
+                                        was_healthy: is_healthy,
+                                    };
+                                }
                             }
                         }
                         silence_gate_paused = false;
                     }
-                    if let Err(err) = send_audio_chunk(&mut ws_sink, &mut ring, &chunk).await {
-                        let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                        return SessionExit::Reconnect(format!("推送音频帧失败：{safe}"));
+                    match send_audio_chunk_cancellable(&mut ws_sink, &mut ring, &chunk, stop_rx, api_key).await {
+                        WsWriteOutcome::Sent => {
+                            last_sent_at = now;
+                        }
+                        WsWriteOutcome::Stopped => {
+                            graceful_close_stream(
+                                &mut ws_sink,
+                                &mut ws_read,
+                                &ring,
+                                &mut current_utterance_id,
+                                out_tx,
+                                api_key,
+                            )
+                            .await;
+                            return SessionExit::Stopped;
+                        }
+                        WsWriteOutcome::Failed(safe) => {
+                            return SessionExit::Reconnect {
+                                reason: format!("推送音频帧失败：{safe}"),
+                                was_healthy: is_healthy,
+                            };
+                        }
                     }
-                    last_sent_at = now;
                 } else {
                     let within_tail = last_audible_at
                         .map(|t| now.saturating_duration_since(t) <= trailing_silence_limit)
                         .unwrap_or(false);
                     if within_tail {
-                        if let Err(err) = send_audio_chunk(&mut ws_sink, &mut ring, &chunk).await {
-                            let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                            return SessionExit::Reconnect(format!("推送尾音静音帧失败：{safe}"));
+                        match send_audio_chunk_cancellable(&mut ws_sink, &mut ring, &chunk, stop_rx, api_key).await {
+                            WsWriteOutcome::Sent => {
+                                last_sent_at = now;
+                            }
+                            WsWriteOutcome::Stopped => {
+                                graceful_close_stream(
+                                    &mut ws_sink,
+                                    &mut ws_read,
+                                    &ring,
+                                    &mut current_utterance_id,
+                                    out_tx,
+                                    api_key,
+                                )
+                                .await;
+                                return SessionExit::Stopped;
+                            }
+                            WsWriteOutcome::Failed(safe) => {
+                                return SessionExit::Reconnect {
+                                    reason: format!("推送尾音静音帧失败：{safe}"),
+                                    was_healthy: is_healthy,
+                                };
+                            }
                         }
-                        last_sent_at = now;
                     } else {
                         silence_gate_paused = true;
                         pre_roll.push_back(chunk);
@@ -769,6 +1004,9 @@ async fn run_connected_stream(
                 }
             }
             maybe_msg = ws_read.next() => {
+                let has_recent_configure = pending_configure_at
+                    .map(|t| t.elapsed() <= CONFIGURE_ERROR_WINDOW)
+                    .unwrap_or(false);
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         match handle_deepgram_text_message(
@@ -776,17 +1014,35 @@ async fn run_connected_stream(
                             &ring,
                             &mut current_utterance_id,
                             out_tx,
-                            config.endpoint.enable_keyterms && !keyterms_degraded,
+                            keyterms_active,
+                            has_recent_configure && !configure_disabled,
+                            Some(stop_rx),
                             api_key,
                         )
                         .await
                         {
-                            InboundAction::Continue => {}
+                            InboundAction::Continue { valid_frame } => {
+                                if valid_frame {
+                                    received_valid_frame = true;
+                                }
+                            }
+                            InboundAction::ConfigureRejected => {
+                                let _ = tokio::time::timeout(
+                                    CLOSE_FRAME_WRITE_TIMEOUT,
+                                    ws_sink.send(Message::Close(None)),
+                                )
+                                .await;
+                                return SessionExit::ConfigureFallbackReconnect;
+                            }
                             InboundAction::DegradeKeyterms => {
-                                let _ = ws_sink.send(Message::Close(None)).await;
+                                let _ = tokio::time::timeout(
+                                    CLOSE_FRAME_WRITE_TIMEOUT,
+                                    ws_sink.send(Message::Close(None)),
+                                )
+                                .await;
                                 return SessionExit::KeytermDegradeReconnect;
                             }
-                            InboundAction::DownstreamClosed => {
+                            InboundAction::Stopped | InboundAction::DownstreamClosed => {
                                 graceful_close_stream(
                                     &mut ws_sink,
                                     &mut ws_read,
@@ -801,22 +1057,73 @@ async fn run_connected_stream(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = ws_sink.send(Message::Pong(payload)).await;
+                        match send_ws_message_cancellable(
+                            &mut ws_sink,
+                            Message::Pong(payload),
+                            stop_rx,
+                            WS_WRITE_TIMEOUT,
+                            api_key,
+                        )
+                        .await
+                        {
+                            WsWriteOutcome::Sent => {}
+                            WsWriteOutcome::Stopped => {
+                                graceful_close_stream(
+                                    &mut ws_sink,
+                                    &mut ws_read,
+                                    &ring,
+                                    &mut current_utterance_id,
+                                    out_tx,
+                                    api_key,
+                                )
+                                .await;
+                                return SessionExit::Stopped;
+                            }
+                            WsWriteOutcome::Failed(safe) => {
+                                return SessionExit::Reconnect {
+                                    reason: format!("回复 Pong 失败：{safe}"),
+                                    was_healthy: is_healthy,
+                                };
+                            }
+                        }
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Close(frame))) => {
-                        let reason = frame
+                        let raw_reason = frame
                             .as_ref()
-                            .map(|f| format!("服务端关闭连接（{}）", redact_secret_text(&f.reason, &[api_key])))
-                            .unwrap_or_else(|| "服务端关闭了 WebSocket 连接".to_string());
-                        return SessionExit::Reconnect(reason);
+                            .map(|f| redact_secret_text(&f.reason, &[api_key]))
+                            .unwrap_or_default();
+                        let lower = raw_reason.to_ascii_lowercase();
+                        if keyterms_active && lower.contains("keyterm") {
+                            if has_recent_configure && !configure_disabled {
+                                warn!(reason = %raw_reason, "Deepgram closed connection after Configure; falling back to URL keyterm reconnect");
+                                return SessionExit::ConfigureFallbackReconnect;
+                            }
+                            warn!(reason = %raw_reason, "Deepgram closed connection rejecting keyterm; degrading to no-keyterm mode");
+                            return SessionExit::KeytermDegradeReconnect;
+                        }
+                        let reason = if raw_reason.is_empty() {
+                            "服务端关闭了 WebSocket 连接".to_string()
+                        } else {
+                            format!("服务端关闭连接（{raw_reason}）")
+                        };
+                        return SessionExit::Reconnect {
+                            reason,
+                            was_healthy: is_healthy,
+                        };
                     }
                     Some(Err(err)) => {
                         let safe = redact_secret_text(&err.to_string(), &[api_key]);
-                        return SessionExit::Reconnect(format!("WebSocket 接收异常：{safe}"));
+                        return SessionExit::Reconnect {
+                            reason: format!("WebSocket 接收异常：{safe}"),
+                            was_healthy: is_healthy,
+                        };
                     }
                     None => {
-                        return SessionExit::Reconnect("WebSocket 流已结束".to_string());
+                        return SessionExit::Reconnect {
+                            reason: "WebSocket 流已结束".to_string(),
+                            was_healthy: is_healthy,
+                        };
                     }
                 }
             }
@@ -824,37 +1131,53 @@ async fn run_connected_stream(
     }
 }
 
-async fn send_audio_chunk(
+async fn send_audio_chunk_cancellable(
     ws_sink: &mut SplitSink<WsStream, Message>,
     ring: &mut StreamingAudioRingBuffer,
     chunk: &AudioChunk,
-) -> Result<(), tungstenite::Error> {
+    stop_rx: &mut watch::Receiver<bool>,
+    api_key: &str,
+) -> WsWriteOutcome {
     let bytes = f32_pcm_to_linear16_le(&chunk.samples);
-    ws_sink.send(Message::Binary(bytes.into())).await?;
-    // Advance ring buffer strictly in lockstep with bytes transmitted to Deepgram.
-    ring.push(&chunk.samples, chunk.timestamp_ms);
-    Ok(())
+    let outcome = send_ws_message_cancellable(
+        ws_sink,
+        Message::Binary(bytes.into()),
+        stop_rx,
+        WS_WRITE_TIMEOUT,
+        api_key,
+    )
+    .await;
+    if matches!(outcome, WsWriteOutcome::Sent) {
+        // Advance ring buffer strictly in lockstep with bytes transmitted to Deepgram.
+        ring.push(&chunk.samples, chunk.timestamp_ms);
+    }
+    outcome
 }
 
 enum InboundAction {
-    Continue,
+    Continue { valid_frame: bool },
+    ConfigureRejected,
     DegradeKeyterms,
+    Stopped,
     DownstreamClosed,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_deepgram_text_message(
     raw_json: &str,
     ring: &StreamingAudioRingBuffer,
     current_utterance_id: &mut Option<String>,
     out_tx: &mpsc::Sender<AsrOutput>,
     keyterms_active: bool,
+    recent_configure: bool,
+    stop_rx: Option<&mut watch::Receiver<bool>>,
     api_key: &str,
 ) -> InboundAction {
     let parsed: DeepgramInboundMessage = match serde_json::from_str(raw_json) {
         Ok(msg) => msg,
         Err(err) => {
             debug!(error = %err, "Ignored unparseable Deepgram text frame");
-            return InboundAction::Continue;
+            return InboundAction::Continue { valid_frame: false };
         }
     };
 
@@ -872,13 +1195,12 @@ async fn handle_deepgram_text_message(
                 if is_final_stage {
                     *current_utterance_id = None;
                 }
-                return InboundAction::Continue;
+                return InboundAction::Continue { valid_frame: true };
             }
 
-            let (pcm_slice, timestamp_ms, duration_ms) =
-                ring.slice_by_seconds(parsed.start, parsed.duration);
-
             let output = if is_final_stage {
+                let (pcm_opt, timestamp_ms, duration_ms) =
+                    ring.slice_complete_by_seconds(parsed.start, parsed.duration);
                 let utterance_id = current_utterance_id
                     .take()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -886,7 +1208,8 @@ async fn handle_deepgram_text_message(
                     utterance_id = %utterance_id,
                     start_s = parsed.start,
                     duration_s = parsed.duration,
-                    pcm_samples = pcm_slice.len(),
+                    pcm_samples = pcm_opt.as_ref().map(|v| v.len()).unwrap_or(0),
+                    has_audio_clip = pcm_opt.is_some(),
                     text = %transcript,
                     "Deepgram Final transcript received"
                 );
@@ -896,9 +1219,11 @@ async fn handle_deepgram_text_message(
                     text_ja: transcript.to_string(),
                     timestamp_ms,
                     duration_ms,
-                    audio_pcm_16k: Some(pcm_slice),
+                    audio_pcm_16k: pcm_opt,
                 }
             } else {
+                let (timestamp_ms, duration_ms) =
+                    ring.estimate_timing(parsed.start, parsed.duration);
                 let utterance_id = current_utterance_id
                     .get_or_insert_with(|| Uuid::new_v4().to_string())
                     .clone();
@@ -912,10 +1237,20 @@ async fn handle_deepgram_text_message(
                 }
             };
 
-            if out_tx.send(output).await.is_err() {
+            if let Some(srx) = stop_rx {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(srx) => return InboundAction::Stopped,
+                    res = out_tx.send(output) => {
+                        if res.is_err() {
+                            return InboundAction::DownstreamClosed;
+                        }
+                    }
+                }
+            } else if out_tx.send(output).await.is_err() {
                 return InboundAction::DownstreamClosed;
             }
-            InboundAction::Continue
+            InboundAction::Continue { valid_frame: true }
         }
         "Error" => {
             let detail = parsed
@@ -927,23 +1262,31 @@ async fn handle_deepgram_text_message(
             warn!(error = %safe_detail, "Deepgram server returned Error frame");
 
             let lower = safe_detail.to_ascii_lowercase();
-            if keyterms_active
-                && (lower.contains("keyterm")
-                    || lower.contains("configure")
-                    || lower.contains("unsupported"))
-            {
-                warn!("Deepgram rejected keyterms mid-stream; degrading to no-keyterm mode");
-                return InboundAction::DegradeKeyterms;
+            if keyterms_active {
+                if recent_configure
+                    && (lower.contains("configure")
+                        || lower.contains("keyterm")
+                        || lower.contains("unsupported")
+                        || lower.contains("unknown")
+                        || lower.contains("invalid"))
+                {
+                    warn!("Deepgram rejected mid-stream Configure frame; reconnecting with URL keyterms");
+                    return InboundAction::ConfigureRejected;
+                }
+                if lower.contains("keyterm") {
+                    warn!("Deepgram rejected keyterms mid-stream; degrading to no-keyterm mode");
+                    return InboundAction::DegradeKeyterms;
+                }
             }
-            InboundAction::Continue
+            InboundAction::Continue { valid_frame: false }
         }
         "Metadata" | "SpeechStarted" | "UtteranceEnd" => {
             debug!(msg_type = %parsed.msg_type, "Received Deepgram control event");
-            InboundAction::Continue
+            InboundAction::Continue { valid_frame: true }
         }
         other => {
             debug!(msg_type = %other, "Received unhandled Deepgram event type");
-            InboundAction::Continue
+            InboundAction::Continue { valid_frame: false }
         }
     }
 }
@@ -957,35 +1300,52 @@ async fn graceful_close_stream(
     api_key: &str,
 ) {
     debug!("Sending Deepgram CloseStream control frame before teardown");
-    let _ = ws_sink.send(Message::Text(CLOSE_STREAM_FRAME.into())).await;
-    let _ = ws_sink.flush().await;
-
-    // Briefly drain any trailing Final transcript flushed by CloseStream without blocking teardown.
-    let deadline = tokio::time::Instant::now() + CLOSE_STREAM_DRAIN_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
+    let _ = tokio::time::timeout(CLOSE_STREAM_TOTAL_TIMEOUT, async {
+        let send_close_stream = tokio::time::timeout(CLOSE_FRAME_WRITE_TIMEOUT, async {
+            ws_sink.send(Message::Text(CLOSE_STREAM_FRAME.into())).await?;
+            ws_sink.flush().await
+        })
+        .await;
+        if !matches!(send_close_stream, Ok(Ok(()))) {
+            return;
         }
-        match tokio::time::timeout(remaining, ws_read.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                let _ = handle_deepgram_text_message(
-                    text.as_str(),
-                    ring,
-                    current_utterance_id,
-                    out_tx,
-                    false,
-                    api_key,
-                )
-                .await;
+
+        // Briefly drain any trailing Final transcript flushed by CloseStream without blocking teardown.
+        let drain_deadline = tokio::time::Instant::now() + CLOSE_STREAM_DRAIN_TIMEOUT;
+        loop {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
-            Ok(Some(Ok(_))) => {}
+            match tokio::time::timeout(remaining, ws_read.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let action = handle_deepgram_text_message(
+                        text.as_str(),
+                        ring,
+                        current_utterance_id,
+                        out_tx,
+                        false,
+                        false,
+                        None,
+                        api_key,
+                    )
+                    .await;
+                    if matches!(action, InboundAction::DownstreamClosed) {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+                Ok(Some(Ok(_))) => {}
+            }
         }
-    }
 
-    let _ = ws_sink.send(Message::Close(None)).await;
-    let _ = ws_sink.flush().await;
+        let _ = tokio::time::timeout(CLOSE_FRAME_WRITE_TIMEOUT, async {
+            let _ = ws_sink.send(Message::Close(None)).await;
+            let _ = ws_sink.flush().await;
+        })
+        .await;
+    })
+    .await;
 }
 
 async fn connect_with_keyterm_fallback(
@@ -1115,13 +1475,19 @@ async fn connect_once(
                 }
             }
 
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(ConnectError::Transient {
+                    status: Some(status_code),
+                    message: format!("Deepgram 请求限流或余额不足（HTTP 429）：{safe_body}"),
+                });
+            }
+
             if status.is_client_error() {
                 let reason = match status_code {
                     404 => format!("Deepgram 端点不存在（HTTP 404）：请检查 Base URL。{safe_body}"),
                     400 | 422 => format!(
                         "Deepgram 模型或参数不可用（HTTP {status_code}）：{safe_body}"
                     ),
-                    429 => format!("Deepgram 请求限流或余额不足（HTTP 429）：{safe_body}"),
                     _ => format!("Deepgram 握手被拒（HTTP {status_code}）：{safe_body}"),
                 };
                 return Err(ConnectError::Client {

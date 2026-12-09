@@ -29,6 +29,8 @@ pub enum AudioSourceMode {
     },
     ProcessLoopback {
         pid: u32,
+        #[serde(default)]
+        window_hwnd: Option<u64>,
     },
     Microphone {
         #[serde(default)]
@@ -53,6 +55,8 @@ pub struct AudioInputDevice {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioProcessSession {
     pub pid: u32,
+    #[serde(default)]
+    pub window_hwnd: Option<u64>,
     pub process_name: String,
     pub display_name: String,
     pub is_active: bool,

@@ -1,17 +1,37 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as IoWrite;
 use std::path::Path;
+
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::vocab::models::{ExportTsvResult, VocabItem};
 
-const TSV_HEADER: &str = "lemma\tsurface\treading\tpos\tmeaning_summary\tai_note\texample_sentence_ja\texample_translation\ttags\tstate\tdue_at";
+const TSV_HEADERS: [&str; 11] = [
+    "lemma",
+    "surface",
+    "reading",
+    "pos",
+    "meaning_summary",
+    "ai_note",
+    "example_sentence_ja",
+    "example_translation",
+    "tags",
+    "state",
+    "due_at",
+];
 
-/// Formats vocabulary items into UTF-8 TSV text suitable for Anki or Excel import.
-/// Tabs and line breaks inside any field are normalized into single spaces to prevent column drift.
+/// Formats vocabulary items into RFC-compliant UTF-8 TSV text suitable for Anki or Excel import.
+/// Tabs and line breaks inside any field are normalized into single spaces, and `csv::Writer`
+/// automatically quotes/escapes fields containing double quotes so importers never shift columns.
 pub fn format_vocab_tsv(items: &[VocabItem]) -> String {
-    let mut out = String::with_capacity(TSV_HEADER.len() + items.len() * 128);
-    out.push_str(TSV_HEADER);
-    out.push('\n');
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .terminator(csv::Terminator::Any(b'\n'))
+        .quote_style(csv::QuoteStyle::Necessary)
+        .from_writer(Vec::with_capacity(128 + items.len() * 128));
+
+    let _ = writer.write_record(TSV_HEADERS);
 
     for item in items {
         let tags_joined = item.tags.join(" ");
@@ -29,35 +49,61 @@ pub fn format_vocab_tsv(items: &[VocabItem]) -> String {
             item.state.as_str().to_string(),
             due_str,
         ];
-        out.push_str(&cells.join("\t"));
-        out.push('\n');
+        let _ = writer.write_record(&cells);
     }
 
-    out
+    let bytes = writer.into_inner().unwrap_or_default();
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
-/// Writes vocabulary items to a UTF-8 TSV file at `output_path`.
+/// Atomically writes vocabulary items to a UTF-8 TSV file at `output_path` via temp file + rename.
 pub fn export_vocab_to_tsv(items: &[VocabItem], output_path: &Path) -> AppResult<ExportTsvResult> {
     if output_path.as_os_str().is_empty() {
         return Err(AppError::InvalidInput(
             "output_path must not be empty".to_string(),
         ));
     }
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent_dir = match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             fs::create_dir_all(parent)?;
+            parent
         }
-    }
+        _ => Path::new("."),
+    };
 
     let content = format_vocab_tsv(items);
     let bytes = content.as_bytes();
-    fs::write(output_path, bytes)?;
+    write_file_atomic(parent_dir, output_path, bytes)?;
 
     Ok(ExportTsvResult {
         output_path: output_path.to_string_lossy().to_string(),
         exported_count: items.len(),
         bytes_written: bytes.len(),
     })
+}
+
+fn write_file_atomic(parent_dir: &Path, target_path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let tmp_name = format!(
+        ".kotobalive-vocab-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+    let write_res = (|| -> AppResult<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Replaces tabs and CR/LF sequences with single spaces so each TSV record occupies strictly one line.

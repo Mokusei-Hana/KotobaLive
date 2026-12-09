@@ -18,6 +18,11 @@ export interface PresetsCenterViewProps {
   selectedProfileId: string | null;
   entries: GlossaryEntry[];
   onSaveConfig: (next: AppConfig) => Promise<void>;
+  onUpsertScenePreset: (
+    preset: ScenePreset,
+    activate: boolean,
+  ) => Promise<AppConfig>;
+  onDeleteScenePreset: (id: string) => Promise<AppConfig>;
   onApplyPreset: (preset: ScenePreset, configBase?: AppConfig) => Promise<void>;
   onSelectProfile: (profileId: string | null) => Promise<void>;
   onRefreshProfiles: (preferredProfileId?: string | null) => Promise<void>;
@@ -29,7 +34,8 @@ export function PresetsCenterView({
   profiles,
   selectedProfileId,
   entries,
-  onSaveConfig,
+  onUpsertScenePreset,
+  onDeleteScenePreset,
   onApplyPreset,
   onSelectProfile,
   onRefreshProfiles,
@@ -45,22 +51,6 @@ export function PresetsCenterView({
       setSubTab("glossary");
     },
     [onSelectProfile],
-  );
-
-  const handleClearPresetGlossaryRef = useCallback(
-    async (profileId: string) => {
-      const hasRef = config.scene_presets.some(
-        (p) => p.glossary_profile_id === profileId,
-      );
-      if (!hasRef) return;
-      const nextPresets = config.scene_presets.map((p) =>
-        p.glossary_profile_id === profileId
-          ? { ...p, glossary_profile_id: null }
-          : p,
-      );
-      await onSaveConfig({ ...config, scene_presets: nextPresets });
-    },
-    [config, onSaveConfig],
   );
 
   return (
@@ -99,7 +89,8 @@ export function PresetsCenterView({
         <ScenePresetsView
           config={config}
           glossaryProfiles={profiles}
-          onSaveConfig={onSaveConfig}
+          onUpsertScenePreset={onUpsertScenePreset}
+          onDeleteScenePreset={onDeleteScenePreset}
           onApplyPreset={onApplyPreset}
           onOpenGlossaryProfile={handleOpenGlossaryProfile}
           onNotice={onNotice}
@@ -112,7 +103,6 @@ export function PresetsCenterView({
           entries={entries}
           onSelectProfile={onSelectProfile}
           onRefreshProfiles={onRefreshProfiles}
-          onClearPresetGlossaryRef={handleClearPresetGlossaryRef}
           onNotice={onNotice}
         />
       )}

@@ -1408,8 +1408,9 @@ async fn e2e_connection_tests_manager_hot_switch_no_leak_and_redaction() {
         assert_eq!(audio.receiver_count(), 1);
     }
 
-    // Switching to an unconfigured local_whisper while Deepgram is running must still cleanly
-    // close the old WebSocket and release the PCM subscription without leaking resources.
+    // Switching to an unconfigured local_whisper while Deepgram is running must cleanly close
+    // the previous WebSocket, roll back to Deepgram without corrupting persisted config, and
+    // leave zero leaked subscribers/connections after rollback and subsequent stop.
     let failed_local = manager
         .switch_provider("local_whisper", &audio, &glossary)
         .await;
@@ -1419,14 +1420,24 @@ async fn e2e_connection_tests_manager_hot_switch_no_leak_and_redaction() {
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
+        cfg_store.get().unwrap().asr.provider,
+        AsrProviderKind::Deepgram,
+        "persisted ASR provider must not be overwritten when switch fails"
+    );
+    assert_eq!(
+        manager.active_provider().await,
+        Some(AsrProviderKind::Deepgram),
+        "active ASR session should roll back to previous provider on failed switch"
+    );
+    assert_eq!(
         audio.receiver_count(),
-        0,
-        "PCM subscription leaked after failed switch to local_whisper"
+        1,
+        "exactly one PCM subscription should remain after rollback"
     );
     assert_eq!(
         dg_active_ws.load(Ordering::SeqCst),
-        0,
-        "Deepgram WebSocket leaked after failed switch to local_whisper"
+        1,
+        "exactly one Deepgram WebSocket should remain after rollback"
     );
     assert!(
         dg_close_streams.load(Ordering::SeqCst) >= closes_before + 3,
@@ -1434,6 +1445,9 @@ async fn e2e_connection_tests_manager_hot_switch_no_leak_and_redaction() {
     );
 
     manager.stop().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(audio.receiver_count(), 0);
+    assert_eq!(dg_active_ws.load(Ordering::SeqCst), 0);
 
     dg_server.abort();
     oa_server.abort();
@@ -1770,5 +1784,350 @@ async fn e2e_wasapi_loopback_to_cloud_asr_pipeline() {
     assert!(
         peak > 0.01,
         "captured WASAPI Final PCM slice should contain real audio energy (peak={peak})"
+    );
+}
+
+#[tokio::test]
+async fn e2e_stop_preserves_close_stream_final_and_unblocks_stalled_downstream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut reader) = ws.split();
+        let mut sent_initial = false;
+
+        while let Some(Ok(msg)) = reader.next().await {
+            match msg {
+                Message::Binary(_) if !sent_initial => {
+                    sent_initial = true;
+                    // Send two messages to fill a cap-1 stalled downstream channel.
+                    for idx in 1..=2 {
+                        let frame = serde_json::json!({
+                            "type": "Results",
+                            "start": 0.0,
+                            "duration": 0.032,
+                            "is_final": true,
+                            "speech_final": true,
+                            "channel": { "alternatives": [{ "transcript": format!("先行句{idx}") }] }
+                        });
+                        let _ = sink.send(Message::Text(frame.to_string().into())).await;
+                    }
+                }
+                Message::Text(t) if t.contains("CloseStream") => {
+                    let final_frame = serde_json::json!({
+                        "type": "Results",
+                        "start": 0.0,
+                        "duration": 0.032,
+                        "is_final": true,
+                        "speech_final": true,
+                        "channel": { "alternatives": [{ "transcript": "末句フラッシュ成功" }] }
+                    });
+                    let _ = sink
+                        .send(Message::Text(final_frame.to_string().into()))
+                        .await;
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let config = Arc::new(ConfigStore::load_or_init(tmp.path().join("config.json")).unwrap());
+    config
+        .update_with(|cfg| {
+            cfg.asr.provider = AsrProviderKind::Deepgram;
+            cfg.asr.deepgram.base_url = format!("ws://{addr}/v1/listen");
+            cfg.asr.deepgram.api_key = "dg_stalled_test".to_string();
+            cfg.asr.deepgram.enable_keyterms = false;
+        })
+        .unwrap();
+    let db = Database::open(&tmp.path().join("app.db")).unwrap();
+    let glossary = GlossaryStore::new(db);
+    let sink = Arc::new(RecordingSink::new());
+    let manager = AsrManager::new(tmp.path().join("models"), config, sink.clone()).unwrap();
+    let audio = MockAudioCapture::new();
+
+    // Keep `_stalled_rx` alive without reading so `downstream_tx` blocks once cap-1 fills.
+    let (downstream_tx, _stalled_rx) = mpsc::channel::<AsrOutput>(1);
+    manager
+        .start(
+            audio.subscribe_pcm(),
+            &glossary,
+            Some(AsrProviderKind::Deepgram),
+            None,
+            Some(downstream_tx),
+        )
+        .await
+        .unwrap();
+
+    let chunk = Arc::new(AudioChunk {
+        samples: generate_tone_samples(440.0, 32, 0.3),
+        timestamp_ms: 1000,
+    });
+    let _ = audio.pcm_tx.send(chunk);
+
+    // Wait until the first two messages arrive (stalling forward_task on downstream_tx cap=1).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while sink.outputs.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stop must NOT deadlock and must still drain the CloseStream trailing Final into `sink`.
+    tokio::time::timeout(Duration::from_secs(3), manager.stop())
+        .await
+        .expect("manager.stop() must not deadlock on stalled downstream")
+        .unwrap();
+    server.await.unwrap();
+
+    let texts: Vec<String> = sink
+        .outputs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|o| o.text_ja.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "末句フラッシュ成功"),
+        "CloseStream trailing Final was dropped: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_openai_prompt_rejection_fallback_and_strict_json_validation() {
+    // Part A: HTTP 200 HTML response must fail connection test instead of returning Ok.
+    let html_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let html_addr = html_listener.local_addr().unwrap();
+    let html_srv = tokio::spawn(async move {
+        let (mut stream, _) = html_listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<html>Sign in</html>";
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+    let html_res = test_openai_compat_connection(
+        &OpenAiAsrConfig {
+            base_url: format!("http://{html_addr}/v1"),
+            api_key: "sk-test".to_string(),
+            model: "whisper-1".to_string(),
+            timeout_ms: 5_000,
+        },
+        "ja",
+    )
+    .await;
+    html_srv.await.unwrap();
+    assert!(!html_res.ok, "HTTP 200 HTML page must fail strict JSON validation");
+
+    // Part B: HTTP 400 rejecting `prompt` retries once without `prompt` and latches fallback.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_prompts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_srv = Arc::clone(&seen_prompts);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+            else {
+                break;
+            };
+            let (_path, headers, body) = read_http_request(&mut stream).await;
+            let content_type = headers.get("content-type").cloned().unwrap_or_default();
+            let (fields, _) = parse_multipart(&content_type, &body);
+            let has_prompt = fields.get("prompt").cloned();
+            seen_srv.lock().unwrap().push(has_prompt.clone());
+            if has_prompt.is_some() {
+                write_http_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"prompt parameter is not supported for this model"}}"#,
+                )
+                .await;
+            } else {
+                write_http_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    r#"{"text":"プロンプト自動降格成功"}"#,
+                )
+                .await;
+            }
+        }
+    });
+
+    let mut cfg = OpenAiCompatConfig::from_endpoint(
+        OpenAiAsrConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-prompt-fallback".to_string(),
+            model: "gpt-4o-mini-transcribe".to_string(),
+            timeout_ms: 5_000,
+        },
+        "ja".to_string(),
+        VadSettings {
+            threshold: 0.45,
+            min_speech_ms: 180,
+            min_silence_ms: 400,
+            max_speech_ms: 8_000,
+        },
+    );
+    cfg.initial_glossary_prompt = "星街すいせい".to_string();
+
+    let mut provider = OpenAiCompatProvider::with_noop_sink(cfg);
+    let (pcm_tx, pcm_rx) = broadcast::channel::<Arc<AudioChunk>>(PCM_CHANNEL_CAPACITY);
+    let (out_tx, mut out_rx) = mpsc::channel::<AsrOutput>(16);
+    provider
+        .start(PcmSubscription::new(pcm_rx), out_tx)
+        .await
+        .unwrap();
+
+    let speech = synthesize_japanese_speech_16k("こんにちは");
+    let silence = vec![0.0_f32; 16_000];
+    for (idx, frame) in speech
+        .iter()
+        .chain(silence.iter())
+        .copied()
+        .collect::<Vec<_>>()
+        .chunks(OUTPUT_CHUNK_SAMPLES)
+        .enumerate()
+    {
+        let _ = pcm_tx.send(Arc::new(AudioChunk {
+            samples: frame.to_vec(),
+            timestamp_ms: 1000 + (idx as i64) * 32,
+        }));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
+        .await
+        .expect("receive fallback transcript")
+        .expect("channel open");
+    assert_eq!(out.text_ja, "プロンプト自動降格成功");
+
+    provider.stop().await.unwrap();
+    server.abort();
+
+    let prompts = seen_prompts.lock().unwrap();
+    assert!(prompts.len() >= 2);
+    assert!(prompts[0].is_some(), "first attempt should include prompt");
+    assert!(prompts[1].is_none(), "retry should omit prompt");
+}
+
+#[tokio::test]
+async fn e2e_deepgram_configure_rejection_preserves_url_keyterms() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_keyterms = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen_srv = Arc::clone(&seen_keyterms);
+
+    let server = tokio::spawn(async move {
+        for conn_idx in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let seen_inner = Arc::clone(&seen_srv);
+            let ws = accept_hdr_async(stream, |req: &Request, resp: Response| {
+                seen_inner
+                    .lock()
+                    .unwrap()
+                    .push(parse_query_keyterms(&req.uri().to_string()));
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut sink, mut reader) = ws.split();
+            if conn_idx == 0 {
+                while let Some(Ok(msg)) = reader.next().await {
+                    if let Message::Text(t) = msg {
+                        if t.contains("Configure") {
+                            let err_frame = serde_json::json!({
+                                "type": "Error",
+                                "err_msg": "Configure frame unsupported on this endpoint"
+                            });
+                            let _ = sink.send(Message::Text(err_frame.to_string().into())).await;
+                            let _ = reader.next().await;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut sent = false;
+                while let Some(Ok(msg)) = reader.next().await {
+                    match msg {
+                        Message::Binary(_) if !sent => {
+                            sent = true;
+                            let frame = serde_json::json!({
+                                "type": "Results",
+                                "start": 0.0,
+                                "duration": 0.032,
+                                "is_final": true,
+                                "speech_final": true,
+                                "channel": { "alternatives": [{ "transcript": "URL用語維持OK" }] }
+                            });
+                            let _ = sink.send(Message::Text(frame.to_string().into())).await;
+                        }
+                        Message::Text(t) if t.contains("CloseStream") => {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let mut cfg = DeepgramConfig::from_endpoint(
+        DeepgramAsrConfig {
+            base_url: format!("ws://{addr}/v1/listen"),
+            api_key: "dg_configure_fallback".to_string(),
+            model: "nova-3".to_string(),
+            endpointing_ms: 300,
+            enable_keyterms: true,
+        },
+        "ja".to_string(),
+    );
+    cfg.initial_keyterms = vec!["星街すいせい".to_string()];
+
+    let mut provider = DeepgramProvider::with_noop_sink(cfg);
+    let (pcm_tx, pcm_rx) = broadcast::channel::<Arc<AudioChunk>>(PCM_CHANNEL_CAPACITY);
+    let (out_tx, mut out_rx) = mpsc::channel::<AsrOutput>(16);
+    provider
+        .start(PcmSubscription::new(pcm_rx), out_tx)
+        .await
+        .unwrap();
+
+    // Trigger hot glossary keyterms update preserving punctuation like ';' and '()'.
+    provider
+        .update_glossary_keyterms(vec![
+            "STEINS;GATE".to_string(),
+            "hololive (EN)".to_string(),
+        ])
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = pcm_tx.send(Arc::new(AudioChunk {
+        samples: generate_tone_samples(440.0, 32, 0.3),
+        timestamp_ms: 2000,
+    }));
+
+    let out = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        .await
+        .expect("receive output after Configure fallback")
+        .expect("channel open");
+    assert_eq!(out.text_ja, "URL用語維持OK");
+
+    provider.stop().await.unwrap();
+    server.await.unwrap();
+
+    let attempts = seen_keyterms.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], vec!["星街すいせい".to_string()]);
+    assert_eq!(
+        attempts[1],
+        vec!["STEINS;GATE".to_string(), "hololive (EN)".to_string()]
     );
 }

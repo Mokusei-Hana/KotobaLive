@@ -21,7 +21,8 @@ export interface SelectedOverlayToken {
 }
 
 export interface OverlayControlBarProps {
-  bridgeRef: RefObject<HTMLDivElement | null>;
+  mainPillRef: RefObject<HTMLDivElement | null>;
+  contextPillRef: RefObject<HTMLDivElement | null>;
   visible: boolean;
   overlay: OverlaySettings;
   shortcuts: ShortcutSettings;
@@ -49,7 +50,8 @@ const MODE_OPTIONS: readonly {
 ];
 
 export function OverlayControlBar({
-  bridgeRef,
+  mainPillRef,
+  contextPillRef,
   visible,
   overlay,
   shortcuts,
@@ -71,16 +73,20 @@ export function OverlayControlBar({
 
   return (
     <div
-      ref={bridgeRef}
       aria-hidden={!visible}
-      className={`flex w-full items-center justify-between gap-2 pb-2 transition-[opacity,transform] duration-[140ms] ease-[var(--ease-out)] ${
+      className={`pointer-events-none flex w-full items-center justify-between gap-2 pb-2 transition-[opacity,transform] duration-[140ms] ease-[var(--ease-out)] ${
         visible
-          ? "pointer-events-auto translate-y-0 opacity-100"
-          : "pointer-events-none translate-y-1 opacity-0"
+          ? "translate-y-0 opacity-100"
+          : "translate-y-1 opacity-0"
       }`}
     >
       {/* Main minimal floating control pill */}
-      <div className="inline-flex h-[30px] items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 text-[11.5px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
+      <div
+        ref={mainPillRef}
+        className={`inline-flex h-[30px] items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 text-[11.5px] text-[var(--text-primary)] shadow-[var(--shadow-dock)] ${
+          visible ? "pointer-events-auto" : "pointer-events-none"
+        }`}
+      >
         <button
           type="button"
           title="按住拖动字幕位置"
@@ -189,7 +195,12 @@ export function OverlayControlBar({
       </div>
 
       {/* Right-aligned restrained context pill: standby note (or selected word chip only when external hook overrides popover) */}
-      <div className="flex items-center gap-1.5">
+      <div
+        ref={contextPillRef}
+        className={`flex items-center gap-1.5 ${
+          visible ? "pointer-events-auto" : "pointer-events-none"
+        }`}
+      >
         {selectedToken ? (
           <div className="inline-flex h-[28px] max-w-[260px] items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
             <span className="truncate font-medium text-[var(--accent-text)]">

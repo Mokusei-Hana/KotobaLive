@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
@@ -17,6 +17,7 @@ use crate::translate::{
 
 pub const MAX_CONCURRENT_TRANSLATIONS: usize = 3;
 pub const MAX_CONTEXT_WINDOW: usize = 10;
+const CONTEXT_HISTORY_CAPACITY: usize = MAX_CONTEXT_WINDOW + MAX_CONCURRENT_TRANSLATIONS + 1;
 
 #[derive(Debug, Clone)]
 pub struct EffectiveRealtimeConfig {
@@ -28,6 +29,7 @@ pub struct EffectiveRealtimeConfig {
 
 #[derive(Debug, Clone)]
 struct ContextEntry {
+    seq: u64,
     utterance_id: String,
     text_ja: String,
     translation: Option<String>,
@@ -143,19 +145,90 @@ pub fn resolve_effective_realtime_config(cfg: &AppConfig) -> EffectiveRealtimeCo
 /// Resolves the effective AI context explanation profile (`T09` & `translate_test_profile("explain")`).
 ///
 /// When `explain_follows_realtime` is enabled, inherits `base_url` / `api_key` / `model` from
-/// `realtime_model` while keeping `explain_model`'s dedicated `system_prompt` and sampling params.
+/// the active scene's effective realtime profile while keeping `explain_model`'s dedicated
+/// `system_prompt` and sampling params.
 pub fn resolve_effective_explain_config(cfg: &AppConfig) -> LlmProfileConfig {
     let mut profile = cfg.translation.explain_model.clone();
     if cfg.translation.explain_follows_realtime {
-        profile.base_url = cfg.translation.realtime_model.base_url.clone();
-        profile.api_key = cfg.translation.realtime_model.api_key.clone();
-        profile.model = cfg.translation.realtime_model.model.clone();
+        let realtime = resolve_effective_realtime_config(cfg).profile;
+        profile.base_url = realtime.base_url;
+        profile.api_key = realtime.api_key;
+        profile.model = realtime.model;
     }
     profile
 }
 
+struct CoordinatorState {
+    generation: u64,
+    next_task_id: u64,
+    next_context_seq: u64,
+    last_scene_preset_id: String,
+    in_flight: HashMap<String, InFlightTask>,
+    finalizing_count: usize,
+    context_history: VecDeque<ContextEntry>,
+}
+
+impl CoordinatorState {
+    fn is_idle(&self) -> bool {
+        self.in_flight.is_empty() && self.finalizing_count == 0
+    }
+    fn is_task_active(&self, utterance_id: &str, generation: u64, task_id: u64) -> bool {
+        self.generation == generation
+            && self
+                .in_flight
+                .get(utterance_id)
+                .is_some_and(|task| task.task_id == task_id)
+    }
+
+    fn record_utterance_ordered(&mut self, utterance_id: &str, text_ja: &str) -> u64 {
+        if let Some(existing) = self
+            .context_history
+            .iter_mut()
+            .find(|e| e.utterance_id == utterance_id)
+        {
+            existing.text_ja = text_ja.to_string();
+            existing.translation = None;
+            return existing.seq;
+        }
+
+        let seq = self.next_context_seq;
+        self.next_context_seq = self.next_context_seq.wrapping_add(1);
+        if self.context_history.len() >= CONTEXT_HISTORY_CAPACITY {
+            self.context_history.pop_front();
+        }
+        self.context_history.push_back(ContextEntry {
+            seq,
+            utterance_id: utterance_id.to_string(),
+            text_ja: text_ja.to_string(),
+            translation: None,
+        });
+        seq
+    }
+
+    fn register_in_flight(
+        &mut self,
+        utterance_id: &str,
+        abort_handle: Option<TaskAbortHandle>,
+    ) -> (u64, watch::Sender<bool>, watch::Receiver<bool>, Option<InFlightTask>) {
+        let task_id = self.next_task_id;
+        self.next_task_id = self.next_task_id.wrapping_add(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let prev = self.in_flight.insert(
+            utterance_id.to_string(),
+            InFlightTask {
+                task_id,
+                cancel_tx: cancel_tx.clone(),
+                abort_handle,
+            },
+        );
+        (task_id, cancel_tx, cancel_rx, prev)
+    }
+}
+
 /// Real-time subtitle translation coordinator handling scene overrides, sliding context window,
 /// active glossary injection, bounded concurrency, per-utterance deduplication, and cancellation.
+///
+/// Lock order: whenever both locks are needed, acquire `emit_lock` BEFORE `state`.
 pub struct TranslationService {
     config: Arc<ConfigStore>,
     glossary: GlossaryStore,
@@ -163,11 +236,9 @@ pub struct TranslationService {
     provider: Arc<dyn TranslationProvider>,
     event_sink: Arc<dyn TranslationEventSink>,
     concurrency: Arc<Semaphore>,
-    context_history: Arc<Mutex<VecDeque<ContextEntry>>>,
-    in_flight: Arc<Mutex<HashMap<String, InFlightTask>>>,
-    last_scene_preset_id: Mutex<String>,
-    generation: Arc<AtomicU64>,
-    next_task_id: AtomicU64,
+    emit_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<CoordinatorState>>,
+    in_flight_idle: Arc<Notify>,
 }
 
 impl TranslationService {
@@ -201,11 +272,17 @@ impl TranslationService {
             provider,
             event_sink,
             concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSLATIONS)),
-            context_history: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CONTEXT_WINDOW))),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-            last_scene_preset_id: Mutex::new(initial_scene_id),
-            generation: Arc::new(AtomicU64::new(1)),
-            next_task_id: AtomicU64::new(1),
+            emit_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(CoordinatorState {
+                generation: 1,
+                next_task_id: 1,
+                next_context_seq: 1,
+                last_scene_preset_id: initial_scene_id,
+                in_flight: HashMap::new(),
+                finalizing_count: 0,
+                context_history: VecDeque::with_capacity(CONTEXT_HISTORY_CAPACITY),
+            })),
+            in_flight_idle: Arc::new(Notify::new()),
         }
     }
 
@@ -222,6 +299,13 @@ impl TranslationService {
             return;
         }
 
+        // Capture generation BEFORE reading config so a concurrent disable/cancel_all
+        // between `config.get()` and `in_flight` registration is detected deterministically.
+        let gen_before = match self.state.lock() {
+            Ok(state) => state.generation,
+            Err(_) => return,
+        };
+
         let cfg = match self.config.get() {
             Ok(c) => c,
             Err(err) => {
@@ -235,8 +319,25 @@ impl TranslationService {
             return;
         }
 
-        let generation_at_start = self.generation.load(Ordering::Acquire);
-        let (task_id, cancel_tx, cancel_rx) = self.register_in_flight(&utterance_id, None);
+        let (generation_at_start, task_id, utterance_seq, cancel_tx, cancel_rx, prev_task) = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.generation != gen_before {
+                return;
+            }
+            let seq = state.record_utterance_ordered(&utterance_id, &trimmed);
+            let (task_id, cancel_tx, cancel_rx, prev) = state.register_in_flight(&utterance_id, None);
+            (state.generation, task_id, seq, cancel_tx, cancel_rx, prev)
+        };
+
+        if let Some(prev) = prev_task {
+            let _ = prev.cancel_tx.send(true);
+            if let Some(handle) = prev.abort_handle {
+                handle.abort();
+            }
+        }
+
         let service = Arc::clone(self);
         let utt_id_for_task = utterance_id.clone();
 
@@ -245,6 +346,7 @@ impl TranslationService {
                 .execute_translation(
                     utt_id_for_task,
                     trimmed,
+                    utterance_seq,
                     effective,
                     generation_at_start,
                     task_id,
@@ -259,11 +361,13 @@ impl TranslationService {
         };
 
         // Store the abort handle if this task is still the active entry for `utterance_id`.
-        if let Ok(mut map) = self.in_flight.lock() {
-            if let Some(entry) = map.get_mut(&utterance_id) {
-                if entry.task_id == task_id {
-                    entry.abort_handle = Some(abort_handle);
-                    return;
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == generation_at_start {
+                if let Some(entry) = state.in_flight.get_mut(&utterance_id) {
+                    if entry.task_id == task_id {
+                        entry.abort_handle = Some(abort_handle);
+                        return;
+                    }
                 }
             }
         }
@@ -294,12 +398,27 @@ impl TranslationService {
 
         let cfg = self.config.get()?;
         let effective = resolve_effective_realtime_config(&cfg);
-        let generation_at_start = self.generation.load(Ordering::Acquire);
-        let (task_id, _cancel_tx, cancel_rx) = self.register_in_flight(&utt_id, None);
+        let (generation_at_start, task_id, utterance_seq, _cancel_tx, cancel_rx, prev_task) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| AppError::Internal("translation state lock poisoned".to_string()))?;
+            let seq = state.record_utterance_ordered(&utt_id, &trimmed);
+            let (task_id, cancel_tx, cancel_rx, prev) = state.register_in_flight(&utt_id, None);
+            (state.generation, task_id, seq, cancel_tx, cancel_rx, prev)
+        };
+
+        if let Some(prev) = prev_task {
+            let _ = prev.cancel_tx.send(true);
+            if let Some(handle) = prev.abort_handle {
+                handle.abort();
+            }
+        }
 
         self.execute_translation(
             utt_id,
             trimmed,
+            utterance_seq,
             effective,
             generation_at_start,
             task_id,
@@ -342,30 +461,81 @@ impl TranslationService {
     }
 
     /// Called whenever `AppConfig` is updated; cancels in-flight translations if disabled
-    /// and clears stale sliding context when switching to a different scene preset.
+    /// or when switching to a different scene preset (also clearing stale sliding context).
     pub fn on_config_updated(&self, cfg: &AppConfig) {
-        if let Ok(mut last_scene) = self.last_scene_preset_id.lock() {
-            if *last_scene != cfg.active_scene_preset_id {
-                *last_scene = cfg.active_scene_preset_id.clone();
-                self.clear_context();
+        let effective_enabled = resolve_effective_realtime_config(cfg).enabled;
+        let _emit_guard = self.emit_lock.lock();
+        let drained: Vec<(String, InFlightTask)> = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let scene_changed = state.last_scene_preset_id != cfg.active_scene_preset_id;
+            if scene_changed {
+                state.last_scene_preset_id = cfg.active_scene_preset_id.clone();
+                state.context_history.clear();
             }
-        }
-        if !resolve_effective_realtime_config(cfg).enabled {
-            self.cancel_all();
+            if scene_changed || !effective_enabled {
+                state.generation = state.generation.wrapping_add(1);
+                state.in_flight.drain().collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        self.cancel_drained_tasks_locked(drained);
+        self.notify_if_idle();
+    }
+
+    /// Waits up to `timeout` for all currently in-flight translations to finish and deliver their
+    /// terminal `on_delta` callbacks (including enqueuing SQLite translation updates).
+    /// Returns immediately with `true` when no translation tasks are active.
+    pub async fn drain_in_flight(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.in_flight_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let idle = self
+                .state
+                .lock()
+                .map(|s| s.is_idle())
+                .unwrap_or(true);
+            if idle {
+                return true;
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, notified).await.is_err() {
+                return self
+                    .state
+                    .lock()
+                    .map(|s| s.is_idle())
+                    .unwrap_or(true);
+            }
         }
     }
 
     /// Immediately cancels all in-flight translation tasks (e.g. when stopping ASR capture,
     /// disabling translation, or shutting down the app).
     pub fn cancel_all(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let _emit_guard = self.emit_lock.lock();
         let drained: Vec<(String, InFlightTask)> = {
-            let Ok(mut map) = self.in_flight.lock() else {
+            let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            map.drain().collect()
+            state.generation = state.generation.wrapping_add(1);
+            state.in_flight.drain().collect()
         };
 
+        self.cancel_drained_tasks_locked(drained);
+        self.notify_if_idle();
+    }
+
+    fn cancel_drained_tasks_locked(&self, drained: Vec<(String, InFlightTask)>) {
         for (utterance_id, task) in drained {
             let _ = task.cancel_tx.send(true);
             if let Some(handle) = task.abort_handle {
@@ -384,17 +554,92 @@ impl TranslationService {
 
     /// Clears the sliding context history (typically on session end).
     pub fn clear_context(&self) {
-        if let Ok(mut history) = self.context_history.lock() {
-            history.clear();
+        if let Ok(mut state) = self.state.lock() {
+            state.context_history.clear();
         }
     }
 
     /// Returns a snapshot of the current sliding context turns (for diagnostics/tests).
     pub fn context_snapshot(&self) -> Vec<ContextTurn> {
-        let Ok(history) = self.context_history.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        history
+        let start = state.context_history.len().saturating_sub(MAX_CONTEXT_WINDOW);
+        state
+            .context_history
+            .iter()
+            .skip(start)
+            .map(|e| ContextTurn {
+                text_ja: e.text_ja.clone(),
+                translation: e.translation.clone(),
+            })
+            .collect()
+    }
+
+    fn is_task_active(
+        &self,
+        utterance_id: &str,
+        generation_at_start: u64,
+        task_id: u64,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        self.state
+            .lock()
+            .map(|s| s.is_task_active(utterance_id, generation_at_start, task_id))
+            .unwrap_or(false)
+    }
+
+    fn notify_if_idle(&self) {
+        let idle = self
+            .state
+            .lock()
+            .map(|s| s.is_idle())
+            .unwrap_or(true);
+        if idle {
+            self.in_flight_idle.notify_waiters();
+        }
+    }
+
+    fn remove_in_flight(&self, utterance_id: &str, task_id: u64) {
+        let became_idle = if let Ok(mut state) = self.state.lock() {
+            if state
+                .in_flight
+                .get(utterance_id)
+                .is_some_and(|t| t.task_id == task_id)
+            {
+                state.in_flight.remove(utterance_id);
+            }
+            state.is_idle()
+        } else {
+            true
+        };
+        if became_idle {
+            self.in_flight_idle.notify_waiters();
+        }
+    }
+
+    fn snapshot_context_before(
+        &self,
+        utterance_seq: u64,
+        window_size: usize,
+    ) -> Vec<ContextTurn> {
+        let clamped_window = window_size.min(MAX_CONTEXT_WINDOW);
+        if clamped_window == 0 {
+            return Vec::new();
+        }
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let candidates: Vec<&ContextEntry> = state
+            .context_history
+            .iter()
+            .filter(|e| e.seq < utterance_seq)
+            .collect();
+        let start = candidates.len().saturating_sub(clamped_window);
+        candidates[start..]
             .iter()
             .map(|e| ContextTurn {
                 text_ja: e.text_ja.clone(),
@@ -403,137 +648,53 @@ impl TranslationService {
             .collect()
     }
 
-    fn register_in_flight(
-        &self,
-        utterance_id: &str,
-        abort_handle: Option<TaskAbortHandle>,
-    ) -> (u64, watch::Sender<bool>, watch::Receiver<bool>) {
-        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-
-        if let Ok(mut map) = self.in_flight.lock() {
-            if let Some(prev) = map.insert(
-                utterance_id.to_string(),
-                InFlightTask {
-                    task_id,
-                    cancel_tx: cancel_tx.clone(),
-                    abort_handle,
-                },
-            ) {
-                let _ = prev.cancel_tx.send(true);
-                if let Some(handle) = prev.abort_handle {
-                    handle.abort();
-                }
-            }
-        }
-
-        (task_id, cancel_tx, cancel_rx)
-    }
-
-    fn remove_in_flight(&self, utterance_id: &str, task_id: u64) {
-        if let Ok(mut map) = self.in_flight.lock() {
-            if map.get(utterance_id).is_some_and(|t| t.task_id == task_id) {
-                map.remove(utterance_id);
-            }
-        }
-    }
-
-    fn snapshot_and_record_utterance(
-        &self,
-        utterance_id: &str,
-        text_ja: &str,
-        window_size: usize,
-    ) -> Vec<ContextTurn> {
-        let clamped_window = window_size.min(MAX_CONTEXT_WINDOW);
-        let Ok(mut history) = self.context_history.lock() else {
-            return Vec::new();
-        };
-
-        let context: Vec<ContextTurn> = if clamped_window == 0 {
-            Vec::new()
-        } else {
-            let candidates: Vec<&ContextEntry> = history
-                .iter()
-                .filter(|e| e.utterance_id != utterance_id)
-                .collect();
-            let start = candidates.len().saturating_sub(clamped_window);
-            candidates[start..]
-                .iter()
-                .map(|e| ContextTurn {
-                    text_ja: e.text_ja.clone(),
-                    translation: e.translation.clone(),
-                })
-                .collect()
-        };
-
-        if let Some(existing) = history.iter_mut().find(|e| e.utterance_id == utterance_id) {
-            existing.text_ja = text_ja.to_string();
-        } else {
-            if history.len() >= MAX_CONTEXT_WINDOW {
-                history.pop_front();
-            }
-            history.push_back(ContextEntry {
-                utterance_id: utterance_id.to_string(),
-                text_ja: text_ja.to_string(),
-                translation: None,
-            });
-        }
-
-        context
-    }
-
-    fn record_completed_translation(&self, utterance_id: &str, translation: &str) {
-        if translation.trim().is_empty() {
-            return;
-        }
-        if let Ok(mut history) = self.context_history.lock() {
-            if let Some(entry) = history.iter_mut().find(|e| e.utterance_id == utterance_id) {
-                entry.translation = Some(translation.to_string());
-            }
-        }
-    }
-
     async fn load_glossary_block(&self, preset_glossary_id: Option<String>) -> String {
         let glossary = self.glossary.clone();
         match tokio::task::spawn_blocking(move || {
             if let Some(pid) = preset_glossary_id {
-                if let Ok(Some(formatted)) = glossary.format_profile_for_translation_prompt(&pid) {
-                    return formatted;
+                match glossary.format_profile_for_translation_prompt(&pid) {
+                    Ok(Some(formatted)) => return formatted,
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            profile_id = %pid,
+                            error = %err,
+                            "Failed to load scene glossary profile for translation"
+                        );
+                        return String::new();
+                    }
                 }
             }
-            glossary.format_for_translation_prompt().unwrap_or_default()
+            match glossary.format_for_translation_prompt() {
+                Ok(formatted) => formatted,
+                Err(err) => {
+                    warn!(error = %err, "Failed to load active glossary for translation");
+                    String::new()
+                }
+            }
         })
         .await
         {
             Ok(block) => block,
             Err(err) => {
-                warn!(error = %err, "Failed to load active glossary for translation");
+                warn!(error = %err, "Glossary loader task failed");
                 String::new()
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_translation(
         &self,
         utterance_id: String,
         text_ja: String,
+        utterance_seq: u64,
         effective: EffectiveRealtimeConfig,
         generation_at_start: u64,
         task_id: u64,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> AppResult<String> {
-        let context = self.snapshot_and_record_utterance(
-            &utterance_id,
-            &text_ja,
-            effective.profile.context_window_sentences,
-        );
-        let glossary_block = self.load_glossary_block(effective.glossary_profile_id).await;
-
-        let is_stale = |rx: &watch::Receiver<bool>| -> bool {
-            *rx.borrow() || self.generation.load(Ordering::Acquire) != generation_at_start
-        };
-
-        if is_stale(&cancel_rx) {
+        if !self.is_task_active(&utterance_id, generation_at_start, task_id, &cancel_rx) {
             self.remove_in_flight(&utterance_id, task_id);
             return Err(AppError::Translation("cancelled".to_string()));
         }
@@ -553,10 +714,20 @@ impl TranslationService {
             }
         };
 
-        if is_stale(&cancel_rx) {
+        if !self.is_task_active(&utterance_id, generation_at_start, task_id, &cancel_rx) {
             self.remove_in_flight(&utterance_id, task_id);
             return Err(AppError::Translation("cancelled".to_string()));
         }
+
+        // Snapshot preceding context & load glossary AFTER acquiring concurrency permit so queued
+        // tasks see translations completed while waiting and avoid wasted SQLite reads on cancel.
+        let glossary_block = self.load_glossary_block(effective.glossary_profile_id).await;
+        if !self.is_task_active(&utterance_id, generation_at_start, task_id, &cancel_rx) {
+            self.remove_in_flight(&utterance_id, task_id);
+            return Err(AppError::Translation("cancelled".to_string()));
+        }
+        let context =
+            self.snapshot_context_before(utterance_seq, effective.profile.context_window_sentences);
 
         let req = TranslationRequest {
             utterance_id: utterance_id.clone(),
@@ -570,14 +741,23 @@ impl TranslationService {
         let acc_for_cb = Arc::clone(&accumulated);
         let sink_for_cb = Arc::clone(&self.event_sink);
         let utt_for_cb = utterance_id.clone();
-        let gen_for_cb = Arc::clone(&self.generation);
+        let emit_lock_for_cb = Arc::clone(&self.emit_lock);
+        let state_for_cb = Arc::clone(&self.state);
         let cancel_for_cb = cancel_rx.clone();
 
         let on_delta: Box<dyn Fn(String) + Send + Sync> = Box::new(move |delta: String| {
-            if delta.is_empty()
-                || *cancel_for_cb.borrow()
-                || gen_for_cb.load(Ordering::Acquire) != generation_at_start
-            {
+            if delta.is_empty() || *cancel_for_cb.borrow() {
+                return;
+            }
+            let Ok(_emit_guard) = emit_lock_for_cb.lock() else {
+                return;
+            };
+            let active = !*cancel_for_cb.borrow()
+                && state_for_cb
+                    .lock()
+                    .map(|s| s.is_task_active(&utt_for_cb, generation_at_start, task_id))
+                    .unwrap_or(false);
+            if !active {
                 return;
             }
             let full_text = match acc_for_cb.lock() {
@@ -606,16 +786,60 @@ impl TranslationService {
             res = translate_fut => res,
         };
 
-        self.remove_in_flight(&utterance_id, task_id);
+        // Serialize finalization with `on_delta`, `cancel_all`, and superseding re-translations.
+        let _emit_guard = self.emit_lock.lock();
+        let active = {
+            let Ok(mut state) = self.state.lock() else {
+                return Err(AppError::Translation("cancelled".to_string()));
+            };
+            if *cancel_rx.borrow()
+                || !state.is_task_active(&utterance_id, generation_at_start, task_id)
+            {
+                false
+            } else {
+                if let Ok(ref final_raw) = result {
+                    let final_trimmed = final_raw.trim();
+                    if !final_trimmed.is_empty() {
+                        if let Some(entry) = state
+                            .context_history
+                            .iter_mut()
+                            .find(|e| e.utterance_id == utterance_id && e.seq == utterance_seq)
+                        {
+                            entry.translation = Some(final_trimmed.to_string());
+                        }
+                    }
+                }
+                state.in_flight.remove(&utterance_id);
+                state.finalizing_count += 1;
+                true
+            }
+        };
 
-        if is_stale(&cancel_rx) {
+        if !active {
             return Err(AppError::Translation("cancelled".to_string()));
         }
+
+        struct FinalizeGuard<'a> {
+            service: &'a TranslationService,
+        }
+        impl Drop for FinalizeGuard<'_> {
+            fn drop(&mut self) {
+                let became_idle = if let Ok(mut state) = self.service.state.lock() {
+                    state.finalizing_count = state.finalizing_count.saturating_sub(1);
+                    state.is_idle()
+                } else {
+                    true
+                };
+                if became_idle {
+                    self.service.in_flight_idle.notify_waiters();
+                }
+            }
+        }
+        let _finalize_guard = FinalizeGuard { service: self };
 
         match result {
             Ok(final_raw) => {
                 let final_text = final_raw.trim().to_string();
-                self.record_completed_translation(&utterance_id, &final_text);
                 self.event_sink.on_delta(TranslationDeltaEvent {
                     utterance_id: utterance_id.clone(),
                     delta: String::new(),
@@ -658,9 +882,9 @@ impl TranslationService {
 
 impl Drop for TranslationService {
     fn drop(&mut self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut map) = self.in_flight.lock() {
-            for (_, task) in map.drain() {
+        if let Ok(mut state) = self.state.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            for (_, task) in state.in_flight.drain() {
                 let _ = task.cancel_tx.send(true);
                 if let Some(handle) = task.abort_handle {
                     handle.abort();
@@ -1222,5 +1446,132 @@ mod tests {
         assert!(cancel_events
             .last()
             .is_some_and(|e| e.is_done && e.error.is_none() && e.full_text.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_sse_eof_and_non_json_test_connection() {
+        let (_dir, config, glossary) = make_test_env();
+        let sink = Arc::new(RecordingSink::default());
+
+        let (base_url, _captured, server) = spawn_mock_openai_server(|req| {
+            if req.body["stream"] == true {
+                // Clean EOF after one delta without `[DONE]` or `finish_reason`.
+                MockHttpResponse::Sse {
+                    chunks: vec![
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"截断\"}}]}\n\n".to_string(),
+                    ],
+                    chunk_delay_ms: 0,
+                }
+            } else {
+                // HTTP 200 with empty choices array.
+                MockHttpResponse::Json {
+                    status: 200,
+                    body: serde_json::json!({ "choices": [] }),
+                }
+            }
+        })
+        .await;
+
+        let mut cfg = config.get().unwrap();
+        cfg.translation.realtime_model.base_url = base_url;
+        cfg.translation.realtime_model.model = "test-model".to_string();
+        config.update(cfg).unwrap();
+
+        let service = TranslationService::new(config.clone(), glossary, sink.clone()).unwrap();
+        let err = service
+            .translate_sentence_manual("utt-eof".to_string(), "テスト".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("提前中断"));
+        // Truncated text must NOT be committed as completed translation in context history.
+        assert!(service
+            .context_snapshot()
+            .iter()
+            .all(|t| t.translation.is_none()));
+        assert!(sink
+            .snapshot()
+            .iter()
+            .any(|e| e.utterance_id == "utt-eof" && e.is_done && e.error.is_some()));
+
+        let probe = service.test_profile(TranslationRole::Realtime).await.unwrap();
+        assert!(!probe.ok, "empty choices must not pass test_connection");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scene_switch_cancels_in_flight_and_retranslate_only_uses_preceding_context() {
+        let (_dir, config, glossary) = make_test_env();
+        let sink = Arc::new(RecordingSink::default());
+
+        let (base_url, captured, server) = spawn_mock_openai_server(|req| {
+            let user_text = req.body["messages"][1]["content"].as_str().unwrap_or("");
+            let delay = if user_text == "遅い文" { 150 } else { 0 };
+            MockHttpResponse::Sse {
+                chunks: vec![
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"译:{user_text}\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+                    ),
+                ],
+                chunk_delay_ms: delay,
+            }
+        })
+        .await;
+
+        let mut cfg = config.get().unwrap();
+        cfg.translation.realtime_model.base_url = base_url;
+        cfg.translation.realtime_model.model = "test-model".to_string();
+        cfg.translation.realtime_model.context_window_sentences = 4;
+        config.update(cfg).unwrap();
+
+        let service = Arc::new(
+            TranslationService::new(config.clone(), glossary, sink.clone()).unwrap(),
+        );
+
+        let _ = service
+            .translate_sentence_manual("u1".to_string(), "一句目".to_string())
+            .await
+            .unwrap();
+        let _ = service
+            .translate_sentence_manual("u2".to_string(), "二句目".to_string())
+            .await
+            .unwrap();
+        let _ = service
+            .translate_sentence_manual("u3".to_string(), "三句目".to_string())
+            .await
+            .unwrap();
+
+        // Re-translating u2 must only see u1 (never u3).
+        let _ = service
+            .translate_sentence_manual("u2".to_string(), "二句目改".to_string())
+            .await
+            .unwrap();
+        {
+            let reqs = captured.lock().unwrap();
+            let sys_retranslate = reqs[3].body["messages"][0]["content"].as_str().unwrap();
+            assert!(sys_retranslate.contains("一句目"));
+            assert!(!sys_retranslate.contains("三句目"));
+        }
+
+        // Switching between two enabled scenes cancels in-flight task and clears context.
+        service.enqueue_final_utterance("slow-scene".to_string(), "遅い文".to_string());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut next_cfg = config.get().unwrap();
+        next_cfg.active_scene_preset_id = "video".to_string();
+        config.update(next_cfg.clone()).unwrap();
+        service.on_config_updated(&next_cfg);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(service.context_snapshot().is_empty());
+        let slow_events: Vec<TranslationDeltaEvent> = sink
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.utterance_id == "slow-scene")
+            .collect();
+        assert!(slow_events
+            .last()
+            .is_some_and(|e| e.is_done && e.full_text.is_empty() && e.error.is_none()));
+
+        server.abort();
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { AppConfig, AppearanceSettings, ThemeMode } from "@/lib/ipc";
 import {
@@ -99,6 +99,17 @@ export function useThemeSync(
   const accentCustomHex = input?.appearance.accent_custom_hex ?? "#E0759A";
   const reducedMotion = input?.appearance.reduced_motion ?? false;
 
+  const latestInputRef = useRef<ThemeSyncInput>({
+    theme,
+    appearance: {
+      accent_preset: accentPreset,
+      accent_custom_hex: accentCustomHex,
+      reduced_motion: reducedMotion,
+    },
+  });
+  const onRemoteConfigRef = useRef(onRemoteConfig);
+  onRemoteConfigRef.current = onRemoteConfig;
+
   useEffect(() => {
     const nextInput: ThemeSyncInput = {
       theme,
@@ -108,17 +119,21 @@ export function useThemeSync(
         reduced_motion: reducedMotion,
       },
     };
+    latestInputRef.current = nextInput;
     setApplied(applyThemeTokens(nextInput));
+  }, [theme, accentPreset, accentCustomHex, reducedMotion]);
 
+  useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const handleMediaChange = () => {
-      if (theme === "system") {
-        setApplied(applyThemeTokens(nextInput));
+      const current = latestInputRef.current;
+      if (current.theme === "system") {
+        setApplied(applyThemeTokens(current));
       }
     };
     media.addEventListener("change", handleMediaChange);
     return () => media.removeEventListener("change", handleMediaChange);
-  }, [theme, accentPreset, accentCustomHex, reducedMotion]);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -127,13 +142,13 @@ export function useThemeSync(
     listen<AppConfig>("config:updated", (event) => {
       if (!active) return;
       const cfg = event.payload;
-      setApplied(
-        applyThemeTokens({
-          theme: cfg.theme,
-          appearance: cfg.appearance,
-        }),
-      );
-      onRemoteConfig?.(cfg);
+      const remoteInput: ThemeSyncInput = {
+        theme: cfg.theme,
+        appearance: cfg.appearance,
+      };
+      latestInputRef.current = remoteInput;
+      setApplied(applyThemeTokens(remoteInput));
+      onRemoteConfigRef.current?.(cfg);
     })
       .then((fn) => {
         if (active) {
@@ -152,6 +167,7 @@ export function useThemeSync(
         channel = new BroadcastChannel(THEME_BROADCAST_CHANNEL);
         channel.onmessage = (msg: MessageEvent<ThemeSyncInput>) => {
           if (!active || !msg.data) return;
+          latestInputRef.current = msg.data;
           setApplied(applyThemeTokens(msg.data));
         };
       } catch {
@@ -164,7 +180,7 @@ export function useThemeSync(
       unlisten?.();
       channel?.close();
     };
-  }, [onRemoteConfig]);
+  }, []);
 
   return applied;
 }

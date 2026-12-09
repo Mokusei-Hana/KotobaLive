@@ -75,8 +75,11 @@
   --text-muted: #828aa3;
 
   --status-live: #249668;
+  --status-live-text: #126343;
   --status-warn: #c27a1e;
+  --status-warn-text: #8a4f08;
   --status-danger: #c7424d;
+  --status-danger-text: #a42732;
 
   --shadow-window: 0 18px 44px -14px rgba(24, 30, 56, 0.14), 0 3px 10px rgba(24, 30, 56, 0.04);
   --shadow-dock: 0 10px 26px -8px rgba(24, 30, 56, 0.12);
@@ -90,7 +93,7 @@
   --accent-soft: rgba(44, 48, 57, 0.075);
   --accent-soft-strong: rgba(44, 48, 57, 0.13);
   --accent-border: rgba(44, 48, 57, 0.24);
-  --accent-ring: rgba(44, 48, 57, 0.3);
+  --accent-ring: rgba(44, 48, 57, 0.72);
   --overlay-accent: #f2f3f7;
   --overlay-soft: rgba(242, 243, 247, 0.18);
 
@@ -111,8 +114,11 @@
   --text-muted: #6d7590;
 
   --status-live: #3ac48c;
+  --status-live-text: #3ac48c;
   --status-warn: #e3a148;
+  --status-warn-text: #e3a148;
   --status-danger: #e56b75;
+  --status-danger-text: #e56b75;
 
   --shadow-window: 0 22px 50px -12px rgba(0, 0, 0, 0.64);
   --shadow-dock: 0 12px 28px -8px rgba(0, 0, 0, 0.52);
@@ -125,7 +131,7 @@
   --accent-soft: rgba(241, 242, 246, 0.13);
   --accent-soft-strong: rgba(241, 242, 246, 0.21);
   --accent-border: rgba(241, 242, 246, 0.3);
-  --accent-ring: rgba(241, 242, 246, 0.42);
+  --accent-ring: rgba(241, 242, 246, 0.72);
   --overlay-accent: #f2f3f7;
   --overlay-soft: rgba(242, 243, 247, 0.18);
 
@@ -200,7 +206,7 @@ ruby {
 rt {
   font-size: 0.56em;
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   letter-spacing: 0.02em;
   user-select: none;
 }

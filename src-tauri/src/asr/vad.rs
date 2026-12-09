@@ -65,6 +65,9 @@ pub struct VadSegmenter {
     utterance_id: String,
     utterance_start_ms: i64,
     speech_buffer: Vec<f32>,
+    /// Per-frame speech flag (1 entry per 512-sample frame in `speech_buffer`, excluding pre-speech
+    /// or overlap context frames) so forced splits only count genuinely new speech after `emit_end`.
+    frame_is_speech: Vec<bool>,
     speech_frames: u32,
     silence_frames: u32,
     frames_since_partial: u32,
@@ -85,6 +88,7 @@ impl VadSegmenter {
             utterance_id: String::new(),
             utterance_start_ms: 0,
             speech_buffer: Vec::with_capacity(VAD_SAMPLE_RATE as usize * 16),
+            frame_is_speech: Vec::with_capacity(512),
             speech_frames: 0,
             silence_frames: 0,
             frames_since_partial: 0,
@@ -133,10 +137,15 @@ impl VadSegmenter {
 
             let mut frame_copy = [0.0_f32; VAD_FRAME_SAMPLES];
             frame_copy.copy_from_slice(frame);
-            if let Some(ev) = self.process_frame(&frame_copy, frame_ts_ms)? {
-                events.push(ev);
-            }
             consumed += VAD_FRAME_SAMPLES;
+            match self.process_frame(&frame_copy, frame_ts_ms) {
+                Ok(Some(ev)) => events.push(ev),
+                Ok(None) => {}
+                Err(err) => {
+                    self.pending_input.drain(..consumed);
+                    return Err(err);
+                }
+            }
         }
 
         if consumed > 0 {
@@ -150,9 +159,22 @@ impl VadSegmenter {
     /// at the end of an offline audio clip).
     pub fn flush(&mut self) -> Option<VadSegmentEvent> {
         if !self.speaking {
+            self.pending_input.clear();
+            self.vad.reset();
             return None;
         }
-        self.finalize_current(false)
+        if !self.pending_input.is_empty() {
+            for &s in &self.pending_input {
+                let abs = s.abs();
+                if abs > self.speech_peak {
+                    self.speech_peak = abs;
+                }
+            }
+            self.speech_buffer.append(&mut self.pending_input);
+        }
+        let ev = self.finalize_current(false);
+        self.vad.reset();
+        ev
     }
 
     fn process_frame(
@@ -193,6 +215,10 @@ impl VadSegmenter {
                 self.speech_buffer.clear();
                 self.speech_buffer.extend(self.pre_speech.iter().copied());
                 self.speech_buffer.extend_from_slice(frame);
+                let pre_frames = self.pre_speech.len() / VAD_FRAME_SAMPLES;
+                self.frame_is_speech.clear();
+                self.frame_is_speech.resize(pre_frames, false);
+                self.frame_is_speech.push(true);
                 self.speech_frames = 1;
                 self.silence_frames = 0;
                 self.frames_since_partial = 0;
@@ -209,7 +235,9 @@ impl VadSegmenter {
             self.speech_peak = frame_peak;
         }
 
-        if prob >= end_threshold {
+        let is_speech_frame = prob >= end_threshold;
+        self.frame_is_speech.push(is_speech_frame);
+        if is_speech_frame {
             self.speech_frames += 1;
             self.silence_frames = 0;
         } else {
@@ -310,29 +338,59 @@ impl VadSegmenter {
         let valley_idx = find_low_energy_split_index(&self.speech_buffer, lookback);
         let emit_end = (valley_idx + emit_tail).min(total_len);
         let carry_start = emit_end.saturating_sub(overlap);
+        let unemitted_len = total_len.saturating_sub(emit_end);
 
         let emitted = self.speech_buffer[..emit_end].to_vec();
         let carryover = self.speech_buffer[carry_start..].to_vec();
 
         let utterance_id = std::mem::take(&mut self.utterance_id);
         let timestamp_ms = self.utterance_start_ms;
+        let prev_silence_frames = self.silence_frames;
+        let prev_flags = std::mem::take(&mut self.frame_is_speech);
 
         // Keep pre_speech seeded with the trailing context rather than wiping it.
         self.seed_pre_speech_from_tail(&carryover);
 
-        if still_speaking && !carryover.is_empty() {
+        // Always keep the segment active if there are unemitted samples past `emit_end` OR the
+        // speaker is still active, so a single boundary dip below `end_threshold` never drops
+        // up to ~1s of real speech between two Finals.
+        if (still_speaking || unemitted_len > 0) && !carryover.is_empty() {
             let carry_ms = ((carryover.len() as i64) * 1000) / VAD_SAMPLE_RATE as i64;
-            let carry_peak = carryover
+            let overlap_len = emit_end.saturating_sub(carry_start);
+            let overlap_frames = overlap_len / VAD_FRAME_SAMPLES;
+            let emit_end_frame = emit_end / VAD_FRAME_SAMPLES;
+            let total_frames = total_len / VAD_FRAME_SAMPLES;
+            let unemitted_frames = total_frames.saturating_sub(emit_end_frame);
+
+            let mut next_flags = vec![false; overlap_frames];
+            let new_speech_frames = if prev_flags.len() >= total_frames {
+                let tail_flags = &prev_flags[emit_end_frame..total_frames];
+                next_flags.extend_from_slice(tail_flags);
+                tail_flags.iter().filter(|&&f| f).count() as u32
+            } else {
+                next_flags.resize(overlap_frames + unemitted_frames, unemitted_frames > 0);
+                unemitted_frames as u32
+            };
+
+            let new_tail_peak = self.speech_buffer[emit_end..]
                 .iter()
                 .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+
             self.speaking = true;
             self.utterance_id = Uuid::new_v4().to_string();
             self.utterance_start_ms = frame_ts_ms + (VAD_FRAME_MS as i64) - carry_ms;
             self.speech_buffer = carryover;
-            self.speech_frames = (self.speech_buffer.len() / VAD_FRAME_SAMPLES).max(1) as u32;
-            self.silence_frames = 0;
+            self.frame_is_speech = next_flags;
+            // Only count speech frames strictly AFTER `emit_end` so carried overlap alone
+            // cannot trigger a duplicate Final when silence follows immediately.
+            self.speech_frames = new_speech_frames;
+            self.silence_frames = if still_speaking {
+                0
+            } else {
+                prev_silence_frames.min(unemitted_frames.max(1) as u32).max(1)
+            };
             self.frames_since_partial = 0;
-            self.speech_peak = carry_peak;
+            self.speech_peak = new_tail_peak;
         } else {
             self.clear_active_utterance();
         }
@@ -362,6 +420,7 @@ impl VadSegmenter {
         self.utterance_id.clear();
         self.utterance_start_ms = 0;
         self.speech_buffer.clear();
+        self.frame_is_speech.clear();
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.frames_since_partial = 0;

@@ -188,6 +188,16 @@ impl AudioResampler {
         self.input_rate
     }
 
+    /// Clears buffered samples and filter state (used on WASAPI discontinuity boundaries so
+    /// pre-gap and post-gap audio are never blended into the same output chunk).
+    pub fn reset(&mut self) {
+        if let Some(sinc) = self.sinc.as_mut() {
+            sinc.reset();
+        }
+        self.pending_in.clear();
+        self.pending_out.clear();
+    }
+
     /// Pushes mono `f32` samples at `input_rate` and invokes `on_chunk` for every complete
     /// 512-sample (32ms) block at `16kHz / mono / f32`.
     pub fn push_mono<F>(&mut self, samples: &[f32], mut on_chunk: F) -> AppResult<()>

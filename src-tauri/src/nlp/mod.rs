@@ -1,6 +1,6 @@
 pub mod align;
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use lindera::dictionary::{load_dictionary_from_kind, DictionaryKind};
 use lindera::mode::Mode;
@@ -65,6 +65,7 @@ pub struct JapaneseAnalyzer {
 }
 
 static GLOBAL_ANALYZER: OnceLock<JapaneseAnalyzer> = OnceLock::new();
+static GLOBAL_ANALYZER_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 impl JapaneseAnalyzer {
     /// Initializes a new analyzer backed by Lindera's embedded IPADIC dictionary.
@@ -119,6 +120,12 @@ impl JapaneseAnalyzer {
 
 /// Returns the process-wide singleton `JapaneseAnalyzer` (initialized once).
 pub fn global_analyzer() -> AppResult<&'static JapaneseAnalyzer> {
+    if let Some(analyzer) = GLOBAL_ANALYZER.get() {
+        return Ok(analyzer);
+    }
+    let _init_guard = GLOBAL_ANALYZER_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(analyzer) = GLOBAL_ANALYZER.get() {
         return Ok(analyzer);
     }
@@ -300,19 +307,16 @@ fn is_lookup_able(m: &RawMorpheme) -> bool {
 
 #[inline]
 fn is_non_lookup_char(c: char) -> bool {
-    c.is_whitespace()
+    if matches!(c, '\u{3005}' | '\u{3006}' | '\u{3007}') {
+        return false;
+    }
+    !c.is_alphanumeric()
         || c.is_ascii_digit()
-        || c.is_ascii_punctuation()
         || ('０'..='９').contains(&c)
-        || ('\u{3000}'..='\u{303F}').contains(&c) && !matches!(c, '\u{3005}' | '\u{3006}' | '\u{3007}')
-        || ('\u{FF01}'..='\u{FF0F}').contains(&c)
-        || ('\u{FF1A}'..='\u{FF20}').contains(&c)
-        || ('\u{FF3B}'..='\u{FF40}').contains(&c)
-        || ('\u{FF5B}'..='\u{FF65}').contains(&c)
-        || matches!(
-            c,
-            '…' | '‥' | '―' | '─' | '～' | '♪' | '♫' | '★' | '☆' | '♡' | '♥' | '・'
-        )
+        || ('\u{2150}'..='\u{218F}').contains(&c)
+        || ('\u{2460}'..='\u{24FF}').contains(&c)
+        || ('\u{2070}'..='\u{209F}').contains(&c)
+        || matches!(c, '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{30FC}' | '\u{FF70}')
 }
 
 #[cfg(test)]
@@ -412,6 +416,23 @@ mod tests {
         assert_eq!(
             align_ruby("奇っ怪", "きかい"),
             vec![seg("奇っ怪", Some("きかい"))]
+        );
+        // Ambiguous infix kana must not produce wrong partial split like 物(も)・の・怪(のけ)
+        assert_eq!(
+            align_ruby("物の怪", "もののけ"),
+            vec![seg("物の怪", Some("もののけ"))]
+        );
+        assert_eq!(
+            align_ruby("お物の怪", "おもののけ"),
+            vec![seg("お", None), seg("物の怪", Some("もののけ"))]
+        );
+        // Half-width katakana and katakana iteration marks
+        assert_eq!(katakana_to_hiragana("ｺｰﾋｰｶﾞｽﾊﾟﾝｳﾞｧ"), "こーひーがすぱんゔぁ");
+        assert_eq!(katakana_to_hiragana("ヽヾ"), "ゝゞ");
+        assert!(is_all_kana("ｺｰﾋｰ"));
+        assert_eq!(
+            align_ruby("食ﾍﾞﾙ", "たべる"),
+            vec![seg("食", Some("た")), seg("ﾍﾞﾙ", None)]
         );
     }
 
@@ -642,6 +663,29 @@ mod tests {
                 }
             }
         }
+
+        // Unicode emoji, arrows, general punctuation, and enclosed digits must be non-lookupable,
+        // while kanji numerals (三/百/万) remain lookupable for Japanese learners.
+        let sym_tokens = analyze_japanese("🙂✨—※→○●①Ⅱ三百万円ｺｰﾋｰ").unwrap();
+        assert_fidelity("🙂✨—※→○●①Ⅱ三百万円ｺｰﾋｰ", &sym_tokens);
+        for tok in &sym_tokens {
+            if ["🙂", "✨", "—", "※", "→", "○", "●", "①", "Ⅱ"]
+                .iter()
+                .any(|s| tok.surface.contains(s))
+            {
+                assert!(
+                    !tok.lookup_able,
+                    "symbol token {:?} (pos={}) should not be lookup_able",
+                    tok.surface, tok.pos
+                );
+            }
+        }
+        assert!(sym_tokens.iter().any(|t| t.surface == "三" && t.lookup_able));
+        assert!(sym_tokens.iter().any(|t| t.surface == "百" && t.lookup_able));
+        assert!(sym_tokens.iter().any(|t| t.surface == "万" && t.lookup_able));
+        assert!(sym_tokens
+            .iter()
+            .any(|t| t.surface == "ｺｰﾋｰ" && t.reading == "こーひー" && t.lookup_able));
     }
 
     #[test]

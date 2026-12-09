@@ -1,9 +1,10 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { WordLookupSavePayload } from "@/components";
-import { Toast, broadcastThemePreview, useThemeSync } from "@/design-system";
+import { Button, Toast, broadcastThemePreview, useThemeSync } from "@/design-system";
 import {
   type AppConfig,
   type LlmProviderEndpoint,
+  type ScenePreset,
   type ThemeMode,
   ipc,
   parseAppError,
@@ -51,6 +52,8 @@ export function MainApp({
   const {
     health,
     config,
+    configLoaded,
+    bootstrapError,
     overlayVisible,
     overlayLocked,
     profiles,
@@ -59,11 +62,18 @@ export function MainApp({
     statusMessage,
     errorMessage,
     bootstrap,
+    applyRemoteConfig,
+    applyRemoteOverlayVisible,
+    applyRemoteOverlayLocked,
     refreshProfiles,
     selectProfile,
     setOverlayVisible,
     setOverlayLocked,
     saveConfig,
+    setThemeAtomic,
+    patchOverlayAtomic,
+    upsertScenePresetAtomic,
+    deleteScenePresetAtomic,
     setNotice,
   } = useAppStore();
 
@@ -77,6 +87,8 @@ export function MainApp({
     undefined,
   );
 
+  const tauriMode = isTauriRuntime();
+  const canWriteConfig = !tauriMode || configLoaded;
   const effectiveConfig = config ?? localConfig;
   const effectiveDueReviewCount = dueReviewCount ?? fetchedDueCount;
 
@@ -92,13 +104,13 @@ export function MainApp({
     }
   }, [dueReviewCount]);
 
-  const handleRemoteConfig = useCallback((next: AppConfig) => {
-    setLocalConfig(next);
-    useAppStore.setState({
-      config: next,
-      overlayLocked: next.overlay.click_through_locked,
-    });
-  }, []);
+  const handleRemoteConfig = useCallback(
+    (next: AppConfig) => {
+      setLocalConfig(next);
+      applyRemoteConfig(next);
+    },
+    [applyRemoteConfig],
+  );
 
   const { resolvedMode } = useThemeSync(
     {
@@ -108,7 +120,7 @@ export function MainApp({
     handleRemoteConfig,
   );
 
-  // Sync store config into local fallback state & trigger first-run onboarding once config loads.
+  // Sync store config into local fallback state & trigger first-run onboarding once real config loads.
   useEffect(() => {
     if (config) {
       setLocalConfig(config);
@@ -121,7 +133,7 @@ export function MainApp({
     }
   }, [config]);
 
-  // Initial bootstrap and Tauri overlay state listeners.
+  // Initial bootstrap and Tauri overlay state listeners (disposed-guarded against mount races).
   useEffect(() => {
     void bootstrap();
     void refreshDueReviewCount();
@@ -129,27 +141,52 @@ export function MainApp({
       return;
     }
 
+    let disposed = false;
+
     const unlistenVis = ipc
       .onOverlayVisibility((visible) => {
-        useAppStore.setState({ overlayVisible: visible });
+        if (!disposed) {
+          applyRemoteOverlayVisible(visible);
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
       })
       .catch(() => () => {});
 
     const unlistenLock = ipc
       .onOverlayLockState((event) => {
-        useAppStore.setState({ overlayLocked: event.locked });
+        if (disposed) return;
+        applyRemoteOverlayLocked(event.locked);
         setLocalConfig((prev) => ({
           ...prev,
           overlay: { ...prev.overlay, click_through_locked: event.locked },
         }));
       })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
       .catch(() => () => {});
 
     return () => {
+      disposed = true;
       void unlistenVis.then((fn) => fn());
       void unlistenLock.then((fn) => fn());
     };
-  }, [bootstrap, refreshDueReviewCount]);
+  }, [
+    applyRemoteOverlayLocked,
+    applyRemoteOverlayVisible,
+    bootstrap,
+    refreshDueReviewCount,
+  ]);
 
   // Refresh due-review count when returning to Live or Review tabs.
   useEffect(() => {
@@ -168,46 +205,189 @@ export function MainApp({
     return () => window.clearTimeout(timer);
   }, [errorMessage, setNotice, statusMessage]);
 
+  const ensureConfigWritable = useCallback(() => {
+    if (isTauriRuntime() && !useAppStore.getState().configLoaded) {
+      const errMsg = "配置尚未加载完成，已拦截写入以保护磁盘配置；请稍候或点击重试加载。";
+      setNotice(null, errMsg);
+      throw new Error(errMsg);
+    }
+  }, [setNotice]);
+
   const persistConfig = useCallback(
     async (next: AppConfig) => {
+      ensureConfigWritable();
+      const prev = useAppStore.getState().config ?? localConfig;
       setLocalConfig(next);
       broadcastThemePreview({
         theme: next.theme,
         appearance: next.appearance,
       });
       if (isTauriRuntime()) {
-        await saveConfig(next);
+        try {
+          const saved = await saveConfig(next);
+          setLocalConfig(saved);
+        } catch (err) {
+          // Roll back optimistic local preview on persistence failure and propagate error.
+          setLocalConfig(prev);
+          broadcastThemePreview({
+            theme: prev.theme,
+            appearance: prev.appearance,
+          });
+          throw err;
+        }
       } else {
         useAppStore.setState({ config: next });
       }
     },
-    [saveConfig],
+    [ensureConfigWritable, localConfig, saveConfig],
+  );
+
+  const handleUpsertScenePreset = useCallback(
+    async (preset: ScenePreset, activate: boolean): Promise<AppConfig> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const saved = await upsertScenePresetAtomic(preset, activate);
+        setLocalConfig(saved);
+        return saved;
+      }
+      const base = useAppStore.getState().config ?? localConfig;
+      const exists = base.scene_presets.some((p) => p.id === preset.id);
+      const nextPresets = exists
+        ? base.scene_presets.map((p) => (p.id === preset.id ? preset : p))
+        : [...base.scene_presets, preset];
+      const shouldActivate = activate || base.active_scene_preset_id === preset.id;
+      const next: AppConfig = {
+        ...base,
+        scene_presets: nextPresets,
+        active_scene_preset_id: shouldActivate
+          ? preset.id
+          : base.active_scene_preset_id,
+        translation: shouldActivate
+          ? { ...base.translation, enabled: preset.translation_enabled }
+          : base.translation,
+        overlay: shouldActivate
+          ? {
+              ...base.overlay,
+              display_mode: preset.display_mode,
+              show_furigana: preset.show_furigana,
+              opacity: preset.overlay_opacity,
+              max_lines: preset.overlay_max_lines,
+              font_size: preset.overlay_font_size,
+            }
+          : base.overlay,
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [ensureConfigWritable, localConfig, upsertScenePresetAtomic],
+  );
+
+  const handleDeleteScenePreset = useCallback(
+    async (id: string): Promise<AppConfig> => {
+      ensureConfigWritable();
+      if (isTauriRuntime()) {
+        const saved = await deleteScenePresetAtomic(id);
+        setLocalConfig(saved);
+        return saved;
+      }
+      const base = useAppStore.getState().config ?? localConfig;
+      const remaining = base.scene_presets.filter((p) => p.id !== id);
+      const fallback =
+        remaining.find((p) => p.id === "idol_live") ?? remaining[0];
+      if (!fallback) {
+        throw new Error("至少需保留一个场景预设");
+      }
+      const wasActive = base.active_scene_preset_id === id;
+      const next: AppConfig = {
+        ...base,
+        scene_presets: remaining,
+        active_scene_preset_id: wasActive
+          ? fallback.id
+          : base.active_scene_preset_id,
+        translation: wasActive
+          ? { ...base.translation, enabled: fallback.translation_enabled }
+          : base.translation,
+        overlay: wasActive
+          ? {
+              ...base.overlay,
+              display_mode: fallback.display_mode,
+              show_furigana: fallback.show_furigana,
+              opacity: fallback.overlay_opacity,
+              max_lines: fallback.overlay_max_lines,
+              font_size: fallback.overlay_font_size,
+            }
+          : base.overlay,
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+      return next;
+    },
+    [deleteScenePresetAtomic, ensureConfigWritable, localConfig],
   );
 
   const runtime = useWorkbenchRuntime({
     config: effectiveConfig,
+    configLoaded: canWriteConfig,
     persistConfig,
+    upsertScenePreset: handleUpsertScenePreset,
     refreshGlossaryProfiles: refreshProfiles,
     setOverlayLocked,
     onNotice: setNotice,
   });
 
   const handleCycleTheme = useCallback(() => {
-    const idx = THEME_CYCLE_ORDER.indexOf(effectiveConfig.theme);
+    if (!canWriteConfig) {
+      setNotice(null, "配置尚未加载完成，请稍候再切换主题");
+      return;
+    }
+    const base = useAppStore.getState().config ?? localConfig;
+    const idx = THEME_CYCLE_ORDER.indexOf(base.theme);
     const nextTheme =
       THEME_CYCLE_ORDER[(idx + 1) % THEME_CYCLE_ORDER.length] ?? "system";
-    void persistConfig({ ...effectiveConfig, theme: nextTheme });
-  }, [effectiveConfig, persistConfig]);
+    broadcastThemePreview({
+      theme: nextTheme,
+      appearance: base.appearance,
+    });
+    if (isTauriRuntime()) {
+      void setThemeAtomic(nextTheme)
+        .then((saved) => setLocalConfig(saved))
+        .catch(() => {
+          const rollback = useAppStore.getState().config ?? base;
+          broadcastThemePreview({
+            theme: rollback.theme,
+            appearance: rollback.appearance,
+          });
+        });
+    } else {
+      const next = { ...base, theme: nextTheme };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+    }
+  }, [canWriteConfig, localConfig, setNotice, setThemeAtomic]);
 
   const handleToggleFurigana = useCallback(() => {
-    void persistConfig({
-      ...effectiveConfig,
-      overlay: {
-        ...effectiveConfig.overlay,
-        show_furigana: !effectiveConfig.overlay.show_furigana,
-      },
-    });
-  }, [effectiveConfig, persistConfig]);
+    if (!canWriteConfig) {
+      setNotice(null, "配置尚未加载完成，请稍候再切换假名显示");
+      return;
+    }
+    const base = useAppStore.getState().config ?? localConfig;
+    const nextFurigana = !base.overlay.show_furigana;
+    if (isTauriRuntime()) {
+      void patchOverlayAtomic({ show_furigana: nextFurigana })
+        .then((saved) => setLocalConfig(saved))
+        .catch(() => {
+          // Error already surfaced via store notice.
+        });
+    } else {
+      const next: AppConfig = {
+        ...base,
+        overlay: { ...base.overlay, show_furigana: nextFurigana },
+      };
+      setLocalConfig(next);
+      useAppStore.setState({ config: next });
+    }
+  }, [canWriteConfig, localConfig, patchOverlayAtomic, setNotice]);
 
   const handleToggleOverlayVisible = useCallback(() => {
     if (!isTauriRuntime()) {
@@ -250,7 +430,7 @@ export function MainApp({
         return true;
       } catch (err) {
         setNotice(null, `收藏生词失败：${parseAppError(err).message}`);
-        return false;
+        throw err;
       }
     },
     [refreshDueReviewCount, setNotice],
@@ -297,10 +477,29 @@ export function MainApp({
 
   return (
     <>
+      {tauriMode && !configLoaded && bootstrapError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-bg)] px-4 py-2 text-xs text-[var(--status-danger-text)]"
+        >
+          <span className="truncate">
+            配置加载失败（已暂停配置写入以保护原配置文件）：{bootstrapError}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void bootstrap()}
+          >
+            重试加载
+          </Button>
+        </div>
+      )}
+
       <AppShell
         activeTab={activeTab}
         onTabChange={setActiveTab}
         config={effectiveConfig}
+        configReady={canWriteConfig}
         resolvedThemeMode={resolvedMode}
         onCycleTheme={handleCycleTheme}
         onToggleFurigana={handleToggleFurigana}
@@ -322,6 +521,9 @@ export function MainApp({
             onToggleFurigana={handleToggleFurigana}
             onNavigatePresets={() => setActiveTab("presets")}
             onNavigateSettings={() => openSettingsSection("appearance")}
+            onNavigateDictionarySettings={() =>
+              openSettingsSection("dictionaries")
+            }
             onSaveVocab={onSaveVocab ?? handleDefaultSaveVocab}
             isSavedVocab={isSavedVocab}
           />
@@ -333,6 +535,8 @@ export function MainApp({
             selectedProfileId={selectedProfileId}
             entries={entries}
             onSaveConfig={persistConfig}
+            onUpsertScenePreset={handleUpsertScenePreset}
+            onDeleteScenePreset={handleDeleteScenePreset}
             onApplyPreset={runtime.applyScenePreset}
             onSelectProfile={selectProfile}
             onRefreshProfiles={refreshProfiles}

@@ -152,4 +152,8 @@ impl DictionaryService {
     pub fn cancel_all_ai_explains(&self) {
         self.explain.cancel_all();
     }
+
+    pub fn shutdown(&self) {
+        self.explain.shutdown();
+    }
 }

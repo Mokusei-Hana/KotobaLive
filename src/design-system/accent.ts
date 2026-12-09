@@ -53,6 +53,11 @@ export const SURFACE_BG_BY_MODE: Record<ResolvedThemeMode, string> = {
   dark: "#161924",
 };
 
+const SUBTLE_BG_BY_MODE: Record<ResolvedThemeMode, string> = {
+  light: "#EDF0F8",
+  dark: "#1F2332",
+};
+
 interface Rgb {
   r: number;
   g: number;
@@ -208,6 +213,44 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${alpha})`;
 }
 
+function blendOverHex(fgHex: string, alpha: number, bgHex: string): string {
+  const fg = hexToRgb(fgHex);
+  const bg = hexToRgb(bgHex);
+  const a = clamp(alpha, 0, 1);
+  return rgbToHex({
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+  });
+}
+
+function minContrastRatio(fgHex: string, bgHexes: readonly string[]): number {
+  let minRatio = Infinity;
+  for (const bg of bgHexes) {
+    const r = contrastRatio(fgHex, bg);
+    if (r < minRatio) minRatio = r;
+  }
+  return minRatio;
+}
+
+function solveRingColor(
+  baseHex: string,
+  bgHexes: readonly string[],
+  minRatio = 3.2,
+): string {
+  for (let alpha = 0.68; alpha <= 1.001; alpha += 0.04) {
+    const a = Math.min(1, Number(alpha.toFixed(2)));
+    const worst = bgHexes.reduce(
+      (min, bg) => Math.min(min, contrastRatio(blendOverHex(baseHex, a, bg), bg)),
+      Infinity,
+    );
+    if (worst >= minRatio) {
+      return a >= 1 ? baseHex : hexToRgba(baseHex, a);
+    }
+  }
+  return baseHex;
+}
+
 function solveLightnessForContrast(params: {
   H: number;
   C: number;
@@ -230,6 +273,45 @@ function solveLightnessForContrast(params: {
   return { L, hex, ratio };
 }
 
+function solveTextAgainstCompositeSurfaces(params: {
+  H: number;
+  C: number;
+  startL: number;
+  surfaceBgHex: string;
+  subtleBgHex: string;
+  softAlpha: number;
+  softStrongAlpha: number;
+  fixedTintHex?: string;
+  minRatio: number;
+  direction: 1 | -1;
+}): { L: number; hex: string; ratio: number } {
+  const evalRatio = (candidateHex: string) => {
+    const tint = params.fixedTintHex ?? candidateHex;
+    const backgrounds = [
+      params.surfaceBgHex,
+      params.subtleBgHex,
+      blendOverHex(tint, params.softAlpha, params.surfaceBgHex),
+      blendOverHex(tint, params.softAlpha, params.subtleBgHex),
+      blendOverHex(tint, params.softStrongAlpha, params.surfaceBgHex),
+      blendOverHex(tint, params.softStrongAlpha, params.subtleBgHex),
+    ];
+    return minContrastRatio(candidateHex, backgrounds);
+  };
+
+  let L = clamp(params.startL, 0.14, 0.94);
+  let hex = oklchToHex(L, params.C, params.H);
+  let ratio = evalRatio(hex);
+  if (ratio >= params.minRatio) return { L, hex, ratio };
+
+  for (let step = 0; step < 55; step += 1) {
+    L = clamp(L + params.direction * 0.016, 0.08, 0.97);
+    hex = oklchToHex(L, params.C, params.H);
+    ratio = evalRatio(hex);
+    if (ratio >= params.minRatio) return { L, hex, ratio };
+  }
+  return { L, hex, ratio };
+}
+
 export function deriveAccentPalette(options: {
   presetId: string;
   customHex: string;
@@ -239,6 +321,8 @@ export function deriveAccentPalette(options: {
   const { presetId, customHex, mode } = options;
   const isDark = mode === "dark";
   const surfaceBgHex = options.surfaceBgHex ?? SURFACE_BG_BY_MODE[mode];
+  const subtleBgHex = SUBTLE_BG_BY_MODE[mode];
+  const focusBgHexes = [surfaceBgHex, subtleBgHex];
 
   const preset = OSHI_PRESETS.find((p) => p.id === presetId);
   const seedHex =
@@ -253,25 +337,40 @@ export function deriveAccentPalette(options: {
   const isSumiLike =
     presetId === "sumi" ||
     (presetId === "custom" && seedOklch.L < 0.45 && seedOklch.C < 0.025);
+  const isNeutralCustom =
+    presetId === "custom" &&
+    seedOklch.C < 0.025 &&
+    !isShiroLike &&
+    !isSumiLike;
 
   if (isShiroLike) {
     if (isDark) {
       const solid = "#F1F2F6";
       const onSolid = "#14161B";
       const text = "#F3F4F8";
+      const softAlpha = 0.13;
+      const softStrongAlpha = 0.21;
+      const textContrast = minContrastRatio(text, [
+        surfaceBgHex,
+        subtleBgHex,
+        blendOverHex(solid, softAlpha, surfaceBgHex),
+        blendOverHex(solid, softAlpha, subtleBgHex),
+        blendOverHex(solid, softStrongAlpha, surfaceBgHex),
+        blendOverHex(solid, softStrongAlpha, subtleBgHex),
+      ]);
       return {
         solid,
         hover: "#FFFFFF",
         onSolid,
         text,
-        soft: "rgba(241, 242, 246, 0.13)",
-        softStrong: "rgba(241, 242, 246, 0.21)",
+        soft: hexToRgba(solid, softAlpha),
+        softStrong: hexToRgba(solid, softStrongAlpha),
         border: "rgba(241, 242, 246, 0.30)",
-        ring: "rgba(241, 242, 246, 0.42)",
+        ring: solveRingColor(solid, focusBgHexes),
         overlayAccent: "#F2F3F7",
         overlaySoft: "rgba(242, 243, 247, 0.18)",
         solidContrast: contrastRatio(solid, onSolid),
-        textContrast: contrastRatio(text, surfaceBgHex),
+        textContrast,
         guardrailNote: "深色珠白实底 · 深墨文字",
         seedHex,
       };
@@ -280,19 +379,29 @@ export function deriveAccentPalette(options: {
     const solid = "#2C3039";
     const onSolid = "#FFFFFF";
     const text = "#252932";
+    const softAlpha = 0.075;
+    const softStrongAlpha = 0.13;
+    const textContrast = minContrastRatio(text, [
+      surfaceBgHex,
+      subtleBgHex,
+      blendOverHex(solid, softAlpha, surfaceBgHex),
+      blendOverHex(solid, softAlpha, subtleBgHex),
+      blendOverHex(solid, softStrongAlpha, surfaceBgHex),
+      blendOverHex(solid, softStrongAlpha, subtleBgHex),
+    ]);
     return {
       solid,
       hover: "#1F232B",
       onSolid,
       text,
-      soft: "rgba(44, 48, 57, 0.075)",
-      softStrong: "rgba(44, 48, 57, 0.13)",
+      soft: hexToRgba(solid, softAlpha),
+      softStrong: hexToRgba(solid, softStrongAlpha),
       border: "rgba(44, 48, 57, 0.24)",
-      ring: "rgba(44, 48, 57, 0.30)",
+      ring: solveRingColor(solid, focusBgHexes),
       overlayAccent: "#F2F3F7",
       overlaySoft: "rgba(242, 243, 247, 0.18)",
       solidContrast: contrastRatio(solid, onSolid),
-      textContrast: contrastRatio(text, surfaceBgHex),
+      textContrast,
       guardrailNote: "浅色银墨映射 · 防白底失焦",
       seedHex,
     };
@@ -303,19 +412,29 @@ export function deriveAccentPalette(options: {
       const solid = "#C8CDD8";
       const onSolid = "#14161B";
       const text = "#D6DBE6";
+      const softAlpha = 0.14;
+      const softStrongAlpha = 0.22;
+      const textContrast = minContrastRatio(text, [
+        surfaceBgHex,
+        subtleBgHex,
+        blendOverHex(solid, softAlpha, surfaceBgHex),
+        blendOverHex(solid, softAlpha, subtleBgHex),
+        blendOverHex(solid, softStrongAlpha, surfaceBgHex),
+        blendOverHex(solid, softStrongAlpha, subtleBgHex),
+      ]);
       return {
         solid,
         hover: "#DCE0EA",
         onSolid,
         text,
-        soft: "rgba(200, 205, 216, 0.14)",
-        softStrong: "rgba(200, 205, 216, 0.22)",
+        soft: hexToRgba(solid, softAlpha),
+        softStrong: hexToRgba(solid, softStrongAlpha),
         border: "rgba(200, 205, 216, 0.28)",
-        ring: "rgba(200, 205, 216, 0.36)",
+        ring: solveRingColor(solid, focusBgHexes),
         overlayAccent: "#D6DBE6",
         overlaySoft: "rgba(214, 219, 230, 0.18)",
         solidContrast: contrastRatio(solid, onSolid),
-        textContrast: contrastRatio(text, surfaceBgHex),
+        textContrast,
         guardrailNote: "深色银墨提亮 · WCAG AA+",
         seedHex,
       };
@@ -324,37 +443,55 @@ export function deriveAccentPalette(options: {
     const solid = "#373C47";
     const onSolid = "#FFFFFF";
     const text = "#2E333D";
+    const softAlpha = 0.085;
+    const softStrongAlpha = 0.15;
+    const textContrast = minContrastRatio(text, [
+      surfaceBgHex,
+      subtleBgHex,
+      blendOverHex(solid, softAlpha, surfaceBgHex),
+      blendOverHex(solid, softAlpha, subtleBgHex),
+      blendOverHex(solid, softStrongAlpha, surfaceBgHex),
+      blendOverHex(solid, softStrongAlpha, subtleBgHex),
+    ]);
     return {
       solid,
       hover: "#262A33",
       onSolid,
       text,
-      soft: "rgba(55, 60, 71, 0.085)",
-      softStrong: "rgba(55, 60, 71, 0.15)",
+      soft: hexToRgba(solid, softAlpha),
+      softStrong: hexToRgba(solid, softStrongAlpha),
       border: "rgba(55, 60, 71, 0.24)",
-      ring: "rgba(55, 60, 71, 0.32)",
+      ring: solveRingColor(solid, focusBgHexes),
       overlayAccent: "#D6DBE6",
       overlaySoft: "rgba(214, 219, 230, 0.18)",
       solidContrast: contrastRatio(solid, onSolid),
-      textContrast: contrastRatio(text, surfaceBgHex),
+      textContrast,
       guardrailNote: "浅色素墨实底 · WCAG AA+",
       seedHex,
     };
   }
 
-  const H = seedOklch.H;
-  const isWarmYellow = H >= 64 && H <= 116;
+  const H = isNeutralCustom ? 255 : seedOklch.H;
+  const isWarmYellow = !isNeutralCustom && H >= 64 && H <= 116;
   const darkInk = "#161512";
   const pureWhite = "#FFFFFF";
+  const softAlpha = isDark ? 0.15 : 0.1;
+  const softStrongAlpha = isDark ? 0.24 : 0.17;
+  const borderAlpha = isDark ? 0.34 : 0.28;
 
   let solid: string;
   let hover: string;
   let onSolid: string;
   let text: string;
-  let guardrailNote = "OKLCH 自动平衡 · WCAG AA";
+  let textContrast: number;
+  let guardrailNote = isNeutralCustom
+    ? "中性灰无彩色护栏 · WCAG AA"
+    : "OKLCH 自动平衡 · WCAG AA";
 
   if (isDark) {
-    const solidC = clamp(seedOklch.C, 0.06, 0.155);
+    const solidC = isNeutralCustom
+      ? Math.min(seedOklch.C, 0.01)
+      : clamp(seedOklch.C, 0.06, 0.155);
     const startL = isWarmYellow
       ? clamp(seedOklch.L, 0.78, 0.85)
       : clamp(seedOklch.L, 0.72, 0.8);
@@ -374,17 +511,26 @@ export function deriveAccentPalette(options: {
     );
     onSolid = darkInk;
 
-    const solvedText = solveLightnessForContrast({
+    const solvedText = solveTextAgainstCompositeSurfaces({
       H,
-      C: clamp(seedOklch.C, 0.06, 0.145),
+      C: isNeutralCustom
+        ? Math.min(seedOklch.C, 0.01)
+        : clamp(seedOklch.C, 0.06, 0.145),
       startL: Math.max(solvedSolid.L, 0.76),
-      bgHex: surfaceBgHex,
-      minRatio: 5.2,
+      surfaceBgHex,
+      subtleBgHex,
+      softAlpha,
+      softStrongAlpha,
+      fixedTintHex: solid,
+      minRatio: 5.0,
       direction: 1,
     });
     text = solvedText.hex;
+    textContrast = solvedText.ratio;
   } else {
-    const solidC = clamp(seedOklch.C, 0.06, 0.165);
+    const solidC = isNeutralCustom
+      ? Math.min(seedOklch.C, 0.01)
+      : clamp(seedOklch.C, 0.06, 0.165);
     if (isWarmYellow && seedOklch.L >= 0.64) {
       const goldC = clamp(seedOklch.C, 0.1, 0.155);
       const solvedGold = solveLightnessForContrast({
@@ -413,44 +559,49 @@ export function deriveAccentPalette(options: {
       onSolid = pureWhite;
     }
 
-    const solvedText = solveLightnessForContrast({
+    const solvedText = solveTextAgainstCompositeSurfaces({
       H,
-      C: clamp(seedOklch.C, 0.06, isWarmYellow ? 0.13 : 0.155),
-      startL: isWarmYellow ? 0.52 : clamp(seedOklch.L - 0.06, 0.38, 0.52),
-      bgHex: surfaceBgHex,
-      minRatio: 4.8,
+      C: isNeutralCustom
+        ? Math.min(seedOklch.C, 0.01)
+        : clamp(seedOklch.C, 0.06, isWarmYellow ? 0.13 : 0.155),
+      startL: isWarmYellow ? 0.48 : clamp(seedOklch.L - 0.06, 0.36, 0.48),
+      surfaceBgHex,
+      subtleBgHex,
+      softAlpha,
+      softStrongAlpha,
+      minRatio: 4.65,
       direction: -1,
     });
     text = solvedText.hex;
+    textContrast = solvedText.ratio;
   }
 
   const overlaySolved = solveLightnessForContrast({
     H,
-    C: clamp(seedOklch.C, 0.06, 0.15),
+    C: isNeutralCustom
+      ? Math.min(seedOklch.C, 0.01)
+      : clamp(seedOklch.C, 0.06, 0.15),
     startL: 0.79,
     bgHex: "#12141B",
     minRatio: 6.2,
     direction: 1,
   });
 
-  const softAlpha = isDark ? 0.15 : 0.1;
-  const softStrongAlpha = isDark ? 0.24 : 0.17;
-  const borderAlpha = isDark ? 0.34 : 0.28;
-  const ringAlpha = isDark ? 0.42 : 0.32;
+  const tintBase = isDark ? solid : text;
 
   return {
     solid,
     hover,
     onSolid,
     text,
-    soft: hexToRgba(isDark ? solid : text, softAlpha),
-    softStrong: hexToRgba(isDark ? solid : text, softStrongAlpha),
-    border: hexToRgba(isDark ? solid : text, borderAlpha),
-    ring: hexToRgba(isDark ? solid : text, ringAlpha),
+    soft: hexToRgba(tintBase, softAlpha),
+    softStrong: hexToRgba(tintBase, softStrongAlpha),
+    border: hexToRgba(tintBase, borderAlpha),
+    ring: solveRingColor(tintBase, focusBgHexes),
     overlayAccent: overlaySolved.hex,
     overlaySoft: hexToRgba(overlaySolved.hex, 0.2),
     solidContrast: contrastRatio(solid, onSolid),
-    textContrast: contrastRatio(text, surfaceBgHex),
+    textContrast,
     guardrailNote,
     seedHex,
   };

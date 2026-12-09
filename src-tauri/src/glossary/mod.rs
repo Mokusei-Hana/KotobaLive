@@ -41,7 +41,7 @@ pub struct UpdateGlossaryProfileInput {
     pub id: String,
     pub name: String,
     #[serde(default)]
-    pub description: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +246,7 @@ impl GlossaryStore {
         &self,
         id: String,
         name: String,
-        description: String,
+        description: Option<String>,
     ) -> AppResult<GlossaryProfile> {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -257,10 +257,16 @@ impl GlossaryStore {
         let now = now_unix_ms();
 
         self.db.with_conn(|conn| {
-            let changed = conn.execute(
-                "UPDATE glossary_profiles SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
-                params![&name, description.trim(), now, &id],
-            )?;
+            let changed = match description {
+                Some(desc) => conn.execute(
+                    "UPDATE glossary_profiles SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![&name, desc.trim(), now, &id],
+                )?,
+                None => conn.execute(
+                    "UPDATE glossary_profiles SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![&name, now, &id],
+                )?,
+            };
             if changed == 0 {
                 return Err(AppError::NotFound(format!("glossary profile {id}")));
             }
@@ -544,35 +550,86 @@ impl GlossaryStore {
         Ok(format_entries_for_translation(&entries))
     }
 
+    fn load_profile_snapshot(
+        &self,
+        profile_id: &str,
+        enabled_only: bool,
+    ) -> AppResult<Option<(GlossaryProfile, Vec<GlossaryEntry>)>> {
+        self.db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let profile = tx
+                .query_row(
+                    "SELECT id, name, description, is_active, created_at, updated_at
+                     FROM glossary_profiles
+                     WHERE id = ?1",
+                    params![profile_id],
+                    |row| {
+                        Ok(GlossaryProfile {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            description: row.get(2)?,
+                            is_active: row.get::<_, i64>(3)? != 0,
+                            created_at: row.get(4)?,
+                            updated_at: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            let Some(profile) = profile else {
+                return Ok(None);
+            };
+
+            let sql = if enabled_only {
+                "SELECT id, profile_id, term, reading, translation, category, note, enabled
+                 FROM glossary_entries
+                 WHERE profile_id = ?1 AND enabled = 1
+                 ORDER BY created_at ASC, rowid ASC"
+            } else {
+                "SELECT id, profile_id, term, reading, translation, category, note, enabled
+                 FROM glossary_entries
+                 WHERE profile_id = ?1
+                 ORDER BY created_at ASC, rowid ASC"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map(params![profile_id], |row| {
+                Ok(GlossaryEntry {
+                    id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    term: row.get(2)?,
+                    reading: row.get(3)?,
+                    translation: row.get(4)?,
+                    category: row.get(5)?,
+                    note: row.get(6)?,
+                    enabled: row.get::<_, i64>(7)? != 0,
+                })
+            })?;
+            let mut entries = Vec::new();
+            for row in rows {
+                entries.push(row?);
+            }
+            drop(stmt);
+            tx.commit()?;
+            Ok(Some((profile, entries)))
+        })
+    }
+
     /// Formats enabled entries of a specific glossary profile for translation prompts.
     /// Returns `Ok(None)` if the referenced `profile_id` does not exist so callers can fall back.
     pub fn format_profile_for_translation_prompt(
         &self,
         profile_id: &str,
     ) -> AppResult<Option<String>> {
-        let exists = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT 1 FROM glossary_profiles WHERE id = ?1",
-                params![profile_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(AppError::from)
-        })?;
-        if exists.is_none() {
+        let Some((_, entries)) = self.load_profile_snapshot(profile_id, true)? else {
             return Ok(None);
-        }
-        let entries: Vec<GlossaryEntry> = self
-            .list_entries(profile_id)?
-            .into_iter()
-            .filter(|e| e.enabled)
-            .collect();
+        };
         Ok(Some(format_entries_for_translation(&entries)))
     }
 
     pub fn export_profile_json(&self, profile_id: &str) -> AppResult<String> {
-        let profile = self.get_profile(profile_id)?;
-        let entries = self.list_entries(profile_id)?;
+        let (profile, entries) = self
+            .load_profile_snapshot(profile_id, false)?
+            .ok_or_else(|| AppError::NotFound(format!("glossary profile {profile_id}")))?;
         let doc = GlossaryJsonDocument {
             profile: GlossaryJsonProfileMeta {
                 name: profile.name,
@@ -664,8 +721,9 @@ impl GlossaryStore {
     }
 
     pub fn export_profile_csv(&self, profile_id: &str) -> AppResult<String> {
-        let _ = self.get_profile(profile_id)?;
-        let entries = self.list_entries(profile_id)?;
+        let (_, entries) = self
+            .load_profile_snapshot(profile_id, false)?
+            .ok_or_else(|| AppError::NotFound(format!("glossary profile {profile_id}")))?;
 
         let mut writer = csv::Writer::from_writer(Vec::new());
         for e in entries {
@@ -689,7 +747,18 @@ impl GlossaryStore {
         profile_id: &str,
         csv_text: &str,
     ) -> AppResult<GlossaryImportResult> {
-        let profile = self.get_profile(profile_id)?;
+        self.import_profile_csv_or_create(Some(profile_id), "", "", csv_text)
+    }
+
+    /// Parses CSV before opening a write transaction so invalid CSV input never leaves
+    /// behind an orphan newly-created profile.
+    pub fn import_profile_csv_or_create(
+        &self,
+        profile_id: Option<&str>,
+        default_name: &str,
+        default_description: &str,
+        csv_text: &str,
+    ) -> AppResult<GlossaryImportResult> {
         let cleaned = csv_text.trim_start_matches('\u{feff}');
         let mut reader = csv::ReaderBuilder::new()
             .flexible(true)
@@ -700,10 +769,64 @@ impl GlossaryStore {
             rows.push(record?);
         }
 
+        let target_profile_id = profile_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
         let now = now_unix_ms();
         let mut imported_entries = 0usize;
         self.db.with_conn(|conn| {
             let tx = conn.transaction()?;
+            let profile = match target_profile_id {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT id, name, description, is_active, created_at, updated_at
+                         FROM glossary_profiles
+                         WHERE id = ?1",
+                        params![id],
+                        |row| {
+                            Ok(GlossaryProfile {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                description: row.get(2)?,
+                                is_active: row.get::<_, i64>(3)? != 0,
+                                created_at: row.get(4)?,
+                                updated_at: row.get(5)?,
+                            })
+                        },
+                    )
+                    .optional()?
+                    .ok_or_else(|| AppError::NotFound(format!("glossary profile {id}")))?,
+                None => {
+                    let name = default_name.trim().to_string();
+                    if name.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "profile name cannot be empty".to_string(),
+                        ));
+                    }
+                    let created = GlossaryProfile {
+                        id: Uuid::new_v4().to_string(),
+                        name,
+                        description: default_description.trim().to_string(),
+                        is_active: false,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    tx.execute(
+                        "INSERT INTO glossary_profiles (id, name, description, is_active, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                        params![
+                            &created.id,
+                            &created.name,
+                            &created.description,
+                            created.created_at,
+                            created.updated_at
+                        ],
+                    )?;
+                    created
+                }
+            };
+
             for row in rows {
                 let term = row.term.trim();
                 let translation = row.translation.trim();
@@ -895,5 +1018,23 @@ mod tests {
         assert_eq!(csv_entries.len(), 2);
         assert_eq!(csv_entries[0].translation, "星街彗星");
         assert!(!csv_entries[1].enabled);
+
+        // Renaming without description preserves existing description
+        let renamed = store
+            .update_profile(src.id.clone(), "Hololive JP".to_string(), None)
+            .expect("rename without clearing description");
+        assert_eq!(renamed.name, "Hololive JP");
+        assert_eq!(renamed.description, "常用名");
+
+        // Invalid CSV import without profile_id leaves no orphan profile
+        let before_count = store.list_profiles().expect("list profiles").len();
+        let bad_csv = "term,translation,enabled\nテスト,测试,not_a_bool\n";
+        assert!(store
+            .import_profile_csv_or_create(None, "ShouldNotExist", "", bad_csv)
+            .is_err());
+        assert_eq!(
+            store.list_profiles().expect("list profiles after error").len(),
+            before_count
+        );
     }
 }

@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CloseHandle, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -22,7 +22,8 @@ use windows::Win32::Media::Audio::{
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
@@ -48,8 +49,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows_core::{implement, w, Interface, Ref, BOOL, HRESULT, PCWSTR, PWSTR};
 
@@ -79,6 +81,12 @@ const MIN_EVENT_DRIVEN_LOOPBACK_BUILD: u32 = 15063;
 const WASAPI_BUFFER_DURATION_HNS: i64 = 500_000;
 /// Maximum wait for ActivateAudioInterfaceAsync completion.
 const ACTIVATION_TIMEOUT_MS: u32 = 5_000;
+/// Low-frequency liveness poll when `OpenProcess(PROCESS_SYNCHRONIZE)` is denied for elevated targets.
+const ELEVATED_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
+/// Periodic stream health probe on idle event-driven streams to detect service/endpoint failure.
+const IDLE_HEALTH_PROBE_INTERVAL: Duration = Duration::from_millis(1_500);
+/// Upper bound on WASAPI packets drained per outer loop iteration so stop/lifecycle events stay responsive.
+const MAX_PACKETS_PER_DRAIN: usize = 32;
 
 const ENDPOINT_CHANGE_NONE: u8 = 0;
 const ENDPOINT_CHANGE_DEFAULT_SWITCHED: u8 = 1;
@@ -373,18 +381,40 @@ struct CaptureRegistry {
     retired_handles: Vec<JoinHandle<()>>,
 }
 
+enum SinkNotification {
+    Status(AudioRuntimeStatus),
+    LevelAndStatus(AudioLevelEvent, AudioRuntimeStatus),
+}
+
 /// Single serialized commit point for all runtime status transitions and `audio:status`
-/// emissions. Enforces strict ordering so a retiring worker can never publish after a
-/// newer session starts or race ahead of its own startup publish.
+/// emissions. State transitions are serialized under `commit_lock` and pushed in strict FIFO
+/// commit order to a dedicated dispatcher thread so `sink.on_status` never runs while holding
+/// `commit_lock`/`op_lock` and never stalls the Pro Audio capture thread.
 struct StatusCoordinator {
     commit_lock: Mutex<()>,
     registry: Mutex<CaptureRegistry>,
     status: RwLock<AudioRuntimeStatus>,
     sink: Arc<dyn AudioEventSink>,
+    notify_tx: mpsc::Sender<SinkNotification>,
 }
 
 impl StatusCoordinator {
     fn new(sink: Arc<dyn AudioEventSink>) -> Self {
+        let (notify_tx, notify_rx) = mpsc::channel::<SinkNotification>();
+        let dispatch_sink = sink.clone();
+        let _ = thread::Builder::new()
+            .name("kotobalive-audio-status".to_string())
+            .spawn(move || {
+                while let Ok(msg) = notify_rx.recv() {
+                    match msg {
+                        SinkNotification::Status(st) => dispatch_sink.on_status(st),
+                        SinkNotification::LevelAndStatus(lvl, st) => {
+                            dispatch_sink.on_level(lvl);
+                            dispatch_sink.on_status(st);
+                        }
+                    }
+                }
+            });
         Self {
             commit_lock: Mutex::new(()),
             registry: Mutex::new(CaptureRegistry {
@@ -395,6 +425,7 @@ impl StatusCoordinator {
             }),
             status: RwLock::new(AudioRuntimeStatus::default()),
             sink,
+            notify_tx,
         }
     }
 
@@ -421,7 +452,9 @@ impl StatusCoordinator {
             let mut st = self.status.write().expect("audio status lock poisoned");
             *st = runtime_status.clone();
         }
-        self.sink.on_status(runtime_status);
+        let _ = self
+            .notify_tx
+            .send(SinkNotification::Status(runtime_status));
     }
 
     /// Updates `target_label` when a default-following stream rebinds to a new default device.
@@ -442,7 +475,7 @@ impl StatusCoordinator {
             st.target_label = Some(new_label);
             st.clone()
         };
-        self.sink.on_status(updated);
+        let _ = self.notify_tx.send(SinkNotification::Status(updated));
     }
 
     /// Commits an unexpected stop (target process exit or device removal) only if this
@@ -472,11 +505,13 @@ impl StatusCoordinator {
                 let mut st = self.status.write().expect("audio status lock poisoned");
                 *st = stopped.clone();
             }
-            self.sink.on_level(AudioLevelEvent {
-                rms: 0.0,
-                peak: 0.0,
-            });
-            self.sink.on_status(stopped);
+            let _ = self.notify_tx.send(SinkNotification::LevelAndStatus(
+                AudioLevelEvent {
+                    rms: 0.0,
+                    peak: 0.0,
+                },
+                stopped,
+            ));
             info!(session_id, reason, "Capture interrupted and status notified");
         }
     }
@@ -501,11 +536,13 @@ impl StatusCoordinator {
             *st = next_status.clone();
         }
         if emit_status {
-            self.sink.on_level(AudioLevelEvent {
-                rms: 0.0,
-                peak: 0.0,
-            });
-            self.sink.on_status(next_status.clone());
+            let _ = self.notify_tx.send(SinkNotification::LevelAndStatus(
+                AudioLevelEvent {
+                    rms: 0.0,
+                    peak: 0.0,
+                },
+                next_status.clone(),
+            ));
         }
         next_status
     }
@@ -626,7 +663,7 @@ impl AudioCapture for WindowsWasapiCapture {
         // Enforce explicit Win10 Process Loopback gate BEFORE touching any running session:
         // never silently downgrade to whole-system loopback.
         let caps = self.capabilities();
-        if let AudioSourceMode::ProcessLoopback { pid } = &source {
+        if let AudioSourceMode::ProcessLoopback { pid, .. } = &source {
             ensure_process_loopback_supported(&caps)?;
             if *pid == 0 || *pid == std::process::id() {
                 return Err(AppError::ProcessLoopbackFailed {
@@ -776,7 +813,7 @@ fn capture_thread_main(
     // SAFETY: `audio_client` is initialized and valid on this MTA thread.
     if let Err(err) = unsafe { stream.audio_client.Start() } {
         let app_err = match source {
-            AudioSourceMode::ProcessLoopback { pid } => AppError::ProcessLoopbackFailed {
+            AudioSourceMode::ProcessLoopback { pid, .. } => AppError::ProcessLoopbackFailed {
                 pid,
                 reason: format!("启动进程音频捕获失败: {err}"),
                 fallback_notice: process_loopback_fallback_notice(Some(os_build)),
@@ -817,11 +854,33 @@ fn capture_thread_main(
     let mut level_acc = LevelAccumulator::default();
     let mut last_level_emit = Instant::now();
     let mut last_audio_at = Instant::now();
+    let mut last_proc_poll = Instant::now();
+    let mut last_health_probe = Instant::now();
     let mut last_emitted_nonzero = false;
-    let mut last_chunk_ts_ms: i64 = 0;
+    let mut ts_clock = ChunkTimestampClock::default();
+    let mut seen_first_packet = false;
     let mut ended_reason: Option<&'static str> = None;
+    let elevated_target_pid = match (&source, &stream.process_handle) {
+        (AudioSourceMode::ProcessLoopback { pid, .. }, None) => Some(*pid),
+        _ => None,
+    };
 
     while !stop_flag.load(Ordering::Acquire) {
+        if let Some(target_pid) = elevated_target_pid {
+            if last_proc_poll.elapsed() >= ELEVATED_PROCESS_POLL_INTERVAL {
+                last_proc_poll = Instant::now();
+                if !snapshot_processes().contains_key(&target_pid) {
+                    info!(
+                        session_id,
+                        pid = target_pid,
+                        "Elevated target process exited (detected via snapshot); stopping process loopback"
+                    );
+                    ended_reason = Some("target_process_exited");
+                    break;
+                }
+            }
+        }
+
         let mut wait_handles = Vec::with_capacity(4);
         wait_handles.push(stop_event.raw()); // index 0: explicit stop
 
@@ -867,6 +926,7 @@ fn capture_thread_main(
                 .map_or(ENDPOINT_CHANGE_NONE, EndpointWatcher::take_change);
             match handle_endpoint_change(
                 change,
+                false,
                 session_id,
                 os_build,
                 &source,
@@ -875,7 +935,10 @@ fn capture_thread_main(
                 &coordinator,
             ) {
                 EndpointChangeOutcome::Continue => {
+                    ts_clock.on_discontinuity();
+                    seen_first_packet = false;
                     last_audio_at = Instant::now();
+                    last_health_probe = Instant::now();
                     continue;
                 }
                 EndpointChangeOutcome::Stop(reason) => {
@@ -893,42 +956,42 @@ fn capture_thread_main(
             match drain_capture_packets(
                 &stream.capture_client,
                 &stream.input_format,
+                &stop_flag,
                 &mut mono_buf,
                 &mut resampler,
                 &mut level_acc,
                 &pcm_tx,
-                &mut last_chunk_ts_ms,
+                &mut ts_clock,
+                &mut seen_first_packet,
             ) {
                 Ok(received_audio) => {
+                    last_health_probe = Instant::now();
                     if received_audio {
                         last_audio_at = Instant::now();
                     }
                 }
                 Err(hr) => {
-                    if hr == AUDCLNT_E_DEVICE_INVALIDATED && is_default_following(&source) {
-                        match handle_endpoint_change(
-                            ENDPOINT_CHANGE_DEFAULT_SWITCHED,
-                            session_id,
-                            os_build,
-                            &source,
-                            &mut stream,
-                            &mut resampler,
-                            &coordinator,
-                        ) {
-                            EndpointChangeOutcome::Continue => continue,
-                            EndpointChangeOutcome::Stop(reason) => {
-                                ended_reason = Some(reason);
-                                break;
-                            }
+                    match handle_capture_hresult(
+                        hr,
+                        session_id,
+                        os_build,
+                        &source,
+                        &mut stream,
+                        &mut resampler,
+                        &coordinator,
+                    ) {
+                        EndpointChangeOutcome::Continue => {
+                            ts_clock.on_discontinuity();
+                            seen_first_packet = false;
+                            last_audio_at = Instant::now();
+                            last_health_probe = Instant::now();
+                            continue;
+                        }
+                        EndpointChangeOutcome::Stop(reason) => {
+                            ended_reason = Some(reason);
+                            break;
                         }
                     }
-                    if hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING {
-                        warn!(session_id, ?hr, "Audio endpoint invalidated or disconnected");
-                    } else {
-                        warn!(session_id, ?hr, "WASAPI packet read failed; stopping capture");
-                    }
-                    ended_reason = Some("device_disconnected_or_error");
-                    break;
                 }
             }
 
@@ -944,12 +1007,39 @@ fn capture_thread_main(
                 }
             }
         } else if wait_result == WAIT_TIMEOUT {
-            // Event-driven stream silence: decay meter cleanly to zero once, then stay idle.
+            // Event-driven stream silence: decay meter cleanly to zero once, and periodically
+            // probe `GetNextPacketSize()` so silent device/audiosrv failures are detected promptly.
             if last_emitted_nonzero && last_audio_at.elapsed() >= Duration::from_millis(120) {
                 let _ = level_acc.take_level();
                 coordinator.update_level(session_id, 0.0, 0.0);
                 last_emitted_nonzero = false;
                 last_level_emit = Instant::now();
+            }
+            if last_health_probe.elapsed() >= IDLE_HEALTH_PROBE_INTERVAL {
+                last_health_probe = Instant::now();
+                // SAFETY: Valid IAudioCaptureClient initialized on this thread.
+                if let Err(err) = unsafe { stream.capture_client.GetNextPacketSize() } {
+                    match handle_capture_hresult(
+                        err.code(),
+                        session_id,
+                        os_build,
+                        &source,
+                        &mut stream,
+                        &mut resampler,
+                        &coordinator,
+                    ) {
+                        EndpointChangeOutcome::Continue => {
+                            ts_clock.on_discontinuity();
+                            seen_first_packet = false;
+                            last_audio_at = Instant::now();
+                            continue;
+                        }
+                        EndpointChangeOutcome::Stop(reason) => {
+                            ended_reason = Some(reason);
+                            break;
+                        }
+                    }
+                }
             }
         } else {
             warn!(
@@ -989,8 +1079,40 @@ fn is_default_following(source: &AudioSourceMode) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_capture_hresult(
+    hr: HRESULT,
+    session_id: u64,
+    os_build: u32,
+    source: &AudioSourceMode,
+    stream: &mut InitializedStream,
+    resampler: &mut AudioResampler,
+    coordinator: &StatusCoordinator,
+) -> EndpointChangeOutcome {
+    if hr == AUDCLNT_E_DEVICE_INVALIDATED && is_default_following(source) {
+        return handle_endpoint_change(
+            ENDPOINT_CHANGE_DEFAULT_SWITCHED,
+            true,
+            session_id,
+            os_build,
+            source,
+            stream,
+            resampler,
+            coordinator,
+        );
+    }
+    if hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING {
+        warn!(session_id, ?hr, "Audio endpoint invalidated or disconnected");
+    } else {
+        warn!(session_id, ?hr, "WASAPI packet read failed; stopping capture");
+    }
+    EndpointChangeOutcome::Stop("device_disconnected_or_error")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_endpoint_change(
     change: u8,
+    force_reopen: bool,
     session_id: u64,
     os_build: u32,
     source: &AudioSourceMode,
@@ -1011,13 +1133,17 @@ fn handle_endpoint_change(
                     return EndpointChangeOutcome::Continue;
                 }
             };
-            // Skip redundant rebind if the live default endpoint already matches our active stream.
-            if let Ok(enumerator) = create_device_enumerator() {
-                if let Some(live_default) = current_default_endpoint_id(&enumerator, flow) {
-                    if !stream.bound_device_id.is_empty()
-                        && live_default.eq_ignore_ascii_case(&stream.bound_device_id)
-                    {
-                        return EndpointChangeOutcome::Continue;
+            // Skip redundant rebind for watcher notifications when the live default endpoint
+            // already matches our active stream; when `force_reopen` is true (e.g. after
+            // `AUDCLNT_E_DEVICE_INVALIDATED` on format/driver reset), we must recreate IAudioClient.
+            if !force_reopen {
+                if let Ok(enumerator) = create_device_enumerator() {
+                    if let Some(live_default) = current_default_endpoint_id(&enumerator, flow) {
+                        if !stream.bound_device_id.is_empty()
+                            && live_default.eq_ignore_ascii_case(&stream.bound_device_id)
+                        {
+                            return EndpointChangeOutcome::Continue;
+                        }
                     }
                 }
             }
@@ -1067,19 +1193,51 @@ fn handle_endpoint_change(
     }
 }
 
+/// Tracks monotonic sample-accurate timestamps (at 16kHz, 512 samples = 32ms) across
+/// multi-packet WASAPI drains and re-anchors cleanly after discontinuities or long idle gaps.
+#[derive(Default)]
+struct ChunkTimestampClock {
+    next_ts_ms: Option<i64>,
+    last_emitted_ts_ms: i64,
+}
+
+impl ChunkTimestampClock {
+    fn on_discontinuity(&mut self) {
+        self.next_ts_ms = None;
+    }
+
+    fn next_timestamp_ms(&mut self, chunk_samples: usize) -> i64 {
+        let wall_ms = now_unix_ms();
+        let chunk_ms = ((chunk_samples as i64) * 1_000 / 16_000).max(1);
+        let ts = match self.next_ts_ms {
+            Some(expected) if (wall_ms - expected).abs() <= 250 => expected,
+            _ => wall_ms.max(self.last_emitted_ts_ms + 1),
+        };
+        let monotonic = ts.max(self.last_emitted_ts_ms + 1);
+        self.last_emitted_ts_ms = monotonic;
+        self.next_ts_ms = Some(monotonic + chunk_ms);
+        monotonic
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_capture_packets(
     capture_client: &IAudioCaptureClient,
     input_format: &AudioInputFormat,
+    stop_flag: &AtomicBool,
     mono_buf: &mut Vec<f32>,
     resampler: &mut AudioResampler,
     level_acc: &mut LevelAccumulator,
     pcm_tx: &broadcast::Sender<Arc<AudioChunk>>,
-    last_chunk_ts_ms: &mut i64,
+    ts_clock: &mut ChunkTimestampClock,
+    seen_first_packet: &mut bool,
 ) -> Result<bool, HRESULT> {
     let mut got_any = false;
 
-    loop {
+    for _ in 0..MAX_PACKETS_PER_DRAIN {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
         // SAFETY: Valid IAudioCaptureClient initialized on this thread.
         let packet_frames = unsafe { capture_client.GetNextPacketSize() }.map_err(|e| e.code())?;
         if packet_frames == 0 {
@@ -1096,6 +1254,8 @@ fn drain_capture_packets(
         }
         .map_err(|e| e.code())?;
 
+        let is_discontinuity =
+            (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
         let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
         let frame_count = num_frames as usize;
 
@@ -1119,16 +1279,16 @@ fn drain_capture_packets(
         // SAFETY: Matches the preceding `GetBuffer` call.
         unsafe { capture_client.ReleaseBuffer(num_frames) }.map_err(|e| e.code())?;
 
+        if is_discontinuity && *seen_first_packet {
+            resampler.reset();
+            ts_clock.on_discontinuity();
+        }
+        *seen_first_packet = true;
+
         if !mono_buf.is_empty() {
             level_acc.push(mono_buf);
             if let Err(err) = resampler.push_mono(mono_buf, |chunk_samples| {
-                let now = now_unix_ms();
-                let ts = if now <= *last_chunk_ts_ms {
-                    *last_chunk_ts_ms + 1
-                } else {
-                    now
-                };
-                *last_chunk_ts_ms = ts;
+                let ts = ts_clock.next_timestamp_ms(chunk_samples.len());
                 let _ = pcm_tx.send(Arc::new(AudioChunk {
                     samples: chunk_samples,
                     timestamp_ms: ts,
@@ -1164,8 +1324,8 @@ fn initialize_capture_stream(
         AudioSourceMode::Microphone { device_id } => {
             initialize_endpoint_stream(eCapture, device_id.as_deref(), false, os_build)
         }
-        AudioSourceMode::ProcessLoopback { pid } => {
-            initialize_process_loopback_stream(*pid, os_build)
+        AudioSourceMode::ProcessLoopback { pid, window_hwnd } => {
+            initialize_process_loopback_stream(*pid, *window_hwnd, os_build)
         }
     }
 }
@@ -1304,7 +1464,11 @@ fn open_endpoint_audio_client(
     ))
 }
 
-fn initialize_process_loopback_stream(pid: u32, os_build: u32) -> AppResult<InitializedStream> {
+fn initialize_process_loopback_stream(
+    pid: u32,
+    window_hwnd: Option<u64>,
+    os_build: u32,
+) -> AppResult<InitializedStream> {
     let fallback_notice = process_loopback_fallback_notice(Some(os_build));
 
     // Open target process for exit synchronization when permitted; if the target is elevated
@@ -1343,7 +1507,7 @@ fn initialize_process_loopback_stream(pid: u32, os_build: u32) -> AppResult<Init
         }
     };
 
-    let target_label = resolve_process_label(pid);
+    let target_label = resolve_process_label(pid, window_hwnd);
 
     let done_event = Arc::new(OwnedHandle::create_event(true)?);
     let handler: IActivateAudioInterfaceCompletionHandler = LoopbackActivationHandler {
@@ -1515,7 +1679,14 @@ fn parse_wave_format(ptr: *const WAVEFORMATEX) -> AppResult<AudioInputFormat> {
     let bits = wfx.wBitsPerSample;
 
     let sample_format = match wfx.wFormatTag as u32 {
-        WAVE_FORMAT_IEEE_FLOAT => SampleFormat::F32,
+        WAVE_FORMAT_IEEE_FLOAT => match bits {
+            32 => SampleFormat::F32,
+            other => {
+                return Err(AppError::AudioCapture(format!(
+                    "Unsupported IEEE float bit depth: {other}"
+                )))
+            }
+        },
         WAVE_FORMAT_PCM => match bits {
             8 => SampleFormat::U8,
             16 => SampleFormat::I16,
@@ -1532,7 +1703,14 @@ fn parse_wave_format(ptr: *const WAVEFORMATEX) -> AppResult<AudioInputFormat> {
             let sub_format = ext.SubFormat;
             let valid_bits = unsafe { ext.Samples.wValidBitsPerSample };
             if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                SampleFormat::F32
+                match bits {
+                    32 => SampleFormat::F32,
+                    other => {
+                        return Err(AppError::AudioCapture(format!(
+                            "Unsupported extensible IEEE float bit depth: {other}"
+                        )))
+                    }
+                }
             } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
                 match (bits, valid_bits) {
                     (8, _) => SampleFormat::U8,
@@ -1685,13 +1863,19 @@ struct ProcessSnapshotEntry {
     exe_name: String,
 }
 
-struct ProcessCandidate {
-    pid: u32,
+#[derive(Debug, Clone)]
+struct AudioSessionSummary {
     process_name: String,
     session_display: Option<String>,
-    window_title: Option<String>,
     is_active: bool,
-    has_audio_session: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VisibleAppWindow {
+    hwnd: u64,
+    root_pid: u32,
+    process_name: String,
+    title: String,
 }
 
 fn snapshot_processes() -> HashMap<u32, ProcessSnapshotEntry> {
@@ -1848,37 +2032,84 @@ fn collect_render_devices(enumerator: &IMMDeviceEnumerator) -> AppResult<Vec<IMM
     Ok(devices)
 }
 
+fn merge_audio_sessions_and_windows(
+    audio_sessions: HashMap<u32, AudioSessionSummary>,
+    visible_windows: Vec<VisibleAppWindow>,
+) -> Vec<AudioProcessSession> {
+    let mut ranked: Vec<(bool, bool, bool, AudioProcessSession)> = Vec::new();
+    let mut pids_with_windows: HashSet<u32> = HashSet::new();
+
+    for win in visible_windows {
+        let session = audio_sessions.get(&win.root_pid);
+        let has_audio_session = session.is_some();
+        if !has_audio_session && is_shell_or_system_noise_exe(&win.process_name) {
+            continue;
+        }
+        let is_active = session.is_some_and(|s| s.is_active);
+        pids_with_windows.insert(win.root_pid);
+        ranked.push((
+            is_active,
+            has_audio_session,
+            true,
+            AudioProcessSession {
+                pid: win.root_pid,
+                window_hwnd: Some(win.hwnd),
+                process_name: win.process_name,
+                display_name: win.title,
+                is_active,
+                has_audio_session,
+            },
+        ));
+    }
+
+    // Retain background audio-only processes (e.g. players minimized to system tray without a visible window).
+    for (root_pid, info) in audio_sessions {
+        if pids_with_windows.contains(&root_pid) {
+            continue;
+        }
+        let display_name = info
+            .session_display
+            .unwrap_or_else(|| strip_exe_suffix(&info.process_name));
+        ranked.push((
+            info.is_active,
+            true,
+            false,
+            AudioProcessSession {
+                pid: root_pid,
+                window_hwnd: None,
+                process_name: info.process_name,
+                display_name,
+                is_active: info.is_active,
+                has_audio_session: true,
+            },
+        ));
+    }
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| {
+                a.3.display_name
+                    .to_lowercase()
+                    .cmp(&b.3.display_name.to_lowercase())
+            })
+            .then_with(|| a.3.pid.cmp(&b.3.pid))
+            .then_with(|| a.3.window_hwnd.cmp(&b.3.window_hwnd))
+    });
+
+    ranked.into_iter().map(|(_, _, _, s)| s).collect()
+}
+
 fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
     let enumerator = create_device_enumerator()?;
     let devices = collect_render_devices(&enumerator)?;
 
     let self_pid = std::process::id();
     let snapshot = snapshot_processes();
-    let raw_window_titles = collect_window_titles_by_pid();
+    let visible_windows = collect_visible_app_windows(self_pid, &snapshot);
 
-    // Map visible window titles to normalized same-exe root PIDs so multi-process apps
-    // (Chrome / Edge / Bilibili / Electron) always display their main window title.
-    let mut root_window_titles: HashMap<u32, String> = HashMap::new();
-    for (&win_pid, title) in &raw_window_titles {
-        let exe_name = snapshot
-            .get(&win_pid)
-            .map(|e| e.exe_name.clone())
-            .or_else(|| query_process_image_name(win_pid));
-        let root_pid = match exe_name.as_deref() {
-            Some(name) => resolve_same_image_root_pid(win_pid, name, &snapshot),
-            None => win_pid,
-        };
-        root_window_titles
-            .entry(root_pid)
-            .and_modify(|existing| {
-                if title.chars().count() > existing.chars().count() {
-                    *existing = title.clone();
-                }
-            })
-            .or_insert_with(|| title.clone());
-    }
-
-    let mut candidates: HashMap<u32, ProcessCandidate> = HashMap::new();
+    let mut audio_sessions: HashMap<u32, AudioSessionSummary> = HashMap::new();
 
     for device in &devices {
         let Some(manager) = activate_session_manager(device) else {
@@ -1949,96 +2180,24 @@ fn enumerate_audio_processes() -> AppResult<Vec<AudioProcessSession>> {
                 })
             });
 
-            let window_title = root_window_titles
-                .get(&target_pid)
-                .or_else(|| raw_window_titles.get(&raw_pid))
-                .cloned();
-
-            let entry = candidates.entry(target_pid).or_insert_with(|| ProcessCandidate {
-                pid: target_pid,
-                process_name: process_name.clone(),
-                session_display: None,
-                window_title: window_title.clone(),
-                is_active: false,
-                has_audio_session: true,
-            });
+            let entry = audio_sessions
+                .entry(target_pid)
+                .or_insert_with(|| AudioSessionSummary {
+                    process_name: process_name.clone(),
+                    session_display: None,
+                    is_active: false,
+                });
             entry.is_active |= is_active;
-            entry.has_audio_session = true;
             if entry.session_display.is_none() {
                 entry.session_display = session_display;
             }
-            if entry.window_title.is_none() {
-                entry.window_title = window_title;
-            }
         }
     }
 
-    // Merge currently visible desktop application windows so paused browsers/players/games
-    // (whose Chromium AudioService session was torn down during silence) remain selectable
-    // for PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE even before audio starts.
-    for (root_pid, title) in root_window_titles {
-        if root_pid == 0 || root_pid == self_pid || candidates.contains_key(&root_pid) {
-            continue;
-        }
-        let Some(process_name) = snapshot
-            .get(&root_pid)
-            .map(|e| e.exe_name.clone())
-            .or_else(|| query_process_image_name(root_pid))
-        else {
-            continue;
-        };
-        if is_shell_or_system_noise_exe(&process_name) {
-            continue;
-        }
-        candidates.insert(
-            root_pid,
-            ProcessCandidate {
-                pid: root_pid,
-                process_name,
-                session_display: None,
-                window_title: Some(title),
-                is_active: false,
-                has_audio_session: false,
-            },
-        );
-    }
-
-    let mut ranked: Vec<(bool, bool, bool, AudioProcessSession)> = candidates
-        .into_values()
-        .map(|cand| {
-            let has_title = cand.window_title.is_some();
-            let display_name = cand
-                .window_title
-                .or(cand.session_display)
-                .unwrap_or_else(|| strip_exe_suffix(&cand.process_name));
-            (
-                cand.is_active,
-                cand.has_audio_session,
-                has_title,
-                AudioProcessSession {
-                    pid: cand.pid,
-                    process_name: cand.process_name,
-                    display_name,
-                    is_active: cand.is_active,
-                    has_audio_session: cand.has_audio_session,
-                },
-            )
-        })
-        .collect();
-
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| {
-                a.3.display_name
-                    .to_lowercase()
-                    .cmp(&b.3.display_name.to_lowercase())
-            })
-            .then_with(|| a.3.pid.cmp(&b.3.pid))
-    });
-
-    Ok(ranked.into_iter().map(|(_, _, _, s)| s).collect())
+    Ok(merge_audio_sessions_and_windows(
+        audio_sessions,
+        visible_windows,
+    ))
 }
 
 fn query_process_image_name(pid: u32) -> Option<String> {
@@ -2062,13 +2221,51 @@ fn query_process_image_name(pid: u32) -> Option<String> {
     Some(file_name)
 }
 
-fn resolve_process_label(pid: u32) -> String {
-    let titles = collect_window_titles_by_pid();
+fn read_window_title_for_hwnd(raw_hwnd: u64) -> Option<String> {
+    if raw_hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw_hwnd as usize as *mut c_void);
+    // SAFETY: Read-only validation and title read on a candidate Win32 HWND.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            None
+        } else {
+            Some(title)
+        }
+    }
+}
+
+fn resolve_process_label(pid: u32, window_hwnd: Option<u64>) -> String {
+    let snapshot = snapshot_processes();
     let proc_name = query_process_image_name(pid)
-        .or_else(|| snapshot_processes().get(&pid).map(|e| e.exe_name.clone()));
-    match (titles.get(&pid), proc_name) {
+        .or_else(|| snapshot.get(&pid).map(|e| e.exe_name.clone()));
+
+    let preferred_title = window_hwnd.and_then(read_window_title_for_hwnd).or_else(|| {
+        collect_visible_app_windows(std::process::id(), &snapshot)
+            .into_iter()
+            .find(|w| w.root_pid == pid)
+            .map(|w| w.title)
+    });
+
+    match (preferred_title, proc_name) {
         (Some(title), Some(name)) => format!("{title} ({name})"),
-        (Some(title), None) => title.clone(),
+        (Some(title), None) => title,
         (None, Some(name)) => format!("{} (PID {pid})", strip_exe_suffix(&name)),
         (None, None) => format!("PID {pid}"),
     }
@@ -2094,8 +2291,17 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     res.is_ok() && cloaked != 0
 }
 
-fn collect_window_titles_by_pid() -> HashMap<u32, String> {
-    let mut map: HashMap<u32, String> = HashMap::new();
+fn collect_visible_app_windows(
+    self_pid: u32,
+    snapshot: &HashMap<u32, ProcessSnapshotEntry>,
+) -> Vec<VisibleAppWindow> {
+    struct RawWindow {
+        hwnd: u64,
+        pid: u32,
+        title: String,
+    }
+
+    let mut raw_windows: Vec<RawWindow> = Vec::new();
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -2108,6 +2314,33 @@ fn collect_window_titles_by_pid() -> HashMap<u32, String> {
         if is_window_cloaked(hwnd) {
             return BOOL(1);
         }
+
+        // Skip owned child dialogs/popups attached to another visible top-level window unless
+        // explicitly marked WS_EX_APPWINDOW (keeps all independent browser/PWA/incognito windows).
+        let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+        let has_visible_owner = GetWindow(hwnd, GW_OWNER)
+            .ok()
+            .filter(|owner| !owner.0.is_null())
+            .is_some_and(|owner| IsWindowVisible(owner).as_bool());
+        if has_visible_owner && !is_app_window {
+            return BOOL(1);
+        }
+
+        let minimized = IsIconic(hwnd).as_bool();
+        if !minimized {
+            let mut rect = RECT::default();
+            let area = if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = (rect.right - rect.left).max(0) as i64;
+                let h = (rect.bottom - rect.top).max(0) as i64;
+                w * h
+            } else {
+                0
+            };
+            if area < 64 * 64 {
+                return BOOL(1);
+            }
+        }
+
         let len = GetWindowTextLengthW(hwnd);
         if len <= 0 {
             return BOOL(1);
@@ -2118,7 +2351,6 @@ fn collect_window_titles_by_pid() -> HashMap<u32, String> {
             return BOOL(1);
         }
 
-        let map = &mut *(lparam.0 as *mut HashMap<u32, String>);
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(hwnd, &mut buf);
         if copied > 0 {
@@ -2126,23 +2358,49 @@ fn collect_window_titles_by_pid() -> HashMap<u32, String> {
                 .trim()
                 .to_string();
             if !title.is_empty() {
-                map.entry(pid)
-                    .and_modify(|existing| {
-                        if title.chars().count() > existing.chars().count() {
-                            *existing = title.clone();
-                        }
-                    })
-                    .or_insert(title);
+                let list = &mut *(lparam.0 as *mut Vec<RawWindow>);
+                list.push(RawWindow {
+                    hwnd: hwnd.0 as usize as u64,
+                    pid,
+                    title,
+                });
             }
         }
         BOOL(1)
     }
 
-    // SAFETY: `map` pointer stays valid for the synchronous duration of `EnumWindows`.
+    // SAFETY: `raw_windows` pointer stays valid for the synchronous duration of `EnumWindows`.
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut map as *mut _ as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut raw_windows as *mut Vec<RawWindow> as isize),
+        );
     }
-    map
+
+    let mut result = Vec::with_capacity(raw_windows.len());
+    for win in raw_windows {
+        if win.pid == 0 || win.pid == self_pid {
+            continue;
+        }
+        let Some(process_name) = snapshot
+            .get(&win.pid)
+            .map(|e| e.exe_name.clone())
+            .or_else(|| query_process_image_name(win.pid))
+        else {
+            continue;
+        };
+        let root_pid = resolve_same_image_root_pid(win.pid, &process_name, snapshot);
+        if root_pid == 0 || root_pid == self_pid {
+            continue;
+        }
+        result.push(VisibleAppWindow {
+            hwnd: win.hwnd,
+            root_pid,
+            process_name,
+            title: win.title,
+        });
+    }
+    result
 }
 
 fn now_unix_ms() -> i64 {
@@ -2194,5 +2452,67 @@ mod tests {
         );
         let sys = r"{0.0.0.00000000}.{guid}|#%b{A9EF3FD9-4240-455E-A4D5-F2B3301887B2}";
         assert_eq!(parse_exe_from_session_identifier(sys), None);
+    }
+
+    #[test]
+    fn preserves_all_visible_browser_windows_sharing_same_root_pid() {
+        let mut audio_sessions = HashMap::new();
+        audio_sessions.insert(
+            28928,
+            AudioSessionSummary {
+                process_name: "chrome.exe".to_string(),
+                session_display: None,
+                is_active: true,
+            },
+        );
+        audio_sessions.insert(
+            41000,
+            AudioSessionSummary {
+                process_name: "cloudmusic.exe".to_string(),
+                session_display: Some("网易云音乐".to_string()),
+                is_active: false,
+            },
+        );
+
+        let visible_windows = vec![
+            VisibleAppWindow {
+                hwnd: 0x1001,
+                root_pid: 28928,
+                process_name: "chrome.exe".to_string(),
+                title: "YouTube Live - Google Chrome".to_string(),
+            },
+            VisibleAppWindow {
+                hwnd: 0x1002,
+                root_pid: 28928,
+                process_name: "chrome.exe".to_string(),
+                title: "Bilibili 直播 - Google Chrome".to_string(),
+            },
+            VisibleAppWindow {
+                hwnd: 0x2001,
+                root_pid: 9999,
+                process_name: "explorer.exe".to_string(),
+                title: "文件资源管理器".to_string(),
+            },
+        ];
+
+        let merged = merge_audio_sessions_and_windows(audio_sessions, visible_windows);
+        let chrome_windows: Vec<&AudioProcessSession> =
+            merged.iter().filter(|s| s.pid == 28928).collect();
+        assert_eq!(chrome_windows.len(), 2);
+        assert!(chrome_windows.iter().all(|w| w.is_active && w.has_audio_session));
+        assert_eq!(
+            chrome_windows
+                .iter()
+                .map(|w| w.window_hwnd)
+                .collect::<HashSet<_>>(),
+            HashSet::from([Some(0x1001), Some(0x1002)])
+        );
+
+        // Background audio-only app without a visible window is still preserved.
+        assert!(merged
+            .iter()
+            .any(|s| s.pid == 41000 && s.window_hwnd.is_none() && s.display_name == "网易云音乐"));
+        // Shell noise without an audio session stays filtered out.
+        assert!(!merged.iter().any(|s| s.pid == 9999));
     }
 }

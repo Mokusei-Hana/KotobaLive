@@ -83,6 +83,15 @@ export interface HistoryViewProps {
   }) => Promise<string | null>;
 }
 
+function anchorRectsEqual(a: AnchorRectLike, b: AnchorRectLike): boolean {
+  return (
+    Math.abs(a.top - b.top) < 0.5 &&
+    Math.abs(a.bottom - b.bottom) < 0.5 &&
+    Math.abs(a.left - b.left) < 0.5 &&
+    Math.abs(a.right - b.right) < 0.5
+  );
+}
+
 function toAnchorRectLike(rect: DOMRect): AnchorRectLike {
   return {
     top: Math.round(rect.top * 10) / 10,
@@ -178,13 +187,11 @@ export function HistoryView({
   // Export dialog
   const [exportOpen, setExportOpen] = useState(false);
 
-  // Word lookup & vocab saved state
+  // Word lookup state (saved status is owned by WordLookupPopover with version protection)
   const [activeLookup, setActiveLookup] = useState<ActiveLookupState | null>(
     null,
   );
-  const [savedLemmaMap, setSavedLemmaMap] = useState<Record<string, boolean>>(
-    {},
-  );
+  const selectedAnchorElRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setShowFurigana(config.overlay.show_furigana);
@@ -235,6 +242,7 @@ export function HistoryView({
       if (!isTauriRuntime()) return;
       const seq = ++loadSeqRef.current;
       setLoadingUtterances(true);
+      selectedAnchorElRef.current = null;
       setActiveLookup(null);
 
       try {
@@ -502,51 +510,140 @@ export function HistoryView({
     }
   };
 
-  // Token click & vocab check
+  const closeLookup = useCallback(() => {
+    selectedAnchorElRef.current = null;
+    setActiveLookup(null);
+  }, []);
+
+  // Token click
   const handleTokenClick = useCallback(
     ({
       utterance,
       token,
       tokenIndex,
       anchorRect,
+      anchorEl,
     }: {
       utterance: UtteranceRecord;
       token: SubtitleToken;
       tokenIndex: number;
       anchorRect: DOMRect;
+      anchorEl: HTMLElement;
     }) => {
+      selectedAnchorElRef.current = anchorEl;
       setActiveLookup({
         utterance,
         token,
         tokenIndex,
         anchorRect: toAnchorRectLike(anchorRect),
       });
-
-      const lemma = token.lemma.trim() || token.surface.trim();
-      if (lemma && isTauriRuntime()) {
-        void ipc
-          .vocabExists(lemma)
-          .then((existing) => {
-            setSavedLemmaMap((prev) => ({
-              ...prev,
-              [lemma]: existing !== null,
-            }));
-          })
-          .catch(() => {});
-      }
     },
     [],
   );
 
+  // Track live token anchor position across timeline scrolling, search drawer reflow,
+  // furigana toggles, window resizes, and virtualized row unmount.
+  const activeLookupUtteranceId = activeLookup?.utterance.id ?? null;
+  useEffect(() => {
+    if (!activeLookupUtteranceId) return;
+    const anchorEl = selectedAnchorElRef.current;
+    if (!anchorEl || !anchorEl.isConnected) {
+      closeLookup();
+      return;
+    }
+
+    const scrollContainer = anchorEl.closest(
+      "[data-subtitle-scroll-container]",
+    ) as HTMLElement | null;
+
+    let rafId: number | null = null;
+    const syncOrClose = () => {
+      rafId = null;
+      const el = selectedAnchorElRef.current;
+      if (!el || !el.isConnected) {
+        closeLookup();
+        return;
+      }
+      const rowId = el
+        .closest("[data-history-utterance-id]")
+        ?.getAttribute("data-history-utterance-id");
+      if (rowId && rowId !== activeLookupUtteranceId) {
+        closeLookup();
+        return;
+      }
+
+      const domRect = el.getBoundingClientRect();
+      if (domRect.width <= 0 || domRect.height <= 0) {
+        closeLookup();
+        return;
+      }
+      if (scrollContainer && scrollContainer.isConnected) {
+        const containerRect = scrollContainer.getBoundingClientRect();
+        if (
+          domRect.bottom <= containerRect.top + 2 ||
+          domRect.top >= containerRect.bottom - 2
+        ) {
+          closeLookup();
+          return;
+        }
+      }
+
+      const nextRect = toAnchorRectLike(domRect);
+      setActiveLookup((prev) => {
+        if (!prev || anchorRectsEqual(prev.anchorRect, nextRect)) {
+          return prev;
+        }
+        return { ...prev, anchorRect: nextRect };
+      });
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncOrClose);
+    };
+
+    scheduleSync();
+    scrollContainer?.addEventListener("scroll", scheduleSync, { passive: true });
+    window.addEventListener("resize", scheduleSync);
+
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleSync)
+        : null;
+    observer?.observe(anchorEl);
+    if (scrollContainer) {
+      observer?.observe(scrollContainer);
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      scrollContainer?.removeEventListener("scroll", scheduleSync);
+      window.removeEventListener("resize", scheduleSync);
+      observer?.disconnect();
+    };
+  }, [
+    activeLookupUtteranceId,
+    closeLookup,
+    searchOpen,
+    selectedSessionId,
+    showFurigana,
+    utterances,
+  ]);
+
   const handleSaveVocab = useCallback(
     async (payload: WordLookupSavePayload): Promise<boolean> => {
       if (!isTauriRuntime()) {
-        onNotice(null, "浏览器预览模式无法写入本地生词本。");
-        return false;
+        const msg = "浏览器预览模式无法写入本地生词本。";
+        onNotice(null, msg);
+        throw new Error(msg);
       }
       const lemma =
         payload.token.lemma.trim() || payload.token.surface.trim();
-      if (!lemma) return false;
+      if (!lemma) {
+        throw new Error("缺少有效词条，无法收藏。");
+      }
       try {
         await ipc.vocabAdd({
           lemma,
@@ -560,14 +657,13 @@ export function HistoryView({
           source_utterance_id: payload.sentenceContext.utteranceId,
           duplicate_strategy: "update_existing",
         });
-        setSavedLemmaMap((prev) => ({ ...prev, [lemma]: true }));
-        await onVocabMutated();
-        onNotice(`已收藏「${lemma}」至生词本`, null);
-        return true;
       } catch (err) {
         onNotice(null, `收藏生词失败：${parseAppError(err).message}`);
-        return false;
+        throw err;
       }
+      onNotice(`已收藏「${lemma}」至生词本`, null);
+      void onVocabMutated().catch(() => {});
+      return true;
     },
     [onNotice, onVocabMutated],
   );
@@ -592,16 +688,11 @@ export function HistoryView({
     };
   }, [activeLookup]);
 
-  const activeLookupIsSaved = useMemo(() => {
-    if (!activeLookup) return undefined;
-    const lemma =
-      activeLookup.token.lemma.trim() || activeLookup.token.surface.trim();
-    return savedLemmaMap[lemma];
-  }, [activeLookup, savedLemmaMap]);
-
   const shouldIgnoreOutsideClick = useCallback((target: EventTarget | null) => {
     if (!(target instanceof Element)) return false;
-    return Boolean(target.closest("[data-review-subtitle-tokens]"));
+    return Boolean(
+      target.closest("[data-review-subtitle-tokens] [role='button']"),
+    );
   }, []);
 
   return (
@@ -1066,14 +1157,13 @@ export function HistoryView({
         token={activeLookup?.token ?? null}
         sentenceContext={lookupSentenceContext}
         mode="workbench"
-        onClose={() => setActiveLookup(null)}
+        onClose={closeLookup}
         onSaveVocab={handleSaveVocab}
-        isSavedVocab={activeLookupIsSaved}
         shouldIgnoreOutsideClick={shouldIgnoreOutsideClick}
         onOpenDictionarySettings={
           onNavigateSettings
             ? () => {
-                setActiveLookup(null);
+                closeLookup();
                 onNavigateSettings();
               }
             : undefined

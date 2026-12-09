@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, State};
 
 use crate::asr::{parse_asr_provider_kind, ActiveBackendInfo, ConnectionTestResult, LocalModelInfo};
 use crate::audio::{
     detect_os_info, AudioCaptureCapabilities, AudioInputDevice, AudioOutputDevice,
     AudioProcessSession, AudioRuntimeStatus, AudioSourceMode,
 };
-use crate::config::{AppConfig, AsrProviderKind, LlmProviderEndpoint, SubtitleDisplayMode};
+use crate::config::{
+    AppConfig, AsrProviderKind, LlmProviderEndpoint, ScenePreset, SubtitleDisplayMode, ThemeMode,
+};
 use crate::dictionary::{AiExplainRequest, DictLookupResult, DictionaryInfo};
 use crate::error::{AppError, AppResult};
 use crate::glossary::{
@@ -58,20 +60,121 @@ pub async fn config_get(state: State<'_, AppState>) -> AppResult<AppConfig> {
 
 #[tauri::command]
 pub async fn config_update(
-    app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> AppResult<AppConfig> {
     let store = state.config.clone();
-    let updated = tauri::async_runtime::spawn_blocking(move || store.update(config))
+    tauri::async_runtime::spawn_blocking(move || store.update(config))
         .await
-        .map_err(|err| AppError::Internal(err.to_string()))??;
-    state.overlay.on_config_updated(&app, &updated);
-    state.translation.on_config_updated(&updated);
-    state.storage.enqueue_enforce_quota();
-    let _ = app.emit("config:updated", &updated);
-    crate::tray::refresh_tray_menu(&app);
-    Ok(updated)
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically updates only `config.theme` against the latest persisted config (avoids full-config Lost Update).
+#[tauri::command]
+pub async fn config_set_theme(
+    state: State<'_, AppState>,
+    theme: ThemeMode,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.update_with(|cfg| {
+            cfg.theme = theme;
+        })
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically upserts a scene preset against the latest persisted config and optionally activates it.
+/// Preserves `overlay.click_through_locked` (which is only triggered on capture start).
+#[tauri::command]
+pub async fn scene_preset_upsert(
+    state: State<'_, AppState>,
+    preset: ScenePreset,
+    activate: bool,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.update_with(|cfg| {
+            if let Some(slot) = cfg.scene_presets.iter_mut().find(|p| p.id == preset.id) {
+                *slot = preset.clone();
+            } else {
+                cfg.scene_presets.push(preset.clone());
+            }
+            if activate || cfg.active_scene_preset_id == preset.id {
+                cfg.active_scene_preset_id = preset.id.clone();
+                cfg.translation.enabled = preset.translation_enabled;
+                cfg.overlay.display_mode = preset.display_mode;
+                cfg.overlay.show_furigana = preset.show_furigana;
+                cfg.overlay.opacity = preset.overlay_opacity.clamp(0.0, 1.0);
+                cfg.overlay.max_lines = preset.overlay_max_lines.clamp(1, 3);
+                cfg.overlay.font_size = preset.overlay_font_size.clamp(14, 48);
+            }
+        })
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// Atomically deletes a custom scene preset against the latest persisted config, falling back
+/// cleanly to `idol_live` (or the first remaining preset) if the deleted preset was active.
+#[tauri::command]
+pub async fn scene_preset_delete(state: State<'_, AppState>, id: String) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut validation_err: Option<AppError> = None;
+        let updated = store.update_with_if_changed(|cfg| {
+            let Some(target) = cfg.scene_presets.iter().find(|p| p.id == id) else {
+                validation_err = Some(AppError::NotFound(format!("scene preset not found: {id}")));
+                return false;
+            };
+            if target.is_builtin {
+                validation_err = Some(AppError::InvalidInput(
+                    "内置场景预设不允许删除，请使用「恢复默认」".to_string(),
+                ));
+                return false;
+            }
+            let remaining: Vec<ScenePreset> = cfg
+                .scene_presets
+                .iter()
+                .filter(|p| p.id != id)
+                .cloned()
+                .collect();
+            let Some(fallback) = remaining
+                .iter()
+                .find(|p| p.id == "idol_live")
+                .or_else(|| remaining.first())
+                .cloned()
+            else {
+                validation_err = Some(AppError::InvalidInput(
+                    "至少需保留一个场景预设".to_string(),
+                ));
+                return false;
+            };
+
+            let was_active = cfg.active_scene_preset_id == id;
+            cfg.scene_presets = remaining;
+            if was_active {
+                cfg.active_scene_preset_id = fallback.id.clone();
+                cfg.translation.enabled = fallback.translation_enabled;
+                cfg.overlay.display_mode = fallback.display_mode;
+                cfg.overlay.show_furigana = fallback.show_furigana;
+                cfg.overlay.opacity = fallback.overlay_opacity.clamp(0.0, 1.0);
+                cfg.overlay.max_lines = fallback.overlay_max_lines.clamp(1, 3);
+                cfg.overlay.font_size = fallback.overlay_font_size.clamp(14, 48);
+            }
+            true
+        })?;
+        if let Some(err) = validation_err {
+            return Err(err);
+        }
+        match updated {
+            Some(cfg) => Ok(cfg),
+            None => store.get(),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
@@ -111,9 +214,25 @@ pub async fn glossary_update_profile(
 #[tauri::command]
 pub async fn glossary_delete_profile(state: State<'_, AppState>, id: String) -> AppResult<()> {
     let store = state.glossary.clone();
-    tauri::async_runtime::spawn_blocking(move || store.delete_profile(&id))
-        .await
-        .map_err(|err| AppError::Internal(err.to_string()))??;
+    let config_store = state.config.clone();
+    let id_for_delete = id.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {
+        store.delete_profile(&id_for_delete)?;
+        // Atomically clear dangling `glossary_profile_id` references against the latest config.
+        let _ = config_store.update_with_if_changed(|cfg| {
+            let mut changed = false;
+            for preset in &mut cfg.scene_presets {
+                if preset.glossary_profile_id.as_deref() == Some(id_for_delete.as_str()) {
+                    preset.glossary_profile_id = None;
+                    changed = true;
+                }
+            }
+            changed
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))??;
     state.asr.refresh_glossary_prompt(&state.glossary).await;
     Ok(())
 }
@@ -190,24 +309,94 @@ pub async fn glossary_import(
     let store = state.glossary.clone();
     let result = tauri::async_runtime::spawn_blocking(move || match format {
         GlossaryFormat::Json => store.import_profile_json(&payload),
-        GlossaryFormat::Csv => {
-            let target_id = match profile_id.filter(|id| !id.trim().is_empty()) {
-                Some(id) => id,
-                None => {
-                    let created = store.create_profile(
-                        "Imported CSV Glossary".to_string(),
-                        "Imported from CSV".to_string(),
-                    )?;
-                    created.id
-                }
-            };
-            store.import_profile_csv(&target_id, &payload)
-        }
+        GlossaryFormat::Csv => store.import_profile_csv_or_create(
+            profile_id.as_deref(),
+            "Imported CSV Glossary",
+            "Imported from CSV",
+            &payload,
+        ),
     })
     .await
     .map_err(|err| AppError::Internal(err.to_string()))??;
     state.asr.refresh_glossary_prompt(&state.glossary).await;
     Ok(result)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverlaySettingsPatch {
+    pub display_mode: Option<SubtitleDisplayMode>,
+    pub show_furigana: Option<bool>,
+    pub click_through_locked: Option<bool>,
+    pub opacity: Option<f32>,
+    pub max_lines: Option<u8>,
+    pub font_size: Option<u32>,
+    pub ruby_size: Option<u32>,
+}
+
+#[tauri::command]
+pub async fn overlay_patch_settings(
+    state: State<'_, AppState>,
+    patch: OverlaySettingsPatch,
+) -> AppResult<AppConfig> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = store.update_with_if_changed(|cfg| {
+            let mut changed = false;
+            if let Some(mode) = patch.display_mode {
+                if cfg.overlay.display_mode != mode {
+                    cfg.overlay.display_mode = mode;
+                    changed = true;
+                }
+            }
+            if let Some(furigana) = patch.show_furigana {
+                if cfg.overlay.show_furigana != furigana {
+                    cfg.overlay.show_furigana = furigana;
+                    changed = true;
+                }
+            }
+            if let Some(locked) = patch.click_through_locked {
+                if cfg.overlay.click_through_locked != locked {
+                    cfg.overlay.click_through_locked = locked;
+                    changed = true;
+                }
+            }
+            if let Some(opacity) = patch.opacity {
+                let clamped = opacity.clamp(0.0, 1.0);
+                if (cfg.overlay.opacity - clamped).abs() > f32::EPSILON {
+                    cfg.overlay.opacity = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(max_lines) = patch.max_lines {
+                let clamped = max_lines.clamp(1, 3);
+                if cfg.overlay.max_lines != clamped {
+                    cfg.overlay.max_lines = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(font_size) = patch.font_size {
+                let clamped = font_size.clamp(14, 48);
+                if cfg.overlay.font_size != clamped {
+                    cfg.overlay.font_size = clamped;
+                    changed = true;
+                }
+            }
+            if let Some(ruby_size) = patch.ruby_size {
+                let clamped = ruby_size.clamp(8, 24);
+                if cfg.overlay.ruby_size != clamped {
+                    cfg.overlay.ruby_size = clamped;
+                    changed = true;
+                }
+            }
+            changed
+        })?;
+        match updated {
+            Some(cfg) => Ok(cfg),
+            None => store.get(),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
@@ -216,7 +405,12 @@ pub async fn overlay_toggle_visibility(
     state: State<'_, AppState>,
     visible: bool,
 ) -> AppResult<bool> {
-    let actual = state.overlay.set_visibility(&app, visible)?;
+    let overlay = state.overlay.clone();
+    let app_for_task = app.clone();
+    let actual =
+        tauri::async_runtime::spawn_blocking(move || overlay.set_visibility(&app_for_task, visible))
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))??;
     crate::tray::refresh_tray_menu(&app);
     Ok(actual)
 }
@@ -272,7 +466,10 @@ pub async fn overlay_set_geometry(
     width: f64,
     height: f64,
 ) -> AppResult<OverlayBounds> {
-    state.overlay.set_geometry(&app, x, y, width, height)
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.set_geometry(&app, x, y, width, height))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
@@ -341,11 +538,12 @@ pub async fn audio_get_status(state: State<'_, AppState>) -> AppResult<AudioRunt
 #[tauri::command]
 pub async fn preview_capture_window(
     pid: u32,
+    window_hwnd: Option<u64>,
     max_width: Option<u32>,
 ) -> AppResult<tauri::ipc::Response> {
     let width = max_width.unwrap_or(480);
     let payload = tauri::async_runtime::spawn_blocking(move || {
-        crate::preview::capture_process_window_preview(pid, width)
+        crate::preview::capture_process_window_preview(pid, window_hwnd, width)
     })
     .await
     .map_err(|err| AppError::Internal(err.to_string()))?;
@@ -406,16 +604,14 @@ pub async fn asr_get_backend_info(state: State<'_, AppState>) -> AppResult<Activ
 
 #[tauri::command]
 pub async fn asr_select_backend(
-    app: AppHandle,
     state: State<'_, AppState>,
     preference: String,
 ) -> AppResult<ActiveBackendInfo> {
     let asr = state.asr.clone();
-    let (info, updated_cfg) =
+    let (info, _updated_cfg) =
         tauri::async_runtime::spawn_blocking(move || asr.select_backend(&preference))
             .await
             .map_err(|err| AppError::Internal(err.to_string()))??;
-    let _ = app.emit("config:updated", &updated_cfg);
     Ok(info)
 }
 
@@ -433,9 +629,14 @@ pub async fn asr_start_local(
 
 #[tauri::command]
 pub async fn asr_stop_local(state: State<'_, AppState>) -> AppResult<()> {
+    let stop_res = state.asr.stop_local().await;
+    let _ = state
+        .translation
+        .drain_in_flight(std::time::Duration::from_secs(3))
+        .await;
     state.translation.cancel_all();
     state.translation.clear_context();
-    state.asr.stop_local().await
+    stop_res
 }
 
 #[tauri::command]
@@ -457,22 +658,25 @@ pub async fn asr_start(
 
 #[tauri::command]
 pub async fn asr_stop(state: State<'_, AppState>) -> AppResult<()> {
+    let stop_res = state.asr.stop().await;
+    let _ = state
+        .translation
+        .drain_in_flight(std::time::Duration::from_secs(3))
+        .await;
     state.translation.cancel_all();
     state.translation.clear_context();
-    state.asr.stop().await
+    stop_res
 }
 
 #[tauri::command]
 pub async fn asr_switch_provider(
-    app: AppHandle,
     state: State<'_, AppState>,
     provider: String,
 ) -> AppResult<AsrProviderKind> {
-    let (active_kind, updated_cfg) = state
+    let (active_kind, _updated_cfg) = state
         .asr
         .switch_provider(&provider, state.audio.as_ref(), &state.glossary)
         .await?;
-    let _ = app.emit("config:updated", &updated_cfg);
     Ok(active_kind)
 }
 

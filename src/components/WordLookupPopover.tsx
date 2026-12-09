@@ -200,16 +200,24 @@ export function WordLookupPopover({
   const isVisible = (open ?? true) && token !== null && anchorRect !== null;
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusElRef = useRef<HTMLElement | null>(null);
   const lookupSeqRef = useRef(0);
   const explainSeqRef = useRef(0);
   const activeExplainIdRef = useRef<string | null>(null);
   const activeExplainStatusRef = useRef<AiExplainStatus>("idle");
+  const explainListenerReadyRef = useRef<Promise<boolean> | null>(null);
+  const explainListenerErrorRef = useRef<string | null>(null);
+  const vocabVersionRef = useRef<Map<string, number>>(new Map());
+  const savingKeysRef = useRef<Set<string>>(new Set());
   const feedbackTimerRef = useRef<number | null>(null);
   const lastTokenKeyRef = useRef<string | null>(null);
 
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
-  const [entries, setEntries] = useState<DictLookupEntry[]>([]);
+  const [lookupResult, setLookupResult] = useState<{
+    tokenKey: string | null;
+    entries: DictLookupEntry[];
+  }>({ tokenKey: null, entries: [] });
   const [activeDictId, setActiveDictId] = useState<string>("all");
   const [collapsedDictIds, setCollapsedDictIds] = useState<string[]>([]);
 
@@ -218,7 +226,7 @@ export function WordLookupPopover({
   const [aiText, setAiText] = useState("");
   const [aiError, setAiError] = useState<string | null>(null);
 
-  const [savingVocab, setSavingVocab] = useState(false);
+  const [savingKeys, setSavingKeys] = useState<Record<string, boolean>>({});
   const [localSavedKeys, setLocalSavedKeys] = useState<Record<string, boolean>>({});
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -249,17 +257,59 @@ export function WordLookupPopover({
 
   const savedKey = token ? `${headword}::${reading}` : "";
   const isSaved = isSavedVocab ?? Boolean(savedKey && localSavedKeys[savedKey]);
+  const isSavingCurrent = Boolean(savedKey && savingKeys[savedKey]);
+  const isCurrentLookupPending =
+    Boolean(tokenKey) && (lookupLoading || lookupResult.tokenKey !== tokenKey);
+  const entries = useMemo(
+    () => (tokenKey && lookupResult.tokenKey === tokenKey ? lookupResult.entries : []),
+    [lookupResult.entries, lookupResult.tokenKey, tokenKey],
+  );
 
-  const showTransientNotice = useCallback((message: string) => {
-    setActionNotice(message);
-    if (feedbackTimerRef.current !== null) {
-      window.clearTimeout(feedbackTimerRef.current);
-    }
-    feedbackTimerRef.current = window.setTimeout(() => {
-      setActionNotice(null);
-      feedbackTimerRef.current = null;
-    }, 2600);
+  const bumpVocabVersion = useCallback((key: string): number => {
+    const next = (vocabVersionRef.current.get(key) ?? 0) + 1;
+    vocabVersionRef.current.set(key, next);
+    return next;
   }, []);
+
+  const showTransientNotice = useCallback(
+    (message: string, targetTokenKey?: string | null) => {
+      if (
+        targetTokenKey !== undefined &&
+        lastTokenKeyRef.current !== targetTokenKey
+      ) {
+        return;
+      }
+      setActionNotice(message);
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+      feedbackTimerRef.current = window.setTimeout(() => {
+        setActionNotice(null);
+        feedbackTimerRef.current = null;
+      }, 2600);
+    },
+    [],
+  );
+
+  const closeWithFocusRestore = useCallback(() => {
+    const focusInsidePopover = Boolean(
+      popoverRef.current &&
+        document.activeElement &&
+        popoverRef.current.contains(document.activeElement),
+    );
+    const targetToRestore = focusInsidePopover
+      ? restoreFocusElRef.current
+      : null;
+    restoreFocusElRef.current = null;
+    onClose();
+    if (targetToRestore) {
+      queueMicrotask(() => {
+        if (targetToRestore.isConnected) {
+          targetToRestore.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, [onClose]);
 
   const cancelActiveExplain = useCallback((markCancelled: boolean) => {
     const reqId = activeExplainIdRef.current;
@@ -279,10 +329,16 @@ export function WordLookupPopover({
 
   // Subscribe to AI context explanation stream deltas once while mounted.
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      explainListenerReadyRef.current = null;
+      explainListenerErrorRef.current = null;
+      return;
+    }
     let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+    explainListenerErrorRef.current = null;
 
-    const unlistenPromise = ipc
+    const readyPromise = ipc
       .onDictAiExplainDelta((event) => {
         if (disposed) return;
         if (!activeExplainIdRef.current || event.request_id !== activeExplainIdRef.current) {
@@ -311,11 +367,30 @@ export function WordLookupPopover({
           }
         }
       })
-      .catch(() => () => {});
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return false;
+        }
+        unlistenFn = fn;
+        return true;
+      })
+      .catch((err) => {
+        if (!disposed) {
+          explainListenerErrorRef.current =
+            parseAppError(err).message || "无法订阅 AI 语境解析事件流";
+        }
+        return false;
+      });
+
+    explainListenerReadyRef.current = readyPromise;
 
     return () => {
       disposed = true;
-      void unlistenPromise.then((fn) => fn());
+      explainListenerReadyRef.current = null;
+      if (unlistenFn) {
+        unlistenFn();
+      }
     };
   }, []);
 
@@ -330,15 +405,16 @@ export function WordLookupPopover({
     };
   }, [cancelActiveExplain, onRectsChange]);
 
-  const runLookup = useCallback((target: SubtitleToken) => {
+  const runLookup = useCallback((target: SubtitleToken, targetTokenKey: string) => {
     const seq = ++lookupSeqRef.current;
     setLookupLoading(true);
     setLookupError(null);
+    setLookupResult({ tokenKey: targetTokenKey, entries: [] });
     setActiveDictId("all");
     setCollapsedDictIds([]);
 
     if (!isTauriRuntime()) {
-      setEntries([]);
+      setLookupResult({ tokenKey: targetTokenKey, entries: [] });
       setLookupLoading(false);
       return;
     }
@@ -350,13 +426,13 @@ export function WordLookupPopover({
       .dictLookup(target.surface, lemma, readingArg)
       .then((res) => {
         if (lookupSeqRef.current !== seq) return;
-        setEntries(res.entries ?? []);
+        setLookupResult({ tokenKey: targetTokenKey, entries: res.entries ?? [] });
         setLookupLoading(false);
       })
       .catch((err) => {
         if (lookupSeqRef.current !== seq) return;
         const parsed = parseAppError(err);
-        setEntries([]);
+        setLookupResult({ tokenKey: targetTokenKey, entries: [] });
         setLookupError(parsed.message || "本地词典查询失败");
         setLookupLoading(false);
       });
@@ -369,6 +445,10 @@ export function WordLookupPopover({
         cancelActiveExplain(false);
         lastTokenKeyRef.current = null;
       }
+      lookupSeqRef.current += 1;
+      setLookupLoading(false);
+      setLookupError(null);
+      setLookupResult({ tokenKey: null, entries: [] });
       setAiOpen(false);
       setAiStatus("idle");
       setAiText("");
@@ -388,7 +468,7 @@ export function WordLookupPopover({
       setAiError(null);
       setActionNotice(null);
 
-      runLookup(token);
+      runLookup(token, tokenKey);
     }
   }, [cancelActiveExplain, isVisible, runLookup, token, tokenKey]);
 
@@ -398,10 +478,16 @@ export function WordLookupPopover({
       return;
     }
     let cancelled = false;
+    const versionAtStart = vocabVersionRef.current.get(savedKey) ?? 0;
     void ipc
       .vocabExists(headword)
       .then((existing) => {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          (vocabVersionRef.current.get(savedKey) ?? 0) !== versionAtStart
+        ) {
+          return;
+        }
         setLocalSavedKeys((prev) => ({
           ...prev,
           [savedKey]: Boolean(existing),
@@ -413,7 +499,7 @@ export function WordLookupPopover({
     };
   }, [headword, isSavedVocab, isVisible, savedKey]);
 
-  const startAiExplain = useCallback(() => {
+  const startAiExplain = useCallback(async () => {
     if (!token) return;
     setAiOpen(true);
 
@@ -436,37 +522,55 @@ export function WordLookupPopover({
     // Cancel any existing stream before starting a fresh one.
     cancelActiveExplain(false);
 
-    const reqId = `explain-${Date.now()}-${++explainSeqRef.current}`;
+    const reqId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `explain-${mode}-${crypto.randomUUID()}`
+        : `explain-${mode}-${Date.now()}-${++explainSeqRef.current}-${Math.random().toString(36).slice(2, 8)}`;
     activeExplainIdRef.current = reqId;
     activeExplainStatusRef.current = "streaming";
     setAiText("");
     setAiError(null);
     setAiStatus("streaming");
 
-    void ipc
-      .dictAiExplainStream({
+    const listenerReady = await (explainListenerReadyRef.current ??
+      Promise.resolve(false));
+    if (activeExplainIdRef.current !== reqId) {
+      return;
+    }
+    if (!listenerReady) {
+      activeExplainIdRef.current = null;
+      activeExplainStatusRef.current = "error";
+      setAiError(
+        explainListenerErrorRef.current || "AI 解析事件监听未就绪，请重试。",
+      );
+      setAiStatus("error");
+      return;
+    }
+
+    try {
+      await ipc.dictAiExplainStream({
         request_id: reqId,
         surface: token.surface,
         lemma: token.lemma.trim() || token.surface,
         reading: token.reading.trim(),
         sentence_ja: sentenceJa,
         sentence_translation: sentenceContext?.translation ?? null,
-      })
-      .catch((err) => {
-        if (activeExplainIdRef.current !== reqId) return;
-        const parsed = parseAppError(err);
-        activeExplainIdRef.current = null;
-        activeExplainStatusRef.current = "error";
-        setAiError(parsed.message || "AI 语境解析启动失败，请检查模型配置。");
-        setAiStatus("error");
       });
-  }, [cancelActiveExplain, sentenceContext, token]);
+    } catch (err) {
+      if (activeExplainIdRef.current !== reqId) return;
+      const parsed = parseAppError(err);
+      activeExplainIdRef.current = null;
+      activeExplainStatusRef.current = "error";
+      setAiError(parsed.message || "AI 语境解析启动失败，请检查模型配置。");
+      setAiStatus("error");
+    }
+  }, [cancelActiveExplain, mode, sentenceContext, token]);
 
   const handleToggleAiExplain = useCallback(() => {
     if (!aiOpen) {
       setAiOpen(true);
       if (aiStatus === "idle" && !aiText) {
-        startAiExplain();
+        void startAiExplain();
       }
       return;
     }
@@ -474,8 +578,19 @@ export function WordLookupPopover({
   }, [aiOpen, aiStatus, aiText, startAiExplain]);
 
   const handleSaveVocab = useCallback(async () => {
-    if (!token || savingVocab) return;
+    if (
+      !token ||
+      !tokenKey ||
+      !savedKey ||
+      isCurrentLookupPending ||
+      savingKeysRef.current.has(savedKey)
+    ) {
+      return;
+    }
 
+    const currentTokenKey = tokenKey;
+    const currentSavedKey = savedKey;
+    const currentEntries = entries;
     const context: WordLookupSentenceContext = sentenceContext ?? {
       utteranceId: "",
       textJa: token.surface,
@@ -484,75 +599,109 @@ export function WordLookupPopover({
 
     if (!onSaveVocab) {
       if (!isTauriRuntime()) {
+        bumpVocabVersion(currentSavedKey);
         setLocalSavedKeys((prev) => {
-          const nextSaved = !prev[savedKey];
+          const nextSaved = !prev[currentSavedKey];
           showTransientNotice(
             nextSaved ? "已标记（预览模式）" : "已取消标记",
+            currentTokenKey,
           );
-          return { ...prev, [savedKey]: nextSaved };
+          return { ...prev, [currentSavedKey]: nextSaved };
         });
         return;
       }
 
       const wasSaved = Boolean(isSaved);
-      setSavingVocab(true);
+      bumpVocabVersion(currentSavedKey);
+      savingKeysRef.current.add(currentSavedKey);
+      setSavingKeys((prev) => ({ ...prev, [currentSavedKey]: true }));
       try {
         await ipc.vocabAdd({
           lemma: headword,
           surface: surface || headword,
           reading,
           pos: token.pos,
-          meaning_summary: summarizePrimaryMeaning(entries),
+          meaning_summary: summarizePrimaryMeaning(currentEntries),
           ai_note: aiText.trim() || null,
           example_sentence_ja: context.textJa,
           example_translation: context.translation ?? null,
           source_utterance_id: context.utteranceId || null,
           duplicate_strategy: "update_existing",
         });
-        setLocalSavedKeys((prev) => ({ ...prev, [savedKey]: true }));
+        bumpVocabVersion(currentSavedKey);
+        setLocalSavedKeys((prev) => ({ ...prev, [currentSavedKey]: true }));
         showTransientNotice(
           wasSaved ? "已更新生词本例句与释义" : "已收藏至生词本",
+          currentTokenKey,
         );
       } catch (err) {
         const parsed = parseAppError(err);
-        showTransientNotice(parsed.message || "收藏生词失败");
+        showTransientNotice(
+          parsed.message || "收藏生词失败",
+          currentTokenKey,
+        );
       } finally {
-        setSavingVocab(false);
+        savingKeysRef.current.delete(currentSavedKey);
+        setSavingKeys((prev) => {
+          const next = { ...prev };
+          delete next[currentSavedKey];
+          return next;
+        });
       }
       return;
     }
 
-    setSavingVocab(true);
+    bumpVocabVersion(currentSavedKey);
+    savingKeysRef.current.add(currentSavedKey);
+    setSavingKeys((prev) => ({ ...prev, [currentSavedKey]: true }));
     try {
       const result = await onSaveVocab({
         token,
         sentenceContext: context,
-        primaryMeaning: summarizePrimaryMeaning(entries),
-        entries,
+        primaryMeaning: summarizePrimaryMeaning(currentEntries),
+        entries: currentEntries,
         aiExplanation: aiText.trim() || null,
       });
+      bumpVocabVersion(currentSavedKey);
       if (typeof result === "boolean") {
-        setLocalSavedKeys((prev) => ({ ...prev, [savedKey]: result }));
-        showTransientNotice(result ? "已收藏至生词本" : "已从生词本移除");
+        setLocalSavedKeys((prev) => ({ ...prev, [currentSavedKey]: result }));
+        showTransientNotice(
+          result ? "已收藏至生词本" : "已从生词本移除",
+          currentTokenKey,
+        );
       } else {
-        showTransientNotice(isSaved ? "已更新生词本状态" : "已收藏至生词本");
+        setLocalSavedKeys((prev) => ({ ...prev, [currentSavedKey]: true }));
+        showTransientNotice(
+          isSaved ? "已更新生词本状态" : "已收藏至生词本",
+          currentTokenKey,
+        );
       }
     } catch (err) {
       const parsed = parseAppError(err);
-      showTransientNotice(parsed.message || "收藏生词失败");
+      showTransientNotice(parsed.message || "收藏生词失败", currentTokenKey);
     } finally {
-      setSavingVocab(false);
+      savingKeysRef.current.delete(currentSavedKey);
+      setSavingKeys((prev) => {
+        const next = { ...prev };
+        delete next[currentSavedKey];
+        return next;
+      });
     }
   }, [
     aiText,
+    bumpVocabVersion,
     entries,
+    headword,
+    isCurrentLookupPending,
     isSaved,
     onSaveVocab,
+    reading,
     savedKey,
-    savingVocab,
     sentenceContext,
     showTransientNotice,
+    surface,
     token,
+    tokenKey,
   ]);
 
   // Track viewport size for responsive collision clamping.
@@ -574,7 +723,7 @@ export function WordLookupPopover({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        closeWithFocusRestore();
       }
     };
 
@@ -595,14 +744,23 @@ export function WordLookupPopover({
       document.removeEventListener("keydown", handleKeyDown, true);
       document.removeEventListener("mousedown", handleMouseDown, true);
     };
-  }, [isVisible, onClose, shouldIgnoreOutsideClick]);
+  }, [closeWithFocusRestore, isVisible, onClose, shouldIgnoreOutsideClick]);
 
-  // Focus container softly on initial open so Esc works immediately.
+  // Capture triggering element before moving focus into popover so Esc/close restores it.
   useEffect(() => {
-    if (isVisible && popoverRef.current) {
+    if (!isVisible) return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      popoverRef.current &&
+      !popoverRef.current.contains(active)
+    ) {
+      restoreFocusElRef.current = active;
+    }
+    if (popoverRef.current) {
       popoverRef.current.focus({ preventScroll: true });
     }
-  }, [isVisible]);
+  }, [isVisible, tokenKey]);
 
   const effectiveMaxHeightCap =
     maxHeight ??
@@ -718,8 +876,13 @@ export function WordLookupPopover({
 
   // Pin bottom edge when placed above the word so expanding AI content grows upward
   // without ever shifting down onto the clicked word; pin top edge when placed below.
+  const spaceAbove = Math.max(0, anchorRect.top - ANCHOR_GAP - EDGE_PADDING);
+  const spaceBelow = Math.max(
+    0,
+    viewport.height - anchorRect.bottom - ANCHOR_GAP - EDGE_PADDING,
+  );
   const positionStyle: CSSProperties =
-    layout.placement === "top"
+    layout.placement === "top" && spaceAbove > 0
       ? {
           left: `${layout.left}px`,
           bottom: `${Math.max(
@@ -729,15 +892,22 @@ export function WordLookupPopover({
           width: `${layout.width}px`,
           maxHeight: `${layout.maxHeight}px`,
         }
-      : {
-          left: `${layout.left}px`,
-          top: `${Math.max(
-            EDGE_PADDING,
-            Math.round(anchorRect.bottom + ANCHOR_GAP),
-          )}px`,
-          width: `${layout.width}px`,
-          maxHeight: `${layout.maxHeight}px`,
-        };
+      : layout.placement === "bottom" && spaceBelow > 0
+        ? {
+            left: `${layout.left}px`,
+            top: `${Math.max(
+              EDGE_PADDING,
+              Math.round(anchorRect.bottom + ANCHOR_GAP),
+            )}px`,
+            width: `${layout.width}px`,
+            maxHeight: `${layout.maxHeight}px`,
+          }
+        : {
+            left: `${layout.left}px`,
+            top: `${layout.top}px`,
+            width: `${layout.width}px`,
+            maxHeight: `${layout.maxHeight}px`,
+          };
 
   return (
     <div
@@ -749,7 +919,9 @@ export function WordLookupPopover({
       style={positionStyle}
       onMouseDown={(event) => event.stopPropagation()}
       onWheel={(event) => event.stopPropagation()}
-      className={`kl-pop-in fixed z-50 flex flex-col overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] ${className}`}
+      className={`kl-pop-in fixed z-50 flex flex-col ${
+        layout.maxHeight < 170 ? "overflow-y-auto" : "overflow-hidden"
+      } rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] ${className}`}
     >
       {/* Header: lemma, reading, inflection note, POS micro-badge & close button */}
       <div className="flex shrink-0 items-start justify-between gap-2.5 px-3.5 pb-2.5 pt-3">
@@ -792,7 +964,7 @@ export function WordLookupPopover({
           aria-label="关闭查词浮层"
           title="关闭（Esc）"
           size="sm"
-          onClick={onClose}
+          onClick={closeWithFocusRestore}
           className="-mr-1 -mt-0.5"
         >
           <X className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -806,7 +978,8 @@ export function WordLookupPopover({
             size="sm"
             variant="secondary"
             active={isSaved}
-            loading={savingVocab}
+            loading={isSavingCurrent}
+            disabled={isCurrentLookupPending}
             leftIcon={
               isSaved ? (
                 <BookmarkCheck className="h-3.5 w-3.5" strokeWidth={1.6} />
@@ -870,7 +1043,7 @@ export function WordLookupPopover({
             onOpenChange={(nextOpen) => {
               setAiOpen(nextOpen);
               if (nextOpen && aiStatus === "idle" && !aiText) {
-                startAiExplain();
+                void startAiExplain();
               }
             }}
             className="!rounded-none !border-0 !border-b !border-[var(--border-subtle)] !bg-[color-mix(in_srgb,var(--bg-subtle)_52%,transparent)]"
@@ -916,7 +1089,7 @@ export function WordLookupPopover({
                   ) : (
                     <button
                       type="button"
-                      onClick={startAiExplain}
+                      onClick={() => void startAiExplain()}
                       className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors duration-[130ms] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                     >
                       <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
@@ -949,7 +1122,7 @@ export function WordLookupPopover({
         )}
 
         {/* Multi-dictionary filter pills when 2+ dictionaries matched */}
-        {!lookupLoading && dictionaryGroups.length > 1 && (
+        {!isCurrentLookupPending && dictionaryGroups.length > 1 && (
           <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] px-3.5 py-2">
             <button
               type="button"
@@ -984,7 +1157,7 @@ export function WordLookupPopover({
         )}
 
         {/* Local dictionary lookup results */}
-        {lookupLoading ? (
+        {isCurrentLookupPending ? (
           <div className="space-y-2.5 px-3.5 py-4" aria-label="正在查询本地词典">
             <div className="h-3 w-24 rounded-full bg-[var(--bg-subtle)]" />
             <div className="h-3 w-11/12 rounded-full bg-[var(--bg-subtle)]" />
@@ -1001,7 +1174,7 @@ export function WordLookupPopover({
                 size="sm"
                 variant="secondary"
                 leftIcon={<RotateCcw className="h-3 w-3" strokeWidth={1.5} />}
-                onClick={() => runLookup(token)}
+                onClick={() => tokenKey && runLookup(token, tokenKey)}
               >
                 重试查词
               </Button>
@@ -1009,7 +1182,7 @@ export function WordLookupPopover({
                 size="sm"
                 variant="ghost"
                 leftIcon={<Sparkles className="h-3 w-3" strokeWidth={1.5} />}
-                onClick={startAiExplain}
+                onClick={() => void startAiExplain()}
               >
                 使用 AI 解析
               </Button>
@@ -1134,7 +1307,7 @@ export function WordLookupPopover({
                 size="sm"
                 variant="primary"
                 leftIcon={<Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />}
-                onClick={startAiExplain}
+                onClick={() => void startAiExplain()}
               >
                 AI 语境解析
               </Button>

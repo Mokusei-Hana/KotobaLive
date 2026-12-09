@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
@@ -35,15 +34,33 @@ struct InFlightExplain {
     abort_handle: Option<ExplainAbortHandle>,
 }
 
+struct ExplainCoordinatorState {
+    closed: bool,
+    next_task_id: u64,
+    in_flight: HashMap<String, InFlightExplain>,
+}
+
+impl ExplainCoordinatorState {
+    fn is_task_active(&self, request_id: &str, task_id: u64) -> bool {
+        !self.closed
+            && self
+                .in_flight
+                .get(request_id)
+                .is_some_and(|task| task.task_id == task_id)
+    }
+}
+
 /// Manages streaming AI context explanation requests using `config.translation.explain_model`
 /// (with `explain_follows_realtime` support) and reuses T08's pooled `OpenAiCompatLlmClient`.
+///
+/// Lock order: whenever both locks are needed, acquire `emit_lock` BEFORE `state`.
 pub struct AiExplainCoordinator {
     config: Arc<ConfigStore>,
     glossary: GlossaryStore,
     llm_client: Arc<OpenAiCompatLlmClient>,
     event_sink: Arc<dyn DictionaryEventSink>,
-    in_flight: Arc<Mutex<HashMap<String, InFlightExplain>>>,
-    next_task_id: AtomicU64,
+    emit_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<ExplainCoordinatorState>>,
 }
 
 impl AiExplainCoordinator {
@@ -58,20 +75,24 @@ impl AiExplainCoordinator {
             glossary,
             llm_client,
             event_sink,
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-            next_task_id: AtomicU64::new(1),
+            emit_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(ExplainCoordinatorState {
+                closed: false,
+                next_task_id: 1,
+                in_flight: HashMap::new(),
+            })),
         }
     }
 
     /// Starts a streaming AI context explanation task in the background and returns immediately.
     /// Incremental deltas and terminal completion/error status are emitted via `dict:ai-explain-delta`.
     pub fn start_stream(self: &Arc<Self>, req: AiExplainRequest) -> AppResult<()> {
-        let request_id = req.request_id.trim().to_string();
-        if request_id.is_empty() {
+        if req.request_id.trim().is_empty() {
             return Err(AppError::InvalidInput(
                 "request_id cannot be empty".to_string(),
             ));
         }
+        let request_id = req.request_id.clone();
         if req.surface.trim().is_empty() && req.lemma.trim().is_empty() {
             return Err(AppError::InvalidInput(
                 "surface or lemma must be non-empty".to_string(),
@@ -85,7 +106,13 @@ impl AiExplainCoordinator {
 
         let cfg = self.config.get()?;
         let (profile, target_language, glossary_profile_id) = resolve_explain_runtime(&cfg);
-        let (task_id, cancel_tx, cancel_rx) = self.register_in_flight(&request_id);
+        let (task_id, cancel_tx, cancel_rx, prev_task) = self.register_in_flight(&request_id)?;
+        if let Some(prev) = prev_task {
+            let _ = prev.cancel_tx.send(true);
+            if let Some(handle) = prev.abort_handle {
+                handle.abort();
+            }
+        }
 
         let coord = Arc::clone(self);
         let req_id_for_task = request_id.clone();
@@ -109,11 +136,13 @@ impl AiExplainCoordinator {
             Err(_) => ExplainAbortHandle::Tauri(tauri::async_runtime::spawn(fut)),
         };
 
-        if let Ok(mut map) = self.in_flight.lock() {
-            if let Some(entry) = map.get_mut(&request_id) {
-                if entry.task_id == task_id {
-                    entry.abort_handle = Some(abort_handle);
-                    return Ok(());
+        if let Ok(mut state) = self.state.lock() {
+            if !state.closed {
+                if let Some(entry) = state.in_flight.get_mut(&request_id) {
+                    if entry.task_id == task_id {
+                        entry.abort_handle = Some(abort_handle);
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -125,11 +154,12 @@ impl AiExplainCoordinator {
 
     /// Immediately cancels an in-flight AI context explanation stream.
     pub fn cancel(&self, request_id: &str) -> bool {
+        let _emit_guard = self.emit_lock.lock();
         let removed = self
-            .in_flight
+            .state
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(request_id));
+            .and_then(|mut state| state.in_flight.remove(request_id));
 
         let Some(task) = removed else {
             return false;
@@ -150,13 +180,27 @@ impl AiExplainCoordinator {
         true
     }
 
-    /// Cancels all active AI context explanation streams (e.g. on app shutdown).
+    /// Cancels all active AI context explanation streams without closing the coordinator.
     pub fn cancel_all(&self) {
+        self.drain_all(false);
+    }
+
+    /// Permanently closes the coordinator for app shutdown, rejecting any subsequent stream
+    /// registrations and cancelling all currently active streams atomically.
+    pub fn shutdown(&self) {
+        self.drain_all(true);
+    }
+
+    fn drain_all(&self, mark_closed: bool) {
+        let _emit_guard = self.emit_lock.lock();
         let drained: Vec<(String, InFlightExplain)> = {
-            let Ok(mut map) = self.in_flight.lock() else {
+            let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            map.drain().collect()
+            if mark_closed {
+                state.closed = true;
+            }
+            state.in_flight.drain().collect()
         };
 
         for (request_id, task) in drained {
@@ -174,46 +218,78 @@ impl AiExplainCoordinator {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn register_in_flight(
         &self,
         request_id: &str,
-    ) -> (u64, watch::Sender<bool>, watch::Receiver<bool>) {
-        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-
-        if let Ok(mut map) = self.in_flight.lock() {
-            if let Some(prev) = map.insert(
-                request_id.to_string(),
-                InFlightExplain {
-                    task_id,
-                    cancel_tx: cancel_tx.clone(),
-                    abort_handle: None,
-                },
-            ) {
-                let _ = prev.cancel_tx.send(true);
-                if let Some(handle) = prev.abort_handle {
-                    handle.abort();
-                }
-            }
+    ) -> AppResult<(
+        u64,
+        watch::Sender<bool>,
+        watch::Receiver<bool>,
+        Option<InFlightExplain>,
+    )> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AppError::Internal("explain state lock poisoned".to_string()))?;
+        if state.closed {
+            return Err(AppError::Dictionary(
+                "应用正在退出，已中止 AI 语境解析".to_string(),
+            ));
         }
 
-        (task_id, cancel_tx, cancel_rx)
+        let task_id = state.next_task_id;
+        state.next_task_id = state.next_task_id.wrapping_add(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let prev = state.in_flight.insert(
+            request_id.to_string(),
+            InFlightExplain {
+                task_id,
+                cancel_tx: cancel_tx.clone(),
+                abort_handle: None,
+            },
+        );
+        Ok((task_id, cancel_tx, cancel_rx, prev))
     }
 
     fn remove_in_flight(&self, request_id: &str, task_id: u64) {
-        if let Ok(mut map) = self.in_flight.lock() {
-            if map.get(request_id).is_some_and(|t| t.task_id == task_id) {
-                map.remove(request_id);
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .in_flight
+                .get(request_id)
+                .is_some_and(|t| t.task_id == task_id)
+            {
+                state.in_flight.remove(request_id);
             }
         }
+    }
+
+    fn is_task_active(&self, request_id: &str, task_id: u64, cancel_rx: &watch::Receiver<bool>) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        self.state
+            .lock()
+            .map(|s| s.is_task_active(request_id, task_id))
+            .unwrap_or(false)
     }
 
     async fn load_glossary_block(&self, preset_glossary_id: Option<String>) -> String {
         let glossary = self.glossary.clone();
         match tokio::task::spawn_blocking(move || {
             if let Some(pid) = preset_glossary_id {
-                if let Ok(Some(formatted)) = glossary.format_profile_for_translation_prompt(&pid) {
-                    return formatted;
+                match glossary.format_profile_for_translation_prompt(&pid) {
+                    Ok(Some(formatted)) => return formatted,
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            profile_id = %pid,
+                            error = %err,
+                            "Failed to load scene glossary profile for AI explain"
+                        );
+                        return String::new();
+                    }
                 }
             }
             glossary.format_for_translation_prompt().unwrap_or_default()
@@ -239,8 +315,13 @@ impl AiExplainCoordinator {
         task_id: u64,
         cancel_rx: watch::Receiver<bool>,
     ) {
+        if !self.is_task_active(&request_id, task_id, &cancel_rx) {
+            self.remove_in_flight(&request_id, task_id);
+            return;
+        }
+
         let glossary_block = self.load_glossary_block(glossary_profile_id).await;
-        if *cancel_rx.borrow() {
+        if !self.is_task_active(&request_id, task_id, &cancel_rx) {
             self.remove_in_flight(&request_id, task_id);
             return;
         }
@@ -251,12 +332,25 @@ impl AiExplainCoordinator {
         let acc_for_cb = Arc::clone(&accumulated);
         let sink_for_cb = Arc::clone(&self.event_sink);
         let req_id_for_cb = request_id.clone();
+        let emit_lock_for_cb = Arc::clone(&self.emit_lock);
+        let state_for_cb = Arc::clone(&self.state);
         let cancel_for_cb = cancel_rx.clone();
 
         let result = self
             .llm_client
             .stream_chat_completion(&profile, &messages, Some(cancel_rx.clone()), move |delta| {
                 if delta.is_empty() || *cancel_for_cb.borrow() {
+                    return;
+                }
+                let Ok(_emit_guard) = emit_lock_for_cb.lock() else {
+                    return;
+                };
+                let active = !*cancel_for_cb.borrow()
+                    && state_for_cb
+                        .lock()
+                        .map(|s| s.is_task_active(&req_id_for_cb, task_id))
+                        .unwrap_or(false);
+                if !active {
                     return;
                 }
                 let full_text = match acc_for_cb.lock() {
@@ -276,9 +370,20 @@ impl AiExplainCoordinator {
             })
             .await;
 
-        self.remove_in_flight(&request_id, task_id);
+        let _emit_guard = self.emit_lock.lock();
+        let active = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if *cancel_rx.borrow() || !state.is_task_active(&request_id, task_id) {
+                false
+            } else {
+                state.in_flight.remove(&request_id);
+                true
+            }
+        };
 
-        if *cancel_rx.borrow() {
+        if !active {
             return;
         }
 
@@ -324,8 +429,9 @@ impl AiExplainCoordinator {
 
 impl Drop for AiExplainCoordinator {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.in_flight.lock() {
-            for (_, task) in map.drain() {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            for (_, task) in state.in_flight.drain() {
                 let _ = task.cancel_tx.send(true);
                 if let Some(handle) = task.abort_handle {
                     handle.abort();
@@ -692,6 +798,18 @@ mod tests {
         assert_eq!(reqs[0].body["model"], "shared-fast-model");
         let sys = reqs[0].body["messages"][0]["content"].as_str().unwrap();
         assert!(sys.contains("保留的独立解析指令"));
+
+        // Shutting down coordinator rejects subsequent registrations cleanly.
+        coord.shutdown();
+        let after_shutdown = coord.start_stream(AiExplainRequest {
+            request_id: "exp-after-shutdown".to_string(),
+            surface: "ありがとう".to_string(),
+            lemma: "ありがとう".to_string(),
+            reading: "ありがとう".to_string(),
+            sentence_ja: "応援ありがとう！".to_string(),
+            sentence_translation: None,
+        });
+        assert!(after_shutdown.is_err());
 
         server.abort();
     }

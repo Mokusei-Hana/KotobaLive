@@ -257,6 +257,10 @@ pub fn install_whisper_logging() {
 /// Ensures statically compiled GPU backends will not trigger a Windows delay-load SEH
 /// exception inside `ggml_backend_registry` when the corresponding GPU runtime DLL is
 /// physically missing from the machine.
+///
+/// Note: For CUDA builds, `ggml-cuda` only requires the delay-loaded CUDA runtime/cuBLAS DLLs
+/// (`cudart`/`cublas`/`cublasLt`) to safely probe `cudaGetDeviceCount()` and fall back to CPU;
+/// absence of `nvcuda.dll` (no NVIDIA driver) does NOT crash and must NOT block CPU execution.
 fn ensure_compiled_backend_dlls_safe() -> AppResult<()> {
     #[cfg(feature = "asr-vulkan")]
     {
@@ -276,11 +280,12 @@ fn ensure_compiled_backend_dlls_safe() -> AppResult<()> {
 
     #[cfg(feature = "asr-cuda")]
     {
-        if !cuda_runtime_dlls_present() {
-            return Err(AppError::Asr(
-                "当前二进制启用了 CUDA 加速特性（asr-cuda），但系统缺少 NVIDIA CUDA 运行库（nvcuda/cudart/cublas）；请安装驱动与运行库或使用默认 CPU 兼容版构建"
-                    .to_string(),
-            ));
+        let missing = missing_compiled_cuda_runtime_dlls();
+        if !missing.is_empty() {
+            return Err(AppError::Asr(format!(
+                "当前二进制启用了 CUDA 加速特性（asr-cuda），但缺少对应的 CUDA 运行库 DLL（{}）；请安装匹配版本的 CUDA Runtime 或使用默认 CPU 兼容版构建",
+                missing.join(", ")
+            )));
         }
     }
 
@@ -494,28 +499,114 @@ fn is_vulkan_1_2_or_newer() -> bool {
     false
 }
 
-fn cuda_runtime_dlls_present() -> bool {
-    if !can_load_dll("nvcuda.dll") {
-        return false;
+fn compiled_cuda_delayload_dlls() -> Vec<&'static str> {
+    if let Some(raw) = option_env!("KOTOBALIVE_CUDA_DELAYLOAD_DLLS") {
+        let parsed: Vec<&'static str> = raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
     }
-    let has_cudart = can_load_dll("cudart64_12.dll")
-        || can_load_dll("cudart64_110.dll")
-        || can_load_dll("cudart64_13.dll");
-    let has_cublas = can_load_dll("cublas64_12.dll")
-        || can_load_dll("cublas64_11.dll")
-        || can_load_dll("cublas64_13.dll");
-    has_cudart && has_cublas
+    vec!["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]
+}
+
+fn missing_compiled_cuda_runtime_dlls() -> Vec<&'static str> {
+    compiled_cuda_delayload_dlls()
+        .into_iter()
+        .filter(|dll| !can_load_dll(dll))
+        .collect()
+}
+
+/// Dynamically probes `nvcuda.dll` via CUDA Driver API (`cuInit`, `cuDeviceGetCount`,
+/// `cuDeviceGet`, `cuDeviceGetName`) to confirm at least one usable CUDA device exists
+/// and retrieve device 0's real name.
+#[cfg(target_os = "windows")]
+fn probe_cuda_device_via_driver() -> Option<String> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    let wide: Vec<u16> = OsStr::new("nvcuda.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let Ok(module) = LoadLibraryW(PCWSTR(wide.as_ptr())) else {
+            return None;
+        };
+
+        let result = (|| -> Option<String> {
+            type CuInit = unsafe extern "system" fn(c_uint) -> c_int;
+            type CuDeviceGetCount = unsafe extern "system" fn(*mut c_int) -> c_int;
+            type CuDeviceGet = unsafe extern "system" fn(*mut c_int, c_int) -> c_int;
+            type CuDeviceGetName = unsafe extern "system" fn(*mut c_char, c_int, c_int) -> c_int;
+
+            let cu_init: CuInit = std::mem::transmute(GetProcAddress(
+                module,
+                PCSTR(c"cuInit".as_ptr().cast()),
+            )?);
+            let cu_device_get_count: CuDeviceGetCount = std::mem::transmute(GetProcAddress(
+                module,
+                PCSTR(c"cuDeviceGetCount".as_ptr().cast()),
+            )?);
+            let cu_device_get: CuDeviceGet = std::mem::transmute(GetProcAddress(
+                module,
+                PCSTR(c"cuDeviceGet".as_ptr().cast()),
+            )?);
+            let cu_device_get_name: CuDeviceGetName = std::mem::transmute(GetProcAddress(
+                module,
+                PCSTR(c"cuDeviceGetName".as_ptr().cast()),
+            )?);
+
+            if cu_init(0) != 0 {
+                return None;
+            }
+            let mut count: c_int = 0;
+            if cu_device_get_count(&mut count) != 0 || count <= 0 {
+                return None;
+            }
+            let mut dev: c_int = 0;
+            if cu_device_get(&mut dev, 0) != 0 {
+                return Some("NVIDIA CUDA GPU".to_string());
+            }
+            let mut name_buf = [0 as c_char; 256];
+            if cu_device_get_name(name_buf.as_mut_ptr(), name_buf.len() as c_int, dev) == 0 {
+                name_buf[255] = 0;
+                if let Ok(name) = CStr::from_ptr(name_buf.as_ptr()).to_str() {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            Some("NVIDIA CUDA GPU".to_string())
+        })();
+
+        let _ = FreeLibrary(module);
+        result
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_cuda_device_via_driver() -> Option<String> {
+    None
 }
 
 fn probe_cuda_runtime(compiled_cuda: bool) -> (bool, Option<String>) {
-    if !can_load_dll("nvcuda.dll") {
+    let Some(gpu_name) = probe_cuda_device_via_driver() else {
+        return (false, None);
+    };
+    if compiled_cuda && !missing_compiled_cuda_runtime_dlls().is_empty() {
         return (false, None);
     }
-    if compiled_cuda && !cuda_runtime_dlls_present() {
-        return (false, None);
-    }
-    let gpu_name = detect_gpu_name_from_registry(true);
-    (true, gpu_name)
+    (true, Some(gpu_name))
 }
 
 fn probe_vulkan_runtime() -> (bool, Option<i32>, Option<String>) {

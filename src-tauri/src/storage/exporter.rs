@@ -1,8 +1,10 @@
 use std::fmt::Write as FmtWrite;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as IoWrite;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::config::SubtitleDisplayMode;
 use crate::error::{AppError, AppResult};
@@ -80,30 +82,31 @@ pub fn format_srt_with_mode(
             format_srt_timestamp(end_ms)
         );
 
+        let ja_clean = sanitize_srt_text(&utt.text_ja);
         let tr_opt = utt
             .translation
             .as_deref()
-            .map(str::trim)
+            .map(sanitize_srt_text)
             .filter(|s| !s.is_empty());
 
         match mode {
             SubtitleDisplayMode::OriginalOnly => {
-                out.push_str(utt.text_ja.trim());
+                out.push_str(&ja_clean);
                 out.push('\n');
             }
             SubtitleDisplayMode::TranslatedOnly => {
                 if let Some(tr) = tr_opt {
-                    out.push_str(tr);
+                    out.push_str(&tr);
                 } else {
-                    out.push_str(utt.text_ja.trim());
+                    out.push_str(&ja_clean);
                 }
                 out.push('\n');
             }
             SubtitleDisplayMode::Bilingual => {
-                out.push_str(utt.text_ja.trim());
+                out.push_str(&ja_clean);
                 out.push('\n');
                 if let Some(tr) = tr_opt {
-                    out.push_str(tr);
+                    out.push_str(&tr);
                     out.push('\n');
                 }
             }
@@ -138,7 +141,8 @@ pub fn format_markdown_with_mode(
     let base_ts = resolve_base_timestamp(utterances, session.started_at);
     let mut out = String::with_capacity(utterances.len() * 128 + 256);
 
-    let _ = writeln!(out, "# {}\n", session.title.trim());
+    let title_single_line = flatten_single_line(&session.title);
+    let _ = writeln!(out, "# {}\n", title_single_line);
     let _ = writeln!(
         out,
         "- **开始时间**: {}",
@@ -147,11 +151,12 @@ pub fn format_markdown_with_mode(
     if let Some(ended) = session.ended_at {
         let _ = writeln!(out, "- **结束时间**: {}", format_utc_datetime_ms(ended));
     }
-    if !session.source_label.trim().is_empty() {
+    let source_label = flatten_single_line(&session.source_label);
+    if !source_label.is_empty() {
         let _ = writeln!(
             out,
             "- **音频来源**: {} (`{}`)",
-            session.source_label.trim(),
+            source_label,
             session.source_mode
         );
     } else {
@@ -164,6 +169,7 @@ pub fn format_markdown_with_mode(
     for utt in utterances {
         let rel_ms = utt.timestamp_ms.saturating_sub(base_ts).max(0) as u64;
         let _ = writeln!(out, "### [{}]", format_md_timestamp(rel_ms));
+        let ja_md = escape_md_body_text(utt.text_ja.trim());
         let tr_opt = utt
             .translation
             .as_deref()
@@ -172,25 +178,23 @@ pub fn format_markdown_with_mode(
 
         match mode {
             SubtitleDisplayMode::OriginalOnly => {
-                out.push_str(utt.text_ja.trim());
+                out.push_str(&ja_md);
                 out.push('\n');
             }
             SubtitleDisplayMode::TranslatedOnly => {
                 if let Some(tr) = tr_opt {
-                    out.push_str(tr);
+                    out.push_str(&escape_md_body_text(tr));
                 } else {
-                    out.push_str(utt.text_ja.trim());
+                    out.push_str(&ja_md);
                 }
                 out.push('\n');
             }
             SubtitleDisplayMode::Bilingual => {
-                out.push_str(utt.text_ja.trim());
+                out.push_str(&ja_md);
                 out.push('\n');
                 if let Some(tr) = tr_opt {
                     out.push('\n');
-                    for line in tr.lines() {
-                        let _ = writeln!(out, "> {line}");
-                    }
+                    write_md_blockquote(&mut out, tr);
                 }
             }
         }
@@ -234,13 +238,15 @@ pub fn export_session_to_file_with_mode(
         ExportFormat::Markdown => format_markdown_with_mode(session, utterances, mode),
     };
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent_dir = match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             fs::create_dir_all(parent)?;
+            parent
         }
-    }
+        _ => Path::new("."),
+    };
 
-    fs::write(output_path, content.as_bytes())?;
+    write_file_atomic(parent_dir, output_path, content.as_bytes())?;
 
     Ok(ExportSessionResult {
         output_path: path_str,
@@ -248,6 +254,169 @@ pub fn export_session_to_file_with_mode(
         utterance_count: utterances.len(),
         bytes_written: content.len(),
     })
+}
+
+fn write_file_atomic(parent_dir: &Path, target_path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let tmp_name = format!(
+        ".kotobalive-export-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+    let write_res = (|| -> AppResult<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Normalizes line endings and strips blank/whitespace-only lines inside an SRT cue
+/// so players never prematurely terminate the cue block.
+fn sanitize_srt_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
+/// Collapses newlines in headings / metadata fields so Markdown headers remain single-line.
+fn flatten_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch.is_whitespace();
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Escapes leading Markdown block-level syntax tokens on body lines (`#`, `>`, fences, thematic
+/// breaks, and list markers) so raw ASR/LLM text cannot break document structure.
+fn escape_md_body_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 8);
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&escape_md_line_prefix(line));
+    }
+    out
+}
+
+fn write_md_blockquote(out: &mut String, raw: &str) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split('\n') {
+        if line.trim().is_empty() {
+            out.push_str(">\n");
+        } else {
+            let escaped = escape_md_line_prefix(line);
+            let _ = writeln!(out, "> {escaped}");
+        }
+    }
+}
+
+fn escape_md_line_prefix(line: &str) -> String {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[leading_spaces..];
+    if rest.is_empty() || leading_spaces > 3 {
+        return line.to_string();
+    }
+
+    let needs_escape = rest.starts_with('#')
+        || rest.starts_with('>')
+        || rest.starts_with("```")
+        || rest.starts_with("~~~")
+        || is_md_thematic_break(rest)
+        || is_md_list_marker(rest);
+
+    if needs_escape {
+        let mut escaped = String::with_capacity(line.len() + 1);
+        escaped.push_str(&line[..leading_spaces]);
+        if let Some(ordered_dot_pos) = ordered_list_delimiter_pos(rest) {
+            escaped.push_str(&rest[..ordered_dot_pos]);
+            escaped.push('\\');
+            escaped.push_str(&rest[ordered_dot_pos..]);
+        } else {
+            escaped.push('\\');
+            escaped.push_str(rest);
+        }
+        escaped
+    } else {
+        line.to_string()
+    }
+}
+
+fn is_md_thematic_break(s: &str) -> bool {
+    let trimmed = s.trim_end();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == first {
+            count += 1;
+        } else if ch != ' ' && ch != '\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_md_list_marker(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+    {
+        return true;
+    }
+    ordered_list_delimiter_pos(s).is_some()
+}
+
+fn ordered_list_delimiter_pos(s: &str) -> Option<usize> {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() > digits + 1
+        && matches!(bytes[digits], b'.' | b')')
+        && matches!(bytes[digits + 1], b' ' | b'\t')
+    {
+        Some(digits)
+    } else {
+        None
+    }
 }
 
 fn resolve_base_timestamp(utterances: &[UtteranceRecord], session_started_at: i64) -> i64 {

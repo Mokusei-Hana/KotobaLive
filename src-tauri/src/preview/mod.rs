@@ -87,8 +87,8 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
-        WS_EX_TOOLWINDOW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE,
+        GW_OWNER, WS_EX_TOOLWINDOW,
     };
     use windows_core::BOOL;
 
@@ -350,11 +350,72 @@ mod imp {
         })
     }
 
-    pub fn capture_process_window_preview(pid: u32, max_width: u32) -> Vec<u8> {
+    fn resolve_explicit_window(pid: u32, raw_hwnd: u64) -> Option<WindowCandidate> {
+        if raw_hwnd == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw_hwnd as usize as *mut c_void);
+        let related_pids = collect_related_pids(pid);
+
+        // SAFETY: Validates that `hwnd` still exists, is visible, and belongs to the target process tree.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid == 0 || !related_pids.contains(&win_pid) {
+                return None;
+            }
+
+            let minimized = IsIconic(hwnd).as_bool();
+            let mut rect = RECT::default();
+            let area = if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = (rect.right - rect.left).max(0) as i64;
+                let h = (rect.bottom - rect.top).max(0) as i64;
+                w * h
+            } else {
+                0
+            };
+
+            let title_len = GetWindowTextLengthW(hwnd);
+            let title = if title_len > 0 {
+                let mut buf = vec![0u16; title_len as usize + 1];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                if copied > 0 {
+                    String::from_utf16_lossy(&buf[..copied as usize])
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+
+            Some(WindowCandidate {
+                hwnd,
+                title,
+                minimized,
+                unowned: true,
+                area,
+            })
+        }
+    }
+
+    pub fn capture_process_window_preview(
+        pid: u32,
+        window_hwnd: Option<u64>,
+        max_width: u32,
+    ) -> Vec<u8> {
         if pid == 0 {
             return encode_preview_packet(STATUS_NOT_FOUND, 0, 0, "", &[]);
         }
-        let Some(candidate) = find_main_window_for_pid(pid) else {
+        let candidate = match window_hwnd.filter(|&h| h != 0) {
+            Some(hwnd) => resolve_explicit_window(pid, hwnd),
+            None => find_main_window_for_pid(pid),
+        };
+        let Some(candidate) = candidate else {
             return encode_preview_packet(STATUS_NOT_FOUND, 0, 0, "", &[]);
         };
         if candidate.minimized {
@@ -482,7 +543,11 @@ mod imp {
 mod imp {
     use super::{encode_preview_packet, STATUS_UNSUPPORTED};
 
-    pub fn capture_process_window_preview(_pid: u32, _max_width: u32) -> Vec<u8> {
+    pub fn capture_process_window_preview(
+        _pid: u32,
+        _window_hwnd: Option<u64>,
+        _max_width: u32,
+    ) -> Vec<u8> {
         encode_preview_packet(STATUS_UNSUPPORTED, 0, 0, "", &[])
     }
 }

@@ -1,4 +1,10 @@
-import { type ChangeEvent, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Check,
   Copy,
@@ -42,7 +48,6 @@ export interface GlossaryViewProps {
   entries: GlossaryEntry[];
   onSelectProfile: (profileId: string | null) => Promise<void>;
   onRefreshProfiles: (preferredProfileId?: string | null) => Promise<void>;
-  onClearPresetGlossaryRef: (profileId: string) => Promise<void>;
   onNotice: (status: string | null, error?: string | null) => void;
 }
 
@@ -68,6 +73,7 @@ interface EntryDraft {
   translation: string;
   category: string;
   note: string;
+  enabled: boolean;
 }
 
 const EMPTY_ENTRY_DRAFT: EntryDraft = {
@@ -76,7 +82,12 @@ const EMPTY_ENTRY_DRAFT: EntryDraft = {
   translation: "",
   category: "member",
   note: "",
+  enabled: true,
 };
+
+function isConfirmEnterKey(e: ReactKeyboardEvent<HTMLInputElement>): boolean {
+  return e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229;
+}
 
 function triggerTextDownload(
   filename: string,
@@ -105,10 +116,12 @@ export function GlossaryView({
   entries,
   onSelectProfile,
   onRefreshProfiles,
-  onClearPresetGlossaryRef,
   onNotice,
 }: GlossaryViewProps) {
   const [busy, setBusy] = useState(false);
+  const [togglingEntryIds, setTogglingEntryIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
 
@@ -144,6 +157,8 @@ export function GlossaryView({
     format: GlossaryFormat;
     payload: string;
   }>({ open: false, format: "json", payload: "" });
+  const [readingFile, setReadingFile] = useState(false);
+  const fileReadSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [exportDialog, setExportDialog] = useState<{
@@ -256,16 +271,15 @@ export function GlossaryView({
 
     setBusy(true);
     try {
+      // Backend atomically deletes the profile and clears referencing `scene_presets[].glossary_profile_id`.
       await ipc.glossaryDeleteProfile(target.id);
-      if ((referencingPresetsMap.get(target.id)?.length ?? 0) > 0) {
-        await onClearPresetGlossaryRef(target.id);
-      }
-      await onRefreshProfiles(null);
       onNotice(`已删除术语表「${target.name}」`);
     } catch (err) {
       const parsed = parseAppError(err);
       onNotice(null, parsed.message);
     } finally {
+      // Always resynchronize profile list even if a partial failure occurred.
+      await onRefreshProfiles(null);
       setBusy(false);
     }
   };
@@ -313,6 +327,7 @@ export function GlossaryView({
       translation: entry.translation,
       category: entry.category ?? "",
       note: entry.note ?? "",
+      enabled: entry.enabled,
     });
   };
 
@@ -335,7 +350,7 @@ export function GlossaryView({
         translation,
         category: editDraft.category || null,
         note: editDraft.note.trim() || null,
-        enabled: entry.enabled,
+        enabled: editDraft.enabled,
       });
       setEditingEntryId(null);
       await onSelectProfile(entry.profile_id);
@@ -350,6 +365,14 @@ export function GlossaryView({
 
   const handleToggleEntryEnabled = async (entry: GlossaryEntry) => {
     if (!isTauriRuntime()) return;
+    if (editingEntryId === entry.id || togglingEntryIds.has(entry.id)) {
+      return;
+    }
+    setTogglingEntryIds((prev) => {
+      const next = new Set(prev);
+      next.add(entry.id);
+      return next;
+    });
     try {
       await ipc.glossaryUpsertEntry({
         id: entry.id,
@@ -365,6 +388,12 @@ export function GlossaryView({
     } catch (err) {
       const parsed = parseAppError(err);
       onNotice(null, parsed.message);
+    } finally {
+      setTogglingEntryIds((prev) => {
+        const next = new Set(prev);
+        next.delete(entry.id);
+        return next;
+      });
     }
   };
 
@@ -414,19 +443,36 @@ export function GlossaryView({
 
   const handleImportFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
     const isCsv = file.name.toLowerCase().endsWith(".csv");
+    const reqSeq = ++fileReadSeqRef.current;
+
+    // Clear stale payload immediately and lock confirm button while reading the newly chosen file.
+    setReadingFile(true);
+    setImportDialog((prev) => ({
+      ...prev,
+      format: isCsv ? "csv" : "json",
+      payload: "",
+    }));
+
     const reader = new FileReader();
     reader.onload = () => {
+      if (reqSeq !== fileReadSeqRef.current) return;
       const text = typeof reader.result === "string" ? reader.result : "";
       setImportDialog((prev) => ({
         ...prev,
         format: isCsv ? "csv" : "json",
         payload: text,
       }));
+      setReadingFile(false);
+    };
+    reader.onerror = () => {
+      if (reqSeq !== fileReadSeqRef.current) return;
+      setReadingFile(false);
+      onNotice(null, `读取本地文件「${file.name}」失败，请检查文件权限或 UTF-8 编码`);
     };
     reader.readAsText(file, "utf-8");
-    event.target.value = "";
   };
 
   const handleConfirmImport = async () => {
@@ -755,7 +801,7 @@ export function GlossaryView({
                     }
                     placeholder="如：星屑パレット"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleAddEntry();
+                      if (isConfirmEnterKey(e)) void handleAddEntry();
                     }}
                   />
                 </div>
@@ -771,7 +817,7 @@ export function GlossaryView({
                     }
                     placeholder="ほしくずぱれっと"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleAddEntry();
+                      if (isConfirmEnterKey(e)) void handleAddEntry();
                     }}
                   />
                 </div>
@@ -787,7 +833,7 @@ export function GlossaryView({
                     }
                     placeholder="星屑调色盘"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleAddEntry();
+                      if (isConfirmEnterKey(e)) void handleAddEntry();
                     }}
                   />
                 </div>
@@ -813,7 +859,7 @@ export function GlossaryView({
                     }
                     placeholder="团名 / 成员昵称"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleAddEntry();
+                      if (isConfirmEnterKey(e)) void handleAddEntry();
                     }}
                   />
                 </div>
@@ -895,9 +941,10 @@ export function GlossaryView({
                           >
                             <td className="px-3 py-2">
                               <Switch
-                                checked={entry.enabled}
-                                onChange={() =>
-                                  void handleToggleEntryEnabled(entry)
+                                aria-label={`启用术语 ${entry.term}`}
+                                checked={editDraft.enabled}
+                                onChange={(enabled) =>
+                                  setEditDraft((prev) => ({ ...prev, enabled }))
                                 }
                               />
                             </td>
@@ -1002,7 +1049,9 @@ export function GlossaryView({
                         >
                           <td className="px-3 py-2">
                             <Switch
+                              aria-label={`启用术语 ${entry.term}`}
                               checked={entry.enabled}
+                              disabled={togglingEntryIds.has(entry.id)}
                               onChange={() =>
                                 void handleToggleEntryEnabled(entry)
                               }
@@ -1208,10 +1257,11 @@ export function GlossaryView({
             </Button>
             <Button
               variant="primary"
-              loading={busy}
+              loading={busy || readingFile}
+              disabled={readingFile}
               onClick={() => void handleConfirmImport()}
             >
-              确认导入
+              {readingFile ? "正在读取文件…" : "确认导入"}
             </Button>
           </>
         }

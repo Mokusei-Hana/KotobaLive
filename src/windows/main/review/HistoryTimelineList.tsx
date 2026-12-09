@@ -42,6 +42,7 @@ export interface HistoryTimelineListProps {
     token: SubtitleToken;
     tokenIndex: number;
     anchorRect: DOMRect;
+    anchorEl: HTMLElement;
   }) => void;
 }
 
@@ -262,7 +263,8 @@ export function HistoryTimelineList({
       tokenIndex: number,
     ) => {
       event.stopPropagation();
-      const rect = event.currentTarget.getBoundingClientRect();
+      const targetEl = event.currentTarget;
+      const rect = targetEl.getBoundingClientRect();
       const fullToken: SubtitleToken = utterance.tokens[tokenIndex] ?? {
         surface: rubyToken.surface,
         lemma: rubyToken.lemma || rubyToken.surface,
@@ -279,6 +281,7 @@ export function HistoryTimelineList({
         token: fullToken,
         tokenIndex,
         anchorRect: rect,
+        anchorEl: targetEl,
       });
     },
     [onTokenClick],
@@ -287,6 +290,7 @@ export function HistoryTimelineList({
   return (
     <div
       ref={scrollRef}
+      data-subtitle-scroll-container
       onScroll={handleScroll}
       className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 pt-2"
     >

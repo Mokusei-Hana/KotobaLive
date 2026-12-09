@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 
 export interface SegmentedTabItem<T extends string = string> {
@@ -13,6 +13,7 @@ export interface SegmentedTabsProps<T extends string = string> {
   value: T;
   onChange: (value: T) => void;
   variant?: "pill" | "control";
+  disabled?: boolean;
   className?: string;
   "aria-label"?: string;
 }
@@ -22,6 +23,7 @@ export function SegmentedTabs<T extends string = string>({
   value,
   onChange,
   variant = "pill",
+  disabled = false,
   className = "",
   "aria-label": ariaLabel,
 }: SegmentedTabsProps<T>) {
@@ -34,22 +36,59 @@ export function SegmentedTabs<T extends string = string>({
       ? "rounded-full px-3 h-7"
       : "rounded-[calc(var(--radius-control)-2px)] px-2.5 h-[26px]";
 
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeIdx = items.findIndex((item) => item.value === value);
+  const focusableIdx = activeIdx >= 0 ? activeIdx : 0;
+
+  const handleTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    if (disabled || items.length === 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIdx = (idx + 1) % items.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + items.length) % items.length;
+    } else if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = items.length - 1;
+    }
+    if (nextIdx === null) return;
+    const target = items[nextIdx];
+    if (!target) return;
+    event.preventDefault();
+    onChange(target.value);
+    tabRefs.current[nextIdx]?.focus();
+  };
+
   return (
     <div
       role="tablist"
       aria-label={ariaLabel}
       className={`inline-flex items-center gap-0.5 border border-[var(--border-subtle)] bg-[var(--bg-subtle)] ${trackRadius} ${className}`}
     >
-      {items.map((item) => {
+      {items.map((item, idx) => {
         const active = item.value === value;
         return (
           <button
             key={item.value}
+            ref={(el) => {
+              tabRefs.current[idx] = el;
+            }}
             type="button"
             role="tab"
+            disabled={disabled}
             aria-selected={active}
-            onClick={() => onChange(item.value)}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-[background-color,color,box-shadow] duration-[150ms] cursor-pointer ${itemRadius} ${
+            tabIndex={disabled ? -1 : idx === focusableIdx ? 0 : -1}
+            onClick={() => {
+              if (!disabled) onChange(item.value);
+            }}
+            onKeyDown={(event) => handleTabKeyDown(event, idx)}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-[background-color,color,box-shadow] duration-[150ms] ${
+              disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+            } ${itemRadius} ${
               active
                 ? "bg-[var(--accent-soft)] text-[var(--accent-text)] shadow-[inset_0_0_0_1px_var(--accent-border)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -109,7 +148,11 @@ export function Collapsible({
         type="button"
         aria-expanded={isOpen}
         onClick={toggle}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] cursor-pointer"
+        className={`flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)] focus-visible:outline-offset-[-2px] cursor-pointer ${
+          isOpen
+            ? "rounded-t-[calc(var(--radius-panel)-1px)]"
+            : "rounded-[calc(var(--radius-panel)-1px)]"
+        }`}
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="text-[13px] font-medium text-[var(--text-primary)]">

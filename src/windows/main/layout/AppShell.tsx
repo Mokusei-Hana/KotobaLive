@@ -57,6 +57,7 @@ export interface AppShellProps {
   activeTab: MainNavTab;
   onTabChange: (tab: MainNavTab) => void;
   config: AppConfig;
+  configReady?: boolean;
   resolvedThemeMode: ResolvedThemeMode;
   onCycleTheme: () => void;
   onToggleFurigana: () => void;
@@ -154,6 +155,7 @@ export function AppShell({
   activeTab,
   onTabChange,
   config,
+  configReady = true,
   resolvedThemeMode,
   onCycleTheme,
   onToggleFurigana,
@@ -169,6 +171,9 @@ export function AppShell({
   settingsView,
 }: AppShellProps) {
   const [companionMode, setCompanionMode] = useState(false);
+  const companionModeRef = useRef(false);
+  const windowSyncSeqRef = useRef(0);
+  const windowSyncChainRef = useRef<Promise<void>>(Promise.resolve());
   const [presetPopoverOpen, setPresetPopoverOpen] = useState(false);
   const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
   const savedStandardSizeRef = useRef<{ width: number; height: number } | null>(
@@ -183,9 +188,10 @@ export function AppShell({
     [config.active_scene_preset_id, config.scene_presets],
   );
 
-  const syncWindowForMode = useCallback(async (toCompanion: boolean) => {
-    if (!isTauriRuntime()) return;
-    try {
+  const syncWindowForMode = useCallback(
+    async (toCompanion: boolean, seq: number) => {
+      if (!isTauriRuntime()) return;
+      if (seq !== windowSyncSeqRef.current) return;
       const win = getCurrentWindow();
       if (toCompanion) {
         try {
@@ -206,51 +212,62 @@ export function AppShell({
         } catch {
           // Ignore size read errors if unsupported.
         }
-        await win
-          .setMinSize(
-            new LogicalSize(
-              COMPANION_MIN_SIZE.width,
-              COMPANION_MIN_SIZE.height,
-            ),
-          )
-          .catch(() => {});
-        await win
-          .setSize(
-            new LogicalSize(
-              COMPANION_TARGET_SIZE.width,
-              COMPANION_TARGET_SIZE.height,
-            ),
-          )
-          .catch(() => {});
-        await win.setAlwaysOnTop(true).catch(() => {});
+        if (seq !== windowSyncSeqRef.current) return;
+        await win.setMinSize(
+          new LogicalSize(
+            COMPANION_MIN_SIZE.width,
+            COMPANION_MIN_SIZE.height,
+          ),
+        );
+        if (seq !== windowSyncSeqRef.current) return;
+        await win.setSize(
+          new LogicalSize(
+            COMPANION_TARGET_SIZE.width,
+            COMPANION_TARGET_SIZE.height,
+          ),
+        );
+        if (seq !== windowSyncSeqRef.current) return;
+        await win.setAlwaysOnTop(true);
       } else {
-        await win.setAlwaysOnTop(false).catch(() => {});
-        await win
-          .setMinSize(
-            new LogicalSize(STANDARD_MIN_SIZE.width, STANDARD_MIN_SIZE.height),
-          )
-          .catch(() => {});
+        await win.setAlwaysOnTop(false);
+        if (seq !== windowSyncSeqRef.current) return;
+        await win.setMinSize(
+          new LogicalSize(STANDARD_MIN_SIZE.width, STANDARD_MIN_SIZE.height),
+        );
+        if (seq !== windowSyncSeqRef.current) return;
         const restore = savedStandardSizeRef.current ?? {
           width: 1080,
           height: 740,
         };
-        await win
-          .setSize(new LogicalSize(restore.width, restore.height))
-          .catch(() => {});
+        await win.setSize(new LogicalSize(restore.width, restore.height));
       }
-    } catch {
-      // Gracefully fall back to pure in-window layout toggle if Tauri window permissions are absent.
-    }
-  }, []);
+    },
+    [],
+  );
 
   const toggleCompanionMode = useCallback(() => {
-    setCompanionMode((prev) => {
-      const next = !prev;
-      setPresetPopoverOpen(false);
-      setSourcePopoverOpen(false);
-      void syncWindowForMode(next);
-      return next;
-    });
+    const prev = companionModeRef.current;
+    const next = !prev;
+    companionModeRef.current = next;
+    setCompanionMode(next);
+    setPresetPopoverOpen(false);
+    setSourcePopoverOpen(false);
+
+    if (!isTauriRuntime()) return;
+    const seq = ++windowSyncSeqRef.current;
+    windowSyncChainRef.current = windowSyncChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (seq !== windowSyncSeqRef.current) return;
+        try {
+          await syncWindowForMode(next, seq);
+        } catch {
+          if (seq === windowSyncSeqRef.current) {
+            companionModeRef.current = prev;
+            setCompanionMode(prev);
+          }
+        }
+      });
   }, [syncWindowForMode]);
 
   // Global keyboard shortcut: Ctrl+Shift+M toggles Companion Mini-Bar mode.
@@ -310,6 +327,10 @@ export function AppShell({
       : null;
 
   const ActivePresetIcon = getScenePresetIcon(activePreset?.icon ?? "sparkles");
+  const displayedSourceKind: AudioSourceKind =
+    runtime.audioStatus.running && runtime.audioStatus.active_mode
+      ? runtime.audioStatus.active_mode.mode
+      : runtime.sourceKind;
 
   if (companionMode) {
     return (
@@ -351,19 +372,25 @@ export function AppShell({
                 <Button
                   size="sm"
                   variant="secondary"
-                  leftIcon={renderSourceIcon(runtime.sourceKind)}
+                  leftIcon={renderSourceIcon(displayedSourceKind)}
                   onClick={() => setSourcePopoverOpen((v) => !v)}
-                  title="快速切换音频源"
+                  title={
+                    runtime.audioStatus.running
+                      ? `当前正在采集：${getSourceShortLabel(displayedSourceKind)}（停止捕获后可切换音源）`
+                      : "快速切换音频源"
+                  }
                 >
                   <span className="hidden sm:inline">
-                    {getSourceShortLabel(runtime.sourceKind)}
+                    {getSourceShortLabel(displayedSourceKind)}
                   </span>
                 </Button>
               }
             >
               <div className="flex flex-col gap-1">
                 <p className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
-                  音频源模式
+                  {runtime.audioStatus.running
+                    ? "当前采集音源（停止后可切换）"
+                    : "音频源模式"}
                 </p>
                 {(
                   [
@@ -372,16 +399,21 @@ export function AppShell({
                     "microphone",
                   ] as AudioSourceKind[]
                 ).map((kind) => {
-                  const selected = runtime.sourceKind === kind;
+                  const selected = displayedSourceKind === kind;
                   return (
                     <button
                       key={kind}
                       type="button"
+                      disabled={runtime.audioStatus.running}
                       onClick={() => {
                         runtime.setSourceKind(kind);
                         setSourcePopoverOpen(false);
                       }}
-                      className={`flex items-center justify-between gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] cursor-pointer ${
+                      className={`flex items-center justify-between gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] ${
+                        runtime.audioStatus.running
+                          ? "cursor-not-allowed opacity-60"
+                          : "cursor-pointer"
+                      } ${
                         selected
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                           : "text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
@@ -430,9 +462,10 @@ export function AppShell({
                     <button
                       key={preset.id}
                       type="button"
+                      disabled={!configReady}
                       onClick={() => {
                         setPresetPopoverOpen(false);
-                        void runtime.applyScenePreset(preset);
+                        void runtime.applyScenePreset(preset).catch(() => {});
                       }}
                       className={`flex items-center justify-between gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs transition-colors duration-[130ms] cursor-pointer ${
                         isActive
@@ -454,7 +487,7 @@ export function AppShell({
             </Popover>
 
             {runtime.audioStatus.degraded_from_process && (
-              <Badge tone="warn" className="hidden md:inline-flex">
+              <Badge tone="warn" className="inline-flex shrink-0">
                 整机回环
               </Badge>
             )}
@@ -499,6 +532,7 @@ export function AppShell({
               size="sm"
               variant="secondary"
               active={config.overlay.show_furigana}
+              disabled={!configReady}
               onClick={onToggleFurigana}
               title={
                 config.overlay.show_furigana
@@ -573,7 +607,7 @@ export function AppShell({
             className="shrink-0"
           />
           {runtime.audioStatus.degraded_from_process && (
-            <Badge tone="warn" className="hidden xl:inline-flex">
+            <Badge tone="warn" className="inline-flex shrink-0">
               整机回环
             </Badge>
           )}
@@ -600,6 +634,7 @@ export function AppShell({
           <IconButton
             size="sm"
             subtle
+            disabled={!configReady}
             aria-label="切换主题模式"
             title={getThemeLabel(config.theme, resolvedThemeMode)}
             onClick={onCycleTheme}
