@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { AppConfig, ScenePreset } from "@/lib/ipc";
 
-export type MainNavTab = "live" | "review" | "presets" | "settings";
+export type MainNavTab = "live" | "media" | "review" | "presets" | "settings";
 
 export type AudioSourceKind =
   | "process_loopback"

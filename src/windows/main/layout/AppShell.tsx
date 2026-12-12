@@ -16,6 +16,7 @@ import {
   Check,
   Eye,
   EyeOff,
+  Film,
   History,
   Languages,
   Loader2,
@@ -87,6 +88,8 @@ export interface AppShellProps {
   onNotice?: (status: string | null, error?: string | null) => void;
   /** Live tab content. */
   liveView: ReactNode;
+  /** Local media tab content. */
+  mediaView?: ReactNode;
   /** Presets & Glossary tab content. */
   presetsView: ReactNode;
   /** Optional Review tab override (T14a). */
@@ -177,6 +180,7 @@ export function AppShell({
   onOpenUpdateSettings,
   onNotice,
   liveView,
+  mediaView,
   presetsView,
   reviewView,
   settingsView,
@@ -384,6 +388,11 @@ export function AppShell({
         value: "live",
         label: "实时",
         icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.5} />,
+      },
+      {
+        value: "media",
+        label: "本地媒体",
+        icon: <Film className="h-3.5 w-3.5" strokeWidth={1.5} />,
       },
       {
         value: "review",
@@ -908,6 +917,7 @@ export function AppShell({
       {/* Main Content Viewport */}
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {activeTab === "live" && liveView}
+        {activeTab === "media" && mediaView}
         {activeTab === "presets" && presetsView}
         {activeTab === "review" &&
           (reviewView ?? (

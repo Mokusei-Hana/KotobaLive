@@ -986,6 +986,94 @@ export function parseAppError(err: unknown): SerializedAppError {
   };
 }
 
+// ---- Local Media Types (docs/LOCAL_MEDIA.md) ----
+
+export interface MediaCapabilities {
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  libmpv: boolean;
+  block_ms: number;
+}
+
+export interface MediaTrack {
+  index: number;
+  codec: string;
+  language: string | null;
+  title: string | null;
+  channels: number;
+  sample_rate: number;
+}
+
+export interface MediaInfo {
+  id: string;
+  path: string;
+  duration_ms: number;
+  format: string;
+  video_codec: string | null;
+  width: number;
+  height: number;
+  tracks: MediaTrack[];
+}
+
+export interface MediaPlayback {
+  media_id: string;
+  track: number;
+  position_ms: number;
+  paused: boolean;
+  speed: number;
+  volume: number;
+  ended: boolean;
+}
+
+export type MediaControlAction =
+  | { type: "play" | "pause" | "close" | "status" }
+  | { type: "seek" | "speed" | "volume" | "track"; value: number };
+
+export type MediaJobMode = "watch" | "full";
+export type MediaJobAction = "pause" | "resume" | "cancel" | "watch" | "full";
+export type MediaJobStatus =
+  | "queued"
+  | "running"
+  | "waiting"
+  | "blocked"
+  | "paused"
+  | "cancelled"
+  | "completed"
+  | "failed";
+
+export interface MediaError {
+  code: string;
+  message: string;
+}
+
+export interface MediaJob {
+  id: string;
+  media_id: string;
+  track: number;
+  translate: boolean;
+  language: string;
+  mode: MediaJobMode;
+  status: MediaJobStatus;
+  total: number;
+  completed: number;
+  current_block: number | null;
+  error: MediaError | null;
+}
+
+export interface MediaCue {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  translation: string | null;
+}
+
+export interface MediaCueEvent {
+  job_id: string;
+  block: number;
+  cues: MediaCue[];
+}
+
 export const ipc = {
   appPing: () => invoke<AppHealthInfo>("app_ping"),
   configGet: () => invoke<AppConfig>("config_get"),
@@ -1412,4 +1500,58 @@ export const ipc = {
       defaultName: defaultName ?? null,
       extension: extension ?? null,
     }),
+
+  // ---- Local Media (docs/LOCAL_MEDIA.md) ----
+  mediaCapabilities: () => invoke<MediaCapabilities>("media_capabilities"),
+  mediaImport: (path: string) => invoke<MediaInfo>("media_import", { path }),
+  mediaInfo: (mediaId: string) => invoke<MediaInfo>("media_info", { mediaId }),
+  mediaOpen: (mediaId: string, track: number) =>
+    invoke<MediaPlayback>("media_open", { mediaId, track }),
+  mediaControl: (action: MediaControlAction) =>
+    invoke<MediaPlayback | null>("media_control", { action }),
+  mediaAudioClip: (
+    mediaId: string,
+    track: number,
+    startMs: number,
+    endMs: number,
+  ) =>
+    invoke<ArrayBuffer>("media_audio_clip", {
+      mediaId,
+      track,
+      startMs,
+      endMs,
+    }),
+  mediaStart: (args: {
+    mediaId: string;
+    track: number;
+    translate: boolean;
+    mode: MediaJobMode;
+  }) => invoke<MediaJob>("media_start", args),
+  mediaJobs: () => invoke<MediaJob[]>("media_jobs"),
+  mediaJobControl: (jobId: string, action: MediaJobAction) =>
+    invoke<MediaJob>("media_job_control", { jobId, action }),
+  mediaSubtitles: (jobId: string, startMs?: number, endMs?: number) =>
+    invoke<MediaCue[]>("media_subtitles", {
+      jobId,
+      ...(startMs !== undefined ? { startMs } : {}),
+      ...(endMs !== undefined ? { endMs } : {}),
+    }),
+  mediaExport: (jobId: string, path: string) =>
+    invoke<number>("media_export", { jobId, path }),
+  onMediaPlayback: (
+    handler: (playback: MediaPlayback | null) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaPlayback | null>("media:playback", (e) => handler(e.payload)),
+  onMediaJob: (handler: (job: MediaJob) => void): Promise<UnlistenFn> =>
+    listen<MediaJob>("media:job", (e) => handler(e.payload)),
+  onMediaPreview: (
+    handler: (event: MediaCueEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaCueEvent>("media:preview", (e) => handler(e.payload)),
+  onMediaSubtitles: (
+    handler: (event: MediaCueEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaCueEvent>("media:subtitles", (e) => handler(e.payload)),
+  onMediaCompleted: (handler: (job: MediaJob) => void): Promise<UnlistenFn> =>
+    listen<MediaJob>("media:completed", (e) => handler(e.payload)),
 };

@@ -27,6 +27,7 @@ asr-cuda = ["whisper-rs/cuda", "whisper-rs/raw-api"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+libloading = "0.8"
 tempfile = "3"
 tar = "0.4"
 lzma-rust2 = { version = "0.13", default-features = false, features = ["std", "xz", "optimization", "encoder"] }

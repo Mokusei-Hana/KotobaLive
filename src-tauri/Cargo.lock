@@ -2093,6 +2093,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hound",
+ "libloading 0.8.9",
  "lindera",
  "lzma-rust2",
  "reqwest 0.12.28",

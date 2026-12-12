@@ -6,6 +6,7 @@ pub mod db;
 pub mod dictionary;
 pub mod error;
 pub mod glossary;
+mod media;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
@@ -540,6 +541,7 @@ pub fn run() {
                 "KotobaLive backend initialized"
             );
 
+            app.manage(media::Service::new(&db)?);
             app.manage(AppState {
                 paths,
                 config,
@@ -619,6 +621,17 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            media::media_import,
+            media::media_capabilities,
+            media::media_audio_clip,
+            media::media_info,
+            media::media_open,
+            media::media_control,
+            media::media_start,
+            media::media_jobs,
+            media::media_job_control,
+            media::media_subtitles,
+            media::media_export,
             commands::app_ping,
             commands::config_get,
             commands::config_update,
@@ -748,6 +761,9 @@ pub fn run() {
     };
 
     app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            app.state::<media::Service>().shutdown();
+        }
         if let tauri::RunEvent::Ready = event {
             update::healthy(app);
         }

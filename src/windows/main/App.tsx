@@ -28,6 +28,7 @@ import {
   type LiveSessionViewProps,
   ProcessLoopbackFallbackDialog,
 } from "./live";
+import { LocalMediaView } from "./media";
 import { OnboardingFlow } from "./onboarding";
 import { PresetsCenterView } from "./presets";
 import { ReviewCenterView } from "./review";
@@ -922,6 +923,21 @@ export function MainApp({
             }
             onSaveVocab={onSaveVocab ?? handleDefaultSaveVocab}
             isSavedVocab={isSavedVocab}
+          />
+        }
+        mediaView={
+          <LocalMediaView
+            config={effectiveConfig}
+            onToggleFurigana={handleToggleFurigana}
+            onNavigateAsrSettings={() => openSettingsSection("asr")}
+            onNavigateTranslationSettings={() =>
+              openSettingsSection("translation")
+            }
+            onNavigateDictionarySettings={() =>
+              openSettingsSection("dictionaries")
+            }
+            onVocabMutated={refreshDueReviewCount}
+            onNotice={setNotice}
           />
         }
         presetsView={
