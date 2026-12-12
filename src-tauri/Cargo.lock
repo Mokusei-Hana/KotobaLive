@@ -2096,6 +2096,7 @@ dependencies = [
  "lindera",
  "lzma-rust2",
  "reqwest 0.12.28",
+ "ring",
  "rs-fsrs",
  "rubato",
  "rusqlite",

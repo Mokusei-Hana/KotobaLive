@@ -169,7 +169,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
-fn verified(path: &Path, hash: &str) -> AppResult<fs::File> {
+pub(crate) fn verified(path: &Path, hash: &str) -> AppResult<fs::File> {
     use std::io::Seek;
     let mut file = fs::File::open(path)?;
     let mut digest = Sha256::new();
@@ -184,6 +184,15 @@ fn verified(path: &Path, hash: &str) -> AppResult<fs::File> {
 }
 
 fn install(root: &Path, file: fs::File, hash: &str) -> AppResult<()> {
+    install_version(root, file, hash, version())
+}
+
+pub(crate) fn install_version(
+    root: &Path,
+    file: fs::File,
+    hash: &str,
+    target: &str,
+) -> AppResult<()> {
     let stage = tempfile::tempdir_in(root)?;
     let reader = lzma_rust2::XzReader::new(BufReader::new(file), false);
     let mut archive = tar::Archive::new(reader);
@@ -193,7 +202,7 @@ fn install(root: &Path, file: fs::File, hash: &str) -> AppResult<()> {
     }
     Worker::start(stage.path(), Path::new("--probe"))?;
     fs::write(stage.path().join("installed"), hash)?;
-    let dest = root.join(version());
+    let dest = root.join(target);
     let backup = tempfile::tempdir_in(root)?;
     let old = backup.path().join("previous");
     if dest.exists() {
@@ -307,7 +316,7 @@ impl CudaDownload {
 
 async fn download(
     app: AppHandle,
-    cuda: Option<&CudaDownload>,
+    cuda: &CudaDownload,
     network: &Network,
     root: &Path,
     resource: &str,
@@ -317,24 +326,10 @@ async fn download(
     let (client, address) = network.resolve(resource)?;
     let manager = ModelManager::with_client(root.to_owned(), client)?;
     let name = format!("{hash}.bin");
-    if let Some(cuda) = cuda {
-        return cuda
-            .run(manager, &address, &name, bytes, move |event| {
-                let _ = app.emit("github:progress", event);
-            })
-            .await;
-    }
-    manager
-        .download_from_urls(
-            "github",
-            &name,
-            bytes,
-            &[&address, &address],
-            move |event| {
-                let _ = app.emit("github:progress", event);
-            },
-        )
-        .await
+    cuda.run(manager, &address, &name, bytes, move |event| {
+        let _ = app.emit("github:progress", event);
+    })
+    .await
 }
 
 #[tauri::command]
@@ -348,78 +343,22 @@ pub async fn component_action(
     if matches!(action.as_str(), "pause" | "resume" | "cancel") {
         return cuda.control(&action);
     }
+    if action == "update" {
+        return crate::update::manual(app).await;
+    }
     let root = state.paths.data_dir.join("components");
     fs::create_dir_all(&root)?;
     let _file_lock = crate::asr::models::ModelFileLock::try_acquire(&root, "release", "GitHub")
         .map_err(|_| AppError::Asr("组件目录已被占用，请等待其他下载或安装完成".into()))?;
     let network = state.config.get()?.github;
-    if action == "update" {
-        let sums = network.checksums().await?;
-        let suffix = if state.paths.is_portable {
-            "_x64-portable.zip"
-        } else {
-            "_x64-setup.exe"
-        };
-        let (hash, name) = sums
-            .lines()
-            .find_map(|line| {
-                let mut parts = line.split_whitespace();
-                let (hash, name) = (parts.next()?, parts.next()?);
-                (hash.len() == 64
-                    && hash.bytes().all(|c| c.is_ascii_hexdigit())
-                    && name.starts_with("KotobaLive_")
-                    && name.ends_with(suffix)
-                    && name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
-                .then_some((hash, name))
-            })
-            .ok_or_else(|| AppError::Asr("尚无新版通用安装包".into()))?;
-        let latest = name
-            .trim_start_matches("KotobaLive_")
-            .trim_end_matches(suffix);
-        if latest
-            .parse::<semver::Version>()
-            .map_err(|_| AppError::Asr("更新版本号无效".into()))?
-            <= semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
-        {
-            return Ok("当前已是最新版本".into());
-        }
-        let file = download(
-            app,
-            None,
-            &network,
-            &root,
-            &format!("releases/latest/download/{name}"),
-            hash,
-            0,
-        )
-        .await?;
-        let target = state.paths.data_dir.join(name);
-        let digest = hash.to_owned();
-        return blocking(move || {
-            verified(&file, &digest)?;
-            fs::rename(file, &target)?;
-            Ok(format!(
-                "已下载至 {}。请核对官方校验值后手动更新",
-                target.display()
-            ))
-        })
-        .await;
-    }
     if !matches!(action.as_str(), "remove" | "install" | "import" | "repair") {
         return Err(AppError::InvalidInput("未知组件操作".into()));
     }
-    if action == "remove"
-        || (matches!(action.as_str(), "repair" | "import")
-            && state.asr.active_provider().await
-                == Some(crate::config::AsrProviderKind::LocalWhisper)
-            && state.asr.get_backend_info().active == "cuda")
+    let _session = crate::update::session_guard().await?;
+    if (state.audio.status().running || state.asr.active_provider().await.is_some())
+        && (action != "install" || installed().is_none())
     {
-        state
-            .asr
-            .apply_backend("cpu".into(), state.audio.as_ref(), &state.glossary)
-            .await?;
+        return Err(AppError::InvalidInput("请先停止实时字幕".into()));
     }
     if action == "remove" {
         let dest = root.join(version());
@@ -443,7 +382,7 @@ pub async fn component_action(
                 env!("CARGO_PKG_VERSION"),
                 version()
             );
-            download(app, Some(&cuda), &network, &root, &resource, hash, bytes).await?
+            download(app, &cuda, &network, &root, &resource, hash, bytes).await?
         }
     };
     blocking(move || {

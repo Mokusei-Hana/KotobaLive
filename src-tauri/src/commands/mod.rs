@@ -1010,6 +1010,7 @@ pub async fn audio_start_capture(
     source: AudioSourceMode,
     degraded_from_process: Option<bool>,
 ) -> AppResult<AudioRuntimeStatus> {
+    let _session = crate::update::session_guard().await?;
     let audio = state.audio.clone();
     let degraded = degraded_from_process.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || audio.start_capture(source, degraded))
@@ -1124,6 +1125,7 @@ pub async fn asr_select_backend(
     state: State<'_, AppState>,
     preference: String,
 ) -> AppResult<ActiveBackendInfo> {
+    let _session = crate::update::session_guard().await?;
     state.asr.apply_backend(preference, state.audio.as_ref(), &state.glossary).await
 }
 
@@ -1132,6 +1134,7 @@ pub async fn asr_start_local(
     state: State<'_, AppState>,
     model_id: Option<String>,
 ) -> AppResult<ActiveBackendInfo> {
+    let _session = crate::update::session_guard().await?;
     let pcm_rx = state.audio.subscribe_pcm();
     state
         .asr
@@ -1157,6 +1160,7 @@ pub async fn asr_start(
     provider: Option<String>,
     model_id: Option<String>,
 ) -> AppResult<AsrProviderKind> {
+    let _session = crate::update::session_guard().await?;
     let provider_override = match provider.filter(|s| !s.trim().is_empty()) {
         Some(raw) => Some(parse_asr_provider_kind(&raw)?),
         None => None,
@@ -1185,6 +1189,7 @@ pub async fn asr_switch_provider(
     state: State<'_, AppState>,
     provider: String,
 ) -> AppResult<AsrProviderKind> {
+    let _session = crate::update::session_guard().await?;
     let (active_kind, _updated_cfg) = state
         .asr
         .switch_provider(&provider, state.audio.as_ref(), &state.glossary)

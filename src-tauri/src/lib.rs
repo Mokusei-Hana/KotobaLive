@@ -9,11 +9,12 @@ pub mod glossary;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
-mod releases;
 pub mod preview;
+mod releases;
 pub mod storage;
 pub mod translate;
 pub mod tray;
+mod update;
 pub mod vocab;
 
 use std::path::Path;
@@ -412,6 +413,14 @@ fn show_windows_warning_dialog(title: &str, message: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    match update::bootstrap() {
+        Ok(false) => (),
+        Ok(true) => return,
+        Err(err) => {
+            eprintln!("Update failed: {err}");
+            return;
+        }
+    }
     let mut context = tauri::generate_context!();
     let portable_paths = match paths::probe_portable_startup() {
         paths::PortableStartupProbe::Installed => None,
@@ -551,6 +560,7 @@ pub fn run() {
                 apply_windows_window_icons(&main);
             }
 
+            update::init(app.handle())?;
             overlay.init_window_and_loop(app.handle().clone());
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "Failed to initialize system tray icon");
@@ -650,6 +660,13 @@ pub fn run() {
             commands::audio_get_status,
             commands::preview_capture_window,
             commands::asr_list_local_models,
+            update::update_status,
+            update::update_check,
+            update::update_configure,
+            update::update_download,
+            update::update_defer,
+            update::update_discard,
+            update::update_restart,
             releases::component_status,
             releases::github_test,
             releases::component_action,
@@ -728,6 +745,9 @@ pub fn run() {
     };
 
     app.run(|app, event| {
+        if let tauri::RunEvent::Ready = event {
+            update::healthy(app);
+        }
         if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             if !tray::is_shutdown_completed() {
                 api.prevent_exit();

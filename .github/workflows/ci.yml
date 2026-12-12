@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
     paths-ignore:
       - "**.md"
       - "assets/**"
@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - run: node --check scripts/update-feed.mjs
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -76,8 +78,11 @@ jobs:
 
       - name: Rust compile check
         working-directory: src-tauri
-        run: cargo check
+        run: cargo check --locked
 
       - name: Rust unit & integration tests
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Exercise updater handoff and rollback with an ephemeral key
+        run: node scripts/test-update.mjs

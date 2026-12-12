@@ -4,6 +4,13 @@
 
 ---
 
+## 分支与发布流程
+
+- 新功能、优化与常规修复从 `beta` 拉出开发分支，PR 默认合入 `beta`。先在该分支验证，再按需发布 `vX.Y.Z-beta.N` 预发布版，N 从 1 递增。
+- 功能积累到可发布的规模，且双通道升级、降级、安装版与便携版、字幕运行保护及失败回滚都验证稳定后，通过 PR 将 `beta` 合入 `main`。正式版只从 `main` 发布 `vX.Y.Z`。正式版修复同步回 `beta`。
+- 两分支及 PR 均运行 CI。打标签前同步 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `Cargo.lock` 的版本，补充 `releases/<版本号>.md` 更新日志，并确认当前分支 CI 通过。标签必须指向对应远端分支头。禁止覆盖已发布版本。
+- 发布流程、签名配置、回滚约束和前端接口见 [UPDATES.md](UPDATES.md)。推送分支本身不会发布版本。
+
 ## 开发环境要求（Windows 10/11）
 
 1. **Node.js 20+** 与 **pnpm 9+**

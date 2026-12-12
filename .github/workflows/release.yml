@@ -14,17 +14,23 @@ on:
 permissions:
   contents: read
 
+env:
+  KOTOBA_UPDATE_PUBLIC_KEY: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY }}
+
 jobs:
   build:
     name: Build Windows
     runs-on: windows-latest
     outputs:
+      channel: ${{ steps.metadata.outputs.channel }}
       tag: ${{ steps.metadata.outputs.tag }}
       version: ${{ steps.metadata.outputs.version }}
       cuda: ${{ steps.component.outputs.asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release metadata
         id: metadata
@@ -86,6 +92,16 @@ jobs:
             throw "Official release tag '$tag' (version '$version') does not match tauri.conf.json / Cargo.toml version '$tauriVersion'."
           }
 
+          $channel = "stable"
+          if ($isTag) {
+            if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-beta\.[1-9]\d*)?$') { throw "Expected vX.Y.Z or vX.Y.Z-beta.N" }
+            $branch = "main"
+            if ($tag.Contains("-beta.")) { $branch = "beta"; $channel = "beta" }
+            if ((git rev-parse HEAD) -ne (git rev-parse "origin/$branch")) { throw "Tag must point to $branch HEAD" }
+            if ($env:KOTOBA_UPDATE_PUBLIC_KEY -cnotmatch '^[0-9a-f]{64}$') { throw "Missing Ed25519 public key" }
+            if ((Get-Content package.json -Raw | ConvertFrom-Json).version -cne $version) { throw "package.json version mismatch" }
+          }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$tauriVersion" >> $env:GITHUB_OUTPUT
 
@@ -316,8 +332,14 @@ jobs:
 
       - run: cargo test --locked
         working-directory: src-tauri
+      - run: node scripts/test-update.mjs
       - run: pnpm tauri build --bundles nsis
       - run: python scripts/package.py app
+      - name: Prepare incremental files and channel metadata
+        shell: pwsh
+        run: |
+          $env:RELEASE_NOTES = git log -1 --pretty=%s
+          node scripts/update-feed.mjs
 
       - name: Verify NSIS contents
         shell: pwsh
@@ -336,23 +358,35 @@ jobs:
             src-tauri/target/packages/*-portable.zip
             src-tauri/target/packages/${{ steps.component.outputs.asset }}
             src-tauri/target/packages/SHA256SUMS.txt
+            src-tauri/target/packages/delta-*
+            src-tauri/target/packages/feed-payload.json
           if-no-files-found: error
 
   release:
     needs: build
+    concurrency: publish-${{ needs.build.outputs.channel }}
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
+      CHANNEL: ${{ needs.build.outputs.channel }}
       RELEASE_TAG: ${{ needs.build.outputs.tag }}
       RELEASE_VERSION: ${{ needs.build.outputs.version }}
       CUDA_ASSET: ${{ needs.build.outputs.cuda }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: kotobalive-${{ needs.build.outputs.tag }}-windows-x64
           path: release-dist
+      - name: Sign immutable update metadata
+        working-directory: release-dist
+        env:
+          KOTOBA_UPDATE_PRIVATE_KEY: ${{ secrets.KOTOBA_UPDATE_PRIVATE_KEY }}
+        run: node ../scripts/update-feed.mjs sign
       - name: Verify and publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -362,9 +396,20 @@ jobs:
           set -euo pipefail
           sha256sum --check SHA256SUMS.txt
           assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "KotobaLive_${RELEASE_VERSION}_x64-portable.zip" "$CUDA_ASSET" SHA256SUMS.txt)
-          notes="Both the installer and portable ZIP include CPU inference. Select CUDA during setup or in ASR settings for automatic installation. For offline use import $CUDA_ASSET in either edition. Keep the NVIDIA driver up to date. No Toolkit required."
+          assets+=(delta-* feed.json)
+          flags=(--latest)
+          if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release already exists. Preserve its published binaries and embedded component digest."
+            # Retry only the channel pointer, never mix a rebuild with published binaries.
+            gh release download "$RELEASE_TAG" -p feed.json --clobber
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --notes "$notes"
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --generate-notes "${flags[@]}"
+          fi
+          pointer="updates-$CHANNEL"
+          if gh release view "$pointer" >/dev/null 2>&1; then
+            gh release download "$pointer" -p feed.json -D previous
+            node -e 'const seq = f => JSON.parse(require(f).payload).sequence; if(seq("./previous/feed.json") > seq("./feed.json")) throw Error("Stale release")'
+            gh release upload "$pointer" feed.json --clobber
+          else
+            gh release create "$pointer" feed.json --target "$GITHUB_SHA" --prerelease --latest=false --title "$CHANNEL update feed" --notes "Signed update metadata for KotobaLive"
           fi
