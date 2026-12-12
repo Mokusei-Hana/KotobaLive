@@ -8,7 +8,9 @@ import {
 } from "react";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   AppWindow,
+  ArrowDownToLine,
   AudioLines,
   BookOpen,
   Check,
@@ -16,6 +18,7 @@ import {
   EyeOff,
   History,
   Languages,
+  Loader2,
   Lock,
   Maximize2,
   Mic,
@@ -25,12 +28,14 @@ import {
   Moon,
   Play,
   Radio,
+  RotateCw,
   Settings,
   SlidersHorizontal,
   Sparkles,
   Square,
   Sun,
   Unlock,
+  X,
 } from "lucide-react";
 import {
   Badge,
@@ -50,6 +55,8 @@ import type {
   SubtitleDisplayMode,
   ThemeMode,
 } from "@/lib/ipc";
+import { getUpdateBannerKey, isUpdateDowngrade } from "@/lib/updateUtils";
+import { useUpdateStore } from "@/stores/updateStore";
 import {
   type AudioSourceKind,
   type MainNavTab,
@@ -74,6 +81,10 @@ export interface AppShellProps {
   runtime: WorkbenchRuntime;
   /** Optional due-review badge count for Review tab (T12 / T14a integration hook). */
   dueReviewCount?: number;
+  /** Navigate directly to Settings -> System & Updates section. */
+  onOpenUpdateSettings?: () => void;
+  /** Optional toast notice handler for quick update actions. */
+  onNotice?: (status: string | null, error?: string | null) => void;
   /** Live tab content. */
   liveView: ReactNode;
   /** Presets & Glossary tab content. */
@@ -163,6 +174,8 @@ export function AppShell({
   onToggleOverlayLocked,
   runtime,
   dueReviewCount,
+  onOpenUpdateSettings,
+  onNotice,
   liveView,
   presetsView,
   reviewView,
@@ -177,6 +190,87 @@ export function AppShell({
   const savedStandardSizeRef = useRef<{ width: number; height: number } | null>(
     null,
   );
+
+  const updateStatus = useUpdateStore((s) => s.status);
+  const updateBusyAction = useUpdateStore((s) => s.busyAction);
+  const dismissedBannerKey = useUpdateStore((s) => s.dismissedBannerKey);
+  const deferUpdate = useUpdateStore((s) => s.defer);
+  const restartUpdate = useUpdateStore((s) => s.restart);
+  const dismissUpdateBanner = useUpdateStore((s) => s.dismissBanner);
+
+  const isCaptureRunning = runtime.audioStatus.running || runtime.captureBusy;
+  const openUpdatePanel = useCallback(() => {
+    if (onOpenUpdateSettings) {
+      onOpenUpdateSettings();
+    } else {
+      onTabChange("settings");
+    }
+  }, [onOpenUpdateSettings, onTabChange]);
+
+  const updatePill = useMemo(() => {
+    if (!updateStatus.configured) return null;
+    switch (updateStatus.phase) {
+      case "available": {
+        const downgrade = isUpdateDowngrade(
+          updateStatus.current,
+          updateStatus.target,
+        );
+        return {
+          label: downgrade
+            ? `可回退 v${updateStatus.target ?? ""}`
+            : `新版本 v${updateStatus.target ?? ""}`,
+          tone: downgrade ? ("warn" as const) : ("accent" as const),
+          icon: <ArrowDownToLine className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      }
+      case "downloading": {
+        const pct =
+          updateStatus.total > 0
+            ? Math.min(
+                100,
+                Math.round((updateStatus.downloaded / updateStatus.total) * 100),
+              )
+            : null;
+        return {
+          label: pct !== null ? `更新中 ${pct}%` : "下载更新…",
+          tone: "accent" as const,
+          icon: (
+            <Loader2
+              className="h-3 w-3 shrink-0 animate-spin"
+              strokeWidth={1.8}
+            />
+          ),
+        };
+      }
+      case "ready":
+        return {
+          label: "待重启更新",
+          tone: "live" as const,
+          icon: <RotateCw className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      case "deferred":
+        return {
+          label: "待重启更新",
+          tone: "warn" as const,
+          icon: <RotateCw className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      case "rolled_back":
+        return {
+          label: "更新已回滚",
+          tone: "danger" as const,
+          icon: <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      default:
+        return null;
+    }
+  }, [updateStatus]);
+
+  const bannerKey = getUpdateBannerKey(updateStatus);
+  const showReadyBanner =
+    updateStatus.configured &&
+    updateStatus.phase === "ready" &&
+    activeTab !== "settings" &&
+    dismissedBannerKey !== bannerKey;
 
   const activePreset = useMemo(
     () =>
@@ -646,7 +740,7 @@ export function AppShell({
           items={navItems}
         />
 
-        {/* Right: Alert (if any) + Theme + Overlay + Lock + Mini Mode */}
+        {/* Right: Alert (if any) + Update Pill + Theme + Overlay + Lock + Mini Mode */}
         <div className="flex min-w-0 items-center justify-end gap-1.5">
           {connectionAlert && (
             <Badge
@@ -655,6 +749,26 @@ export function AppShell({
             >
               {connectionAlert.label}
             </Badge>
+          )}
+
+          {updatePill && (
+            <button
+              type="button"
+              onClick={openUpdatePanel}
+              title="点击前往「设置 → 系统与更新」查看更新详情"
+              className={`kl-tabular inline-flex h-7 max-w-[140px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-opacity hover:opacity-85 ${
+                updatePill.tone === "live"
+                  ? "border-[color-mix(in_srgb,var(--status-live)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-live)_13%,transparent)] text-[var(--status-live-text)]"
+                  : updatePill.tone === "warn"
+                    ? "border-[color-mix(in_srgb,var(--status-warn)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_13%,transparent)] text-[var(--status-warn-text)]"
+                    : updatePill.tone === "danger"
+                      ? "border-[color-mix(in_srgb,var(--status-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-danger)_13%,transparent)] text-[var(--status-danger-text)]"
+                      : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+              }`}
+            >
+              {updatePill.icon}
+              <span className="truncate">{updatePill.label}</span>
+            </button>
           )}
 
           <IconButton
@@ -716,6 +830,80 @@ export function AppShell({
           </Button>
         </div>
       </header>
+
+      {/* Non-intrusive Ready-to-Restart Update Bar (Standard Mode only) */}
+      {showReadyBanner && (
+        <div
+          role="status"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--status-live)_26%,transparent)] bg-[color-mix(in_srgb,var(--status-live)_8%,transparent)] px-4 py-2 text-xs"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-[var(--text-primary)]">
+            <RotateCw
+              className="h-3.5 w-3.5 shrink-0 text-[var(--status-live)]"
+              strokeWidth={1.7}
+            />
+            <span className="truncate">
+              新版本{" "}
+              <strong className="kl-font-mono">
+                v{updateStatus.target ?? ""}
+              </strong>{" "}
+              已准备就绪，重启后即可完成安装。
+              {isCaptureRunning && (
+                <span className="ml-1.5 text-[var(--status-warn-text)]">
+                  （请先停止实时字幕）
+                </span>
+              )}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="ghost" onClick={openUpdatePanel}>
+              查看详情
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={updateBusyAction !== null}
+              loading={updateBusyAction === "defer"}
+              onClick={() => {
+                void deferUpdate()
+                  .then(() =>
+                    onNotice?.("已推迟更新，可在「设置 → 系统与更新」随时重启安装"),
+                  )
+                  .catch((err) =>
+                    onNotice?.(null, `操作失败：${(err as Error).message}`),
+                  );
+              }}
+            >
+              稍后
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={isCaptureRunning || updateBusyAction !== null}
+              loading={updateBusyAction === "restart"}
+              title={
+                isCaptureRunning
+                  ? "请先停止实时字幕后再重启更新"
+                  : "立即重启并安装更新"
+              }
+              onClick={() => {
+                void restartUpdate().catch((err) =>
+                  onNotice?.(null, `重启更新失败：${(err as Error).message}`),
+                );
+              }}
+            >
+              立即重启
+            </Button>
+            <IconButton
+              size="sm"
+              aria-label="收起更新提示"
+              onClick={() => dismissUpdateBanner(bannerKey)}
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </IconButton>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Viewport */}
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">

@@ -865,12 +865,80 @@ export type GithubNetwork = {
   url?: string;
 };
 
+export interface SpeedTestResult {
+  ok: boolean;
+  /** 首字节响应延迟（毫秒） */
+  latency_ms: number | null;
+  /** 实测下载速率（字节/秒） */
+  bytes_per_sec: number | null;
+  /** 实际命中的节点或主机名（可选） */
+  resolved_host?: string | null;
+  /** 附加说明或失败原因 */
+  message?: string | null;
+}
+
+export interface ModelSourceSpeedTestInput {
+  mirror_mode: ModelMirrorMode;
+  custom_mirror_url?: string | null;
+  proxy_mode: ProxyMode;
+  custom_proxy_url?: string | null;
+}
+
 export interface ComponentStatus {
   installed: boolean;
   supported: boolean;
   device: string | null;
   version: string;
   bytes: number;
+}
+
+export type UpdateChannel = "stable" | "beta";
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "current"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "deferred"
+  | "restarting"
+  | "applied"
+  | "rolled_back"
+  | "failed";
+
+export type UpdateAssetKind = "app" | "resource" | "model" | "cuda";
+
+export interface UpdateAsset {
+  kind: UpdateAssetKind;
+  name: string;
+  version: string;
+  asset: string;
+  tag: string | null;
+  sha256: string;
+  size: number;
+}
+
+export interface UpdateSettings {
+  channel: UpdateChannel;
+  automatic: boolean;
+  sequence: [number, number];
+}
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  settings: UpdateSettings;
+  portable: boolean;
+  configured: boolean;
+  current: string;
+  target: string | null;
+  notes: string;
+  changes: UpdateAsset[];
+  file: string;
+  downloaded: number;
+  total: number;
+  fallback: boolean;
+  message: string;
 }
 
 export type ModelDownloadStatus =
@@ -1128,10 +1196,40 @@ export const ipc = {
     invoke<LocalModelInfo>("asr_import_local_model", { path, name }),
   componentStatus: () => invoke<ComponentStatus>("component_status"),
   githubTest: (network: GithubNetwork) => invoke<void>("github_test", { network }),
+  /** 预留给后端实现：测试 GitHub / CUDA / 软件更新下载源的延迟与下载速度 */
+  githubSpeedTest: (network: GithubNetwork) =>
+    invoke<SpeedTestResult>("github_speed_test", { network }),
+  /** 预留给后端实现：测试 Whisper 模型下载源（官方 / HF-Mirror / 自定义 + 代理）的延迟与下载速度 */
+  modelSourceSpeedTest: (input: ModelSourceSpeedTestInput) =>
+    invoke<SpeedTestResult>("asr_model_source_speed_test", { input }),
   componentAction: (action: string, path?: string) =>
     invoke<string>("component_action", { action, path }),
   onGithubProgress: (handler: (event: ModelDownloadProgressEvent) => void) =>
     listen<ModelDownloadProgressEvent>("github:progress", (e) => handler(e.payload)),
+
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateConfigure: (channel: UpdateChannel, automatic: boolean) =>
+    invoke<void>("update_configure", { channel, automatic }),
+  updateCheck: () => invoke<void>("update_check"),
+  updateDownload: (options?: {
+    components?: string[];
+    allowDowngrade?: boolean;
+  }) =>
+    invoke<void>("update_download", {
+      ...(options?.components !== undefined
+        ? { components: options.components }
+        : {}),
+      ...(options?.allowDowngrade !== undefined
+        ? { allowDowngrade: options.allowDowngrade }
+        : {}),
+    }),
+  updateDefer: () => invoke<void>("update_defer"),
+  updateRestart: () => invoke<void>("update_restart"),
+  updateDiscard: () => invoke<void>("update_discard"),
+  onUpdateState: (
+    handler: (status: UpdateStatus) => void,
+  ): Promise<UnlistenFn> =>
+    listen<UpdateStatus>("update:state", (e) => handler(e.payload)),
   asrGetBackendInfo: () => invoke<ActiveBackendInfo>("asr_get_backend_info"),
   asrSelectBackend: (preference: LocalComputeBackend) =>
     invoke<ActiveBackendInfo>("asr_select_backend", { preference }),

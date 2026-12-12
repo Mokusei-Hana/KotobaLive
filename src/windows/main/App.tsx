@@ -15,6 +15,7 @@ import {
   parseAppError,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
+import { useUpdateStore } from "@/stores/updateStore";
 import {
   AppShell,
   FALLBACK_APP_CONFIG,
@@ -293,11 +294,24 @@ export function MainApp({
       })
       .catch(() => () => {});
 
+    const unlistenUpdate = useUpdateStore
+      .getState()
+      .observe()
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
     return () => {
       disposed = true;
       void unlistenVis.then((fn) => fn());
       void unlistenLock.then((fn) => fn());
       void unlistenOpenSettings.then((fn) => fn());
+      void unlistenUpdate.then((fn) => fn());
     };
   }, [
     applyRemoteOverlayLocked,
@@ -890,6 +904,8 @@ export function MainApp({
         onToggleOverlayLocked={handleToggleOverlayLocked}
         runtime={runtime}
         dueReviewCount={effectiveDueReviewCount}
+        onOpenUpdateSettings={() => openSettingsSection("system")}
+        onNotice={setNotice}
         liveView={
           <LiveSessionView
             config={effectiveConfig}
@@ -941,6 +957,9 @@ export function MainApp({
               resolvedThemeMode={resolvedMode}
               appDataDir={health?.app_data_dir}
               isPortable={health?.is_portable}
+              isCaptureRunning={
+                runtime.audioStatus.running || runtime.captureBusy
+              }
               initialSection={settingsSection}
               onPatchConfig={handlePatchConfig}
               onSetTheme={handleSetTheme}

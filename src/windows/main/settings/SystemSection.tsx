@@ -20,6 +20,7 @@ import {
   parseAppError,
 } from "@/lib/ipc";
 import { isTauriRuntime } from "../layout";
+import { UpdateSectionCard } from "./UpdateSectionCard";
 import { DEFAULT_SHORTCUTS, formatMb } from "./types";
 
 export interface SystemSectionProps {
@@ -27,6 +28,7 @@ export interface SystemSectionProps {
   config: AppConfig;
   appDataDir?: string;
   isPortable?: boolean;
+  isCaptureRunning?: boolean;
   onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onUpdateShortcuts: (
     shortcuts: ShortcutSettings,
@@ -226,6 +228,7 @@ export function SystemSection({
   config,
   appDataDir,
   isPortable,
+  isCaptureRunning = false,
   onPatchConfig,
   onUpdateShortcuts,
   onReopenOnboarding,
@@ -559,6 +562,16 @@ export function SystemSection({
 
   return (
     <div className="flex flex-col gap-5">
+      {/* In-App Software Updates */}
+      <UpdateSectionCard
+        githubNetwork={config.github}
+        isCaptureRunning={isCaptureRunning}
+        onNotice={onNotice}
+        onSaveGithubNetwork={async (github) => {
+          await onPatchConfig({ github });
+        }}
+      />
+
       {/* Window & System Tray Behavior */}
       <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="border-b border-[var(--border-subtle)] px-4 py-3">

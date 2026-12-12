@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod paths;
 pub mod preview;
 mod releases;
+mod speed_test;
 pub mod storage;
 pub mod translate;
 pub mod tray;
@@ -669,6 +670,8 @@ pub fn run() {
             update::update_restart,
             releases::component_status,
             releases::github_test,
+            speed_test::github_speed_test,
+            speed_test::asr_model_source_speed_test,
             releases::component_action,
             commands::asr_download_model,
             commands::asr_cancel_download,

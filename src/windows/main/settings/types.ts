@@ -26,6 +26,7 @@ export interface SettingsCenterViewProps {
   resolvedThemeMode: ResolvedThemeMode;
   appDataDir?: string;
   isPortable?: boolean;
+  isCaptureRunning?: boolean;
   initialSection?: SettingsSectionId;
   onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onSetTheme: (theme: ThemeMode) => Promise<AppConfig>;

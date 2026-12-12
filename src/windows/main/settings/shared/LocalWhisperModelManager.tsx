@@ -5,6 +5,7 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Gauge,
   Globe,
   HardDriveDownload,
   Loader2,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   RotateCw,
   Save,
+  Settings2,
   Shield,
   Square,
   Trash2,
@@ -23,18 +25,25 @@ import {
   type ActiveBackendInfo,
   type AppConfig,
   type ComponentStatus,
-  type GithubNetwork,
   type ConfigPatch,
+  type GithubNetwork,
   type LocalComputeBackend,
   type LocalModelInfo,
   type ModelDownloadProgressEvent,
   type ModelMirrorMode,
   type ProxyMode,
+  type SpeedTestResult,
   ipc,
   parseAppError,
 } from "@/lib/ipc";
+import { formatGithubNetworkSummary } from "@/lib/updateUtils";
 import { isTauriRuntime } from "../../layout";
 import { FALLBACK_LOCAL_MODELS, formatBytes } from "../types";
+import {
+  GithubNetworkDialog,
+  formatSpeedMetric,
+  isCommandUnimplementedError,
+} from "./GithubNetworkDialog";
 
 export interface LocalWhisperModelManagerProps {
   config: AppConfig;
@@ -46,14 +55,6 @@ export interface LocalWhisperModelManagerProps {
   }) => Promise<string | null>;
   compact?: boolean;
 }
-
-const GITHUB_OPTIONS = [
-  { value: "direct", label: "GitHub 直连" },
-  { value: "mirror", label: "镜像站" },
-  { value: "system", label: "系统代理" },
-  { value: "proxy", label: "自定义代理" },
-];
-const MIRRORS = ["https://ghfast.top", "https://gh-proxy.com"];
 
 const BACKEND_OPTIONS = [
   { value: "auto", label: "自动优选（Auto · 推荐）" },
@@ -389,7 +390,16 @@ export function LocalWhisperModelManager({
   }, [onNotice, refreshAll]);
 
   const [component, setComponent] = useState<ComponentStatus>();
-  const [network, setNetwork] = useState<GithubNetwork>(config.github ?? { mode: "direct" });
+  const network: GithubNetwork = config.github ?? { mode: "direct" };
+  const [githubDialogOpen, setGithubDialogOpen] = useState(false);
+  const [cudaSpeedTesting, setCudaSpeedTesting] = useState(false);
+  const [cudaSpeedResult, setCudaSpeedResult] =
+    useState<SpeedTestResult | null>(null);
+  const [cudaSpeedNote, setCudaSpeedNote] = useState<string | null>(null);
+  const [modelSpeedTesting, setModelSpeedTesting] = useState(false);
+  const [modelSpeedResult, setModelSpeedResult] =
+    useState<SpeedTestResult | null>(null);
+  const [modelSpeedNote, setModelSpeedNote] = useState<string | null>(null);
   const [operation, setOperation] = useState("");
   const [progress, setProgress] = useState<ModelDownloadProgressEvent>();
   const [controlPending, setControlPending] = useState<"" | "pause" | "resume" | "cancel">("");
@@ -404,6 +414,61 @@ export function LocalWhisperModelManager({
     });
     return () => { void subscription.then((off) => off()); };
   }, []);
+
+  const handleCudaSpeedTest = async () => {
+    setCudaSpeedNote(null);
+    setCudaSpeedResult(null);
+    if (!isTauriRuntime()) {
+      setCudaSpeedNote("测速接口已预留（github_speed_test），等待后端接入。");
+      return;
+    }
+    setCudaSpeedTesting(true);
+    try {
+      const res = await ipc.githubSpeedTest(network);
+      setCudaSpeedResult(res);
+    } catch (err) {
+      const msg = parseAppError(err).message;
+      setCudaSpeedNote(
+        isCommandUnimplementedError(msg)
+          ? "测速界面已就绪，后端测速接口（github_speed_test）待接入。"
+          : `测速失败：${msg}`,
+      );
+    } finally {
+      setCudaSpeedTesting(false);
+    }
+  };
+
+  const handleModelSourceSpeedTest = async () => {
+    setModelSpeedNote(null);
+    setModelSpeedResult(null);
+    if (!isTauriRuntime()) {
+      setModelSpeedNote(
+        "测速接口已预留（asr_model_source_speed_test），等待后端接入。",
+      );
+      return;
+    }
+    setModelSpeedTesting(true);
+    try {
+      const res = await ipc.modelSourceSpeedTest({
+        mirror_mode: mirrorModeDraft,
+        custom_mirror_url:
+          mirrorModeDraft === "custom" ? customMirrorDraft.trim() || null : null,
+        proxy_mode: proxyModeDraft,
+        custom_proxy_url:
+          proxyModeDraft === "custom" ? customProxyDraft.trim() || null : null,
+      });
+      setModelSpeedResult(res);
+    } catch (err) {
+      const msg = parseAppError(err).message;
+      setModelSpeedNote(
+        isCommandUnimplementedError(msg)
+          ? "测速界面已就绪，后端测速接口（asr_model_source_speed_test）待接入。"
+          : `测速失败：${msg}`,
+      );
+    } finally {
+      setModelSpeedTesting(false);
+    }
+  };
 
   const controlDownload = async (action: "pause" | "resume" | "cancel") => {
     if (!operation || controlPending || !isTauriRuntime()) return;
@@ -853,50 +918,65 @@ export function LocalWhisperModelManager({
   }, [compact, models]);
 
   const isCpuFallback = Boolean(backendInfo?.fallback_reason);
+  const githubSummary = formatGithubNetworkSummary(network);
+  const cudaSpeedMetric = cudaSpeedResult
+    ? formatSpeedMetric(cudaSpeedResult)
+    : null;
+  const modelSpeedMetric = modelSpeedResult
+    ? formatSpeedMetric(modelSpeedResult)
+    : null;
 
   return (
-    <div className="flex flex-col gap-3">
-      {/* Hardware / Active Backend Status Row */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-text)]">
-            <Cpu className="h-3.5 w-3.5" strokeWidth={1.5} />
-          </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-semibold text-[var(--text-primary)]">
-                本地推理后端
-              </span>
-              {backendInfo && (
-                <Badge
-                  tone={
-                    backendInfo.active === "cpu"
-                      ? isCpuFallback
-                        ? "warn"
-                        : "neutral"
-                      : "live"
-                  }
-                >
-                  {formatBackendLabel(backendInfo.active)}
-                </Badge>
-              )}
+    <div className="flex flex-col gap-4">
+      {/* Card 1: Compute Backend & CUDA Acceleration */}
+      <div className="flex flex-col divide-y divide-[var(--border-subtle)] rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        {/* Row 1: Active Backend & Preference */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--accent-text)]">
+              <Cpu className="h-4 w-4" strokeWidth={1.5} />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  推理后端与硬件加速
+                </span>
+                {backendInfo && (
+                  <Badge
+                    tone={
+                      backendInfo.active === "cpu"
+                        ? isCpuFallback
+                          ? "warn"
+                          : "neutral"
+                        : "live"
+                    }
+                  >
+                    {formatBackendLabel(backendInfo.active)}
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                {backendInfo?.device_name ||
+                  component?.device ||
+                  "正在探测本机显卡与推理环境…"}
+              </p>
             </div>
-            <p className="truncate text-[11.5px] text-[var(--text-secondary)]">
-              {backendInfo?.device_name || "正在探测本机 GPU 与推理后端…"}
-            </p>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-            <div className="w-[188px]">
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="w-[186px]">
               <Select
                 aria-label="推理后端偏好"
                 value={config.asr.local_backend}
                 disabled={switchingBackend || !!operation}
                 onChange={(e) =>
-                  void handleBackendChange(e.target.value as LocalComputeBackend)
+                  void handleBackendChange(
+                    e.target.value as LocalComputeBackend,
+                  )
                 }
-                options={BACKEND_OPTIONS.filter((item) => !compact || item.value !== "vulkan")}
+                options={BACKEND_OPTIONS.filter(
+                  (item) => !compact || item.value !== "vulkan",
+                )}
               />
             </div>
             <Button
@@ -909,53 +989,116 @@ export function LocalWhisperModelManager({
               刷新
             </Button>
           </div>
-      </div>
+        </div>
 
-      <div className="flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-3 text-xs text-[var(--text-secondary)]">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-[var(--text-primary)]">
-            {component?.device ?? (component ? "未检测到 NVIDIA 设备" : "正在检测显卡…")}
-          </span>
-          {component && <span>CUDA {component.version} · {component.installed ? "已安装" : "未安装"}</span>}
-          {component && !component.supported && <span>请使用 CPU 或检查 NVIDIA 驱动与显卡兼容性</span>}
-        </div>
-        <p>CPU 已内置。选择 CUDA 将自动安装组件{component?.bytes ? "（" + formatBytes(component.bytes) + "）" : ""}。切换时会重新加载正在使用的本地模型。</p>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="secondary" disabled={!!operation || !component?.supported}
-            onClick={() => void runAction(component?.installed ? "repair" : "install")}>
-            {component?.installed ? "修复 CUDA" : "下载并启用 CUDA"}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={!!operation} onClick={() => void runAction("import")}>离线导入</Button>
-          {component?.installed && <Button size="sm" variant="ghost" disabled={!!operation}
-            onClick={() => void runAction("remove")}>卸载并切换 CPU</Button>}
-          {!compact && <Button size="sm" variant="ghost" disabled={!!operation}
-            onClick={() => void runAction("update")}>检查并下载程序更新</Button>}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
-          <span>GitHub 下载</span>
-          <div className="w-[146px]">
-            <Select aria-label="GitHub 下载方式" options={GITHUB_OPTIONS} disabled={!!operation}
-              value={network.mode} onChange={(e) => {
-                const mode = e.target.value as GithubNetwork["mode"];
-                setNetwork(mode === "mirror" ? { mode, url: MIRRORS[0] } : mode === "proxy" ? { mode, url: "" } : { mode });
-              }} />
-          </div>
-          {(network.mode === "mirror" || network.mode === "proxy") && (
-            <div className="min-w-[190px] flex-1">
-              <Input aria-label="镜像或代理地址" disabled={!!operation} value={network.url ?? ""}
-                placeholder={network.mode === "mirror" ? "自定义镜像前缀 https://…" : "http:// 或 socks5://127.0.0.1:1080"}
-                onChange={(e) => setNetwork({ ...network, url: e.target.value.trim() })} />
+        {/* Row 2: CUDA Runtime Management & Download Source */}
+        <div className="flex flex-col gap-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-[var(--text-primary)]">
+                  NVIDIA CUDA 加速组件
+                </span>
+                {component && (
+                  <Badge tone={component.installed ? "live" : "neutral"}>
+                    CUDA {component.version} ·{" "}
+                    {component.installed ? "已安装" : "未安装"}
+                  </Badge>
+                )}
+                {component && !component.installed && component.bytes > 0 && (
+                  <span className="kl-font-mono text-[11.5px] text-[var(--text-muted)]">
+                    约 {formatBytes(component.bytes)}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                {component && !component.supported
+                  ? "未检测到兼容的 NVIDIA 显卡或驱动，建议保持 CPU 模式。"
+                  : "CPU 已内置可直接运行；启用 CUDA 可大幅降低识别延迟。"}
+              </p>
             </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant={component?.installed ? "secondary" : "primary"}
+                disabled={!!operation || !component?.supported}
+                onClick={() =>
+                  void runAction(component?.installed ? "repair" : "install")
+                }
+              >
+                {component?.installed ? "修复 CUDA" : "下载并启用"}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!!operation}
+                onClick={() => void runAction("import")}
+              >
+                离线导入
+              </Button>
+              {component?.installed && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!!operation}
+                  onClick={() => void runAction("remove")}
+                >
+                  卸载
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {/* Clean CUDA Download Source Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/65 px-3 py-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+              <Globe
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                strokeWidth={1.5}
+              />
+              <span className="text-[var(--text-secondary)]">CUDA 下载源</span>
+              <span className="font-medium text-[var(--text-primary)]">
+                {githubSummary}
+              </span>
+              {cudaSpeedMetric && (
+                <Badge tone={cudaSpeedMetric.tone}>
+                  {cudaSpeedMetric.label}
+                </Badge>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!!operation || cudaSpeedTesting}
+                loading={cudaSpeedTesting}
+                leftIcon={<Gauge className="h-3.5 w-3.5" strokeWidth={1.5} />}
+                onClick={() => void handleCudaSpeedTest()}
+              >
+                测速
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!!operation}
+                leftIcon={
+                  <Settings2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                }
+                onClick={() => setGithubDialogOpen(true)}
+              >
+                配置源与代理
+              </Button>
+            </div>
+          </div>
+
+          {cudaSpeedNote && (
+            <p className="text-[11.5px] text-[var(--text-muted)]">
+              {cudaSpeedNote}
+            </p>
           )}
-          <Button size="sm" variant="ghost" disabled={!!operation} onClick={() => void runAction("test")}>测试连接</Button>
-          <Button size="sm" variant="secondary" disabled={!!operation} onClick={() => void runAction("save")}>保存</Button>
-        </div>
-        {network.mode === "mirror" && <div className="flex flex-wrap items-center gap-2">
-          第三方镜像，可输入自定义前缀或选择
-          {MIRRORS.map((url) => <button type="button" key={url} disabled={!!operation}
-            className="cursor-pointer text-[var(--accent-text)]" onClick={() => setNetwork({ mode: "mirror", url })}>{new URL(url).host}</button>)}
-        </div>}
-        {operation && (() => {
+
+          {operation && (() => {
           const isDownloading = progress?.status === "downloading";
           const isPaused = progress?.status === "paused";
           const showTransfer = isDownloading || isPaused;
@@ -982,11 +1125,9 @@ export function LocalWhisperModelManager({
                   : isPaused
                     ? "CUDA 下载已暂停"
                     : isDownloading
-                      ? operation === "update"
-                        ? "正在下载程序更新…"
-                        : "正在下载 CUDA 组件…"
+                      ? "正在下载 CUDA 组件…"
                       : operation === "test"
-                        ? "正在测试 GitHub 连接…"
+                        ? "正在测试连接…"
                         : progress?.status === "completed" || operation === "import"
                           ? "正在校验并安装组件…"
                           : "正在处理…";
@@ -994,7 +1135,7 @@ export function LocalWhisperModelManager({
           return (
             <div
               role="status"
-              className="mt-0.5 flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5"
+              className="flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 px-3 py-2.5"
             >
               <div className="flex items-center justify-between gap-3 text-[11.5px]">
                 <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[var(--text-primary)]">
@@ -1037,7 +1178,7 @@ export function LocalWhisperModelManager({
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={hasTotal ? Math.round(rawPct) : undefined}
-                className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] ring-1 ring-inset ring-[var(--border-subtle)]"
+                className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)] ring-1 ring-inset ring-[var(--border-subtle)]"
               >
                 {hasTotal ? (
                   <div
@@ -1098,40 +1239,99 @@ export function LocalWhisperModelManager({
             </div>
           );
         })()}
-        {feedback && <div role="status" className="break-all">{feedback}</div>}
-        {retry && <div className="flex gap-2">
-          <Button size="sm" variant="secondary" onClick={() => void runAction(retry)}>重试</Button>
-          <Button size="sm" variant="ghost" onClick={() => { setRetry(""); setFeedback(""); void handleBackendChange("cpu"); }}>使用 CPU</Button>
-        </div>}
+
+          {feedback && (
+            <div
+              role="status"
+              className="break-all text-xs text-[var(--text-secondary)]"
+            >
+              {feedback}
+            </div>
+          )}
+          {retry && (
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void runAction(retry)}
+              >
+                重试
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setRetry("");
+                  setFeedback("");
+                  void handleBackendChange("cpu");
+                }}
+              >
+                使用 CPU
+              </Button>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Gentle CPU Fallback Explanation */}
       {backendInfo?.fallback_reason && (
-        <div className="flex items-start gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-warn)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_8%,transparent)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+        <div className="flex items-start gap-2 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-warn)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_8%,transparent)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
           <AlertCircle
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
             strokeWidth={1.5}
           />
           <p className="leading-relaxed">
             <span className="font-medium text-[var(--text-primary)]">
-              已平稳回退至 CPU 推理：
+              已回退至 CPU 推理：
             </span>
             {backendInfo.fallback_reason}
             {component?.installed && backendInfo.requested !== "cpu" && (
-              <Button size="sm" variant="ghost" disabled={!!operation || switchingBackend}
-                onClick={() => void handleBackendChange("cuda")}>重试 CUDA</Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!!operation || switchingBackend}
+                onClick={() => void handleBackendChange("cuda")}
+              >
+                重试 CUDA
+              </Button>
             )}
           </p>
         </div>
       )}
 
-      {/* Download Mirror & Proxy Compact Control Bar (Synced across Onboarding & Settings) */}
-      <div className="flex flex-col gap-2.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 px-3 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      {/* Card 2: Model Download Source & Speed Test */}
+      <div className="flex flex-col gap-3 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
-              <Globe className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+            <span className="text-[13px] font-semibold text-[var(--text-primary)]">
               模型下载源
+            </span>
+            {modelSpeedMetric && (
+              <Badge tone={modelSpeedMetric.tone}>
+                {modelSpeedMetric.label}
+              </Badge>
+            )}
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={savingNetwork || modelSpeedTesting}
+            loading={modelSpeedTesting}
+            leftIcon={<Gauge className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            onClick={() => void handleModelSourceSpeedTest()}
+          >
+            测速
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <Globe
+                className="h-3.5 w-3.5 text-[var(--text-muted)]"
+                strokeWidth={1.5}
+              />
+              镜像源
             </span>
             <div
               role="group"
@@ -1146,8 +1346,12 @@ export function LocalWhisperModelManager({
                     type="button"
                     disabled={savingNetwork}
                     aria-pressed={active}
-                    onClick={() => void handleMirrorChange(opt.value)}
-                    className={`rounded-[6px] px-2 py-1 text-[11.5px] transition-colors duration-[130ms] cursor-pointer ${
+                    onClick={() => {
+                      setModelSpeedResult(null);
+                      setModelSpeedNote(null);
+                      void handleMirrorChange(opt.value);
+                    }}
+                    className={`cursor-pointer rounded-[6px] px-2.5 py-1 text-xs transition-colors duration-[130ms] ${
                       active
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                         : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -1160,10 +1364,13 @@ export function LocalWhisperModelManager({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
-              <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-              代理
+          <div className="flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+              <Shield
+                className="h-3.5 w-3.5 text-[var(--text-muted)]"
+                strokeWidth={1.5}
+              />
+              代理方式
             </span>
             <div
               role="group"
@@ -1178,8 +1385,12 @@ export function LocalWhisperModelManager({
                     type="button"
                     disabled={savingNetwork}
                     aria-pressed={active}
-                    onClick={() => void handleProxyModeChange(opt.value)}
-                    className={`rounded-[6px] px-2 py-1 text-[11.5px] transition-colors duration-[130ms] cursor-pointer ${
+                    onClick={() => {
+                      setModelSpeedResult(null);
+                      setModelSpeedNote(null);
+                      void handleProxyModeChange(opt.value);
+                    }}
+                    className={`cursor-pointer rounded-[6px] px-2.5 py-1 text-xs transition-colors duration-[130ms] ${
                       active
                         ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                         : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -1194,8 +1405,8 @@ export function LocalWhisperModelManager({
         </div>
 
         {(mirrorModeDraft === "custom" || proxyModeDraft === "custom") && (
-          <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] pt-2">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="flex flex-col gap-2.5 border-t border-[var(--border-subtle)] pt-3">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {mirrorModeDraft === "custom" && (
                 <Input
                   aria-label="自定义镜像前缀地址"
@@ -1223,26 +1434,51 @@ export function LocalWhisperModelManager({
                 />
               )}
             </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11.5px] text-[var(--text-muted)]">
                 {isCustomNetworkDirty
-                  ? "自定义网络设置尚未应用，请点击「应用网络设置」后再开始下载"
-                  : "支持 HTTP / HTTPS / SOCKS5 代理；切换下载源后再次点击下载自动断点续传"}
+                  ? "自定义地址尚未保存，请先保存后再测速或下载"
+                  : "支持 HTTP / HTTPS / SOCKS5 代理，切换源后支持断点续传"}
               </span>
               <Button
                 size="sm"
                 variant="secondary"
                 loading={savingNetwork}
                 disabled={!isCustomNetworkDirty}
-                leftIcon={<Save className="h-3 w-3" strokeWidth={1.5} />}
+                leftIcon={<Save className="h-3.5 w-3.5" strokeWidth={1.5} />}
                 onClick={() => void handleSaveNetworkEndpoints()}
               >
-                应用网络设置
+                保存地址
               </Button>
             </div>
           </div>
         )}
+
+        {modelSpeedNote && (
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            {modelSpeedNote}
+          </p>
+        )}
       </div>
+
+      {/* Shared GitHub / CUDA Download Source Dialog */}
+      <GithubNetworkDialog
+        open={githubDialogOpen}
+        onClose={() => setGithubDialogOpen(false)}
+        value={network}
+        title="CUDA 与更新下载源设置"
+        description="CUDA 加速组件与软件内更新共用此下载网络配置。"
+        onSave={async (nextNetwork) => {
+          await onPatchConfig({ github: nextNetwork });
+          setCudaSpeedResult(null);
+          setCudaSpeedNote(null);
+          onNotice("已保存 CUDA 与更新下载源设置");
+        }}
+        onSpeedTested={(res) => {
+          setCudaSpeedResult(res);
+          setCudaSpeedNote(null);
+        }}
+      />
 
       {/* Model List — Flat Hairline Rows */}
       <div className="overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
