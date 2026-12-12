@@ -16,31 +16,24 @@ permissions:
 
 jobs:
   build:
-    name: Build Windows (${{ matrix.variant }})
+    name: Build Windows
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: cpu
-            suffix: cpu
-            tauri_features: ""
-          - variant: cuda
-            suffix: cuda
-            tauri_features: "asr-cuda"
-
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      version: ${{ steps.metadata.outputs.version }}
+      cuda: ${{ steps.component.outputs.asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Resolve release metadata
+        id: metadata
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_FULL: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG_LABEL: ${{ inputs.tag_label }}
-          MATRIX_VARIANT: ${{ matrix.variant }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -93,11 +86,28 @@ jobs:
             throw "Official release tag '$tag' (version '$version') does not match tauri.conf.json / Cargo.toml version '$tauriVersion'."
           }
 
-          "IS_TAG_RELEASE=$($isTag.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "APP_VERSION=$tauriVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Release tag: $tag | Version: $version | AppVersion: $tauriVersion | Variant: $env:MATRIX_VARIANT | Publish: $isTag"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$tauriVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Reuse the published component for this protocol and runtime version
+        id: component
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content src-tauri/cuda-version.txt -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid CUDA version" }
+          $asset = "KotobaLive_CUDA_${version}_x64.tar.xz"
+          "asset=$asset" >> $env:GITHUB_OUTPUT
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json -NoEnumerate
+          $existing = $(foreach ($page in $pages) { foreach ($release in $page) {
+            if (!$release.draft -and $release.assets.name -contains $asset) { $release }
+          } }) | Select-Object -First 1
+          if ($existing) {
+            gh release download $existing.tag_name --pattern $asset --dir src-tauri/target/packages
+            "reuse=true" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -118,11 +128,11 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.variant }}
+          key: windows-${{ steps.component.outputs.asset }}
           workspaces: src-tauri -> target
 
-      - name: Install CUDA Toolkit 12.6 (CUDA variant only)
-        if: matrix.variant == 'cuda'
+      - name: Install CUDA Toolkit 12.6 for a new component
+        if: steps.component.outputs.reuse != 'true'
         id: cuda-toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
@@ -131,8 +141,8 @@ jobs:
           # Windows CUDA 12.6 network installer subpackages (CCCL/Thrust is packaged as "thrust" on Windows 12.6)
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
 
-      - name: Configure CUDA build environment (CUDA variant only)
-        if: matrix.variant == 'cuda'
+      - name: Configure CUDA build environment for a new component
+        if: steps.component.outputs.reuse != 'true'
         shell: pwsh
         env:
           CUDA_TOOLKIT_PATH: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
@@ -278,367 +288,83 @@ jobs:
           & ninja --version
           & $nvccExe --version
 
-      - name: Configure Windows native toolchain (LIBCLANG_PATH & CMake)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $candidates = @(
-            "C:\Program Files\LLVM\bin",
-            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
-            "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
-          )
-          $found = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
-          if (-not $found) {
-            Write-Host "Installing LLVM via Chocolatey for libclang.dll..."
-            choco install llvm -y --no-progress
-            $found = "C:\Program Files\LLVM\bin"
-          }
-          if (-not (Test-Path (Join-Path $found "libclang.dll"))) {
-            throw "libclang.dll not found under $found"
-          }
-          Write-Host "Using LIBCLANG_PATH=$found"
-          "LIBCLANG_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            $cmakeCandidates = @(
-              "C:\Program Files\CMake\bin",
-              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
-              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
-            )
-            $cmakeDir = $cmakeCandidates | Where-Object { Test-Path (Join-Path $_ "cmake.exe") } | Select-Object -First 1
-            if (-not $cmakeDir) {
-              Write-Host "Installing CMake via Chocolatey..."
-              choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y --no-progress
-              $cmakeDir = "C:\Program Files\CMake\bin"
-            }
-            $cmakeDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "$cmakeDir;$env:PATH"
-          }
-          cmake --version
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Typecheck frontend
-        run: pnpm run typecheck
-
-      - name: Run Rust unit tests (CPU variant)
-        if: matrix.variant == 'cpu'
-        working-directory: src-tauri
-        run: cargo test
-
-      - name: Stage CUDA runtime DLLs for NSIS & Portable packaging (CUDA variant only)
-        if: matrix.variant == 'cuda'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cudaBin = Join-Path $env:CUDA_PATH "bin"
-          $stageDir = "src-tauri\cuda-runtime"
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-
-          $requiredDlls = @(
-            "cudart64_12.dll",
-            "cublas64_12.dll",
-            "cublasLt64_12.dll"
-          )
-
-          foreach ($dll in $requiredDlls) {
-            $src = Join-Path $cudaBin $dll
-            if (-not (Test-Path $src)) {
-              throw "Required CUDA runtime DLL not found: $src"
-            }
-            Copy-Item -Path $src -Destination (Join-Path $stageDir $dll) -Force
-            Write-Host "Staged $dll ($((Get-Item $src).Length) bytes)"
-          }
-
-          $cudaConfig = @{
-            bundle = @{
-              resources = @{
-                "cuda-runtime/cudart64_12.dll" = "cudart64_12.dll"
-                "cuda-runtime/cublas64_12.dll" = "cublas64_12.dll"
-                "cuda-runtime/cublasLt64_12.dll" = "cublasLt64_12.dll"
-              }
-            }
-          } | ConvertTo-Json -Depth 4
-
-          $configPath = Join-Path (Resolve-Path "src-tauri").Path "tauri.cuda.conf.json"
-          [System.IO.File]::WriteAllText($configPath, $cudaConfig, (New-Object System.Text.UTF8Encoding($false)))
-          Write-Host "Generated CUDA bundle override config at $configPath"
-
-      - name: Build Windows NSIS Installer
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ("${{ matrix.variant }}" -eq "cuda") {
-            pnpm tauri build --bundles nsis --features ${{ matrix.tauri_features }} --config src-tauri/tauri.cuda.conf.json
-          } else {
-            pnpm tauri build --bundles nsis
-          }
-
-      - name: Package renamed NSIS Installer & Portable ZIP
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $version = $env:RELEASE_VERSION
-          $appVersion = $env:APP_VERSION
-          $suffix = "${{ matrix.suffix }}"
-          $variant = "${{ matrix.variant }}"
-          $releaseDir = "src-tauri\target\release"
-          $nsisDir = Join-Path $releaseDir "bundle\nsis"
-          $distOut = "dist-artifacts"
-          $portableStage = Join-Path $distOut "KotobaLive_${version}_x64-${suffix}-portable"
-
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $distOut
-          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
-
-          # 1. Match exact versioned NSIS installer and rename to variant-isolated filename
-          $expectedNsisName = "KotobaLive_${appVersion}_x64-setup.exe"
-          $expectedNsisPath = Join-Path $nsisDir $expectedNsisName
-          if (-not (Test-Path $expectedNsisPath -PathType Leaf)) {
-            $foundFiles = (Get-ChildItem -Path $nsisDir -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ", "
-            throw "Expected NSIS installer '$expectedNsisName' not found under $nsisDir (found: $foundFiles)"
-          }
-          $renamedSetup = Join-Path $distOut "KotobaLive_${version}_x64-${suffix}-setup.exe"
-          Copy-Item -Path $expectedNsisPath -Destination $renamedSetup -Force
-
-          # Verify VC++ CRT runtime DLLs, licenses, and (for CUDA) CUDA runtime DLLs are bundled inside the NSIS installer
-          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue)?.Source
-          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
-            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
-          }
-          $requiredVcDlls = @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
-          if ($sevenZip) {
-            $listing = & $sevenZip l $renamedSetup | Out-String
-            foreach ($file in ($requiredVcDlls + @("LICENSE", "BUILTIN_DICT_LICENSE.md"))) {
-              if ($listing -notmatch [regex]::Escape($file)) {
-                throw "Required bundled file '$file' was not found inside NSIS installer $renamedSetup"
-              }
-            }
-            if ($variant -eq "cuda") {
-              foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
-                if ($listing -notmatch [regex]::Escape($dll)) {
-                  throw "CUDA runtime DLL '$dll' was not found inside NSIS installer $renamedSetup"
-                }
-              }
-            }
-            Write-Host "Verified VC++ CRT runtime DLLs, license files, and variant DLLs are embedded inside $renamedSetup"
-          }
-
-          # 2. Assemble Portable edition archive
-          $exePath = Join-Path $releaseDir "kotobalive.exe"
-          if (-not (Test-Path $exePath)) {
-            throw "Built executable not found at $exePath"
-          }
-          Copy-Item -Path $exePath -Destination (Join-Path $portableStage "KotobaLive.exe") -Force
-
-          # Copy any runtime DLLs generated alongside the executable
-          Get-ChildItem -Path $releaseDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination $portableStage -Force
-          }
-
-          # Ensure staged MSVC C++ runtime DLLs are explicitly bundled in the portable root
-          $vcStageDir = "src-tauri\vc-runtime"
-          if (Test-Path $vcStageDir) {
-            Get-ChildItem -Path $vcStageDir -Filter "*.dll" -File | ForEach-Object {
-              Copy-Item -Path $_.FullName -Destination (Join-Path $portableStage $_.Name) -Force
-            }
-          }
-          foreach ($dll in $requiredVcDlls) {
-            if (-not (Test-Path (Join-Path $portableStage $dll))) {
-              throw "Required VC++ runtime DLL missing from portable stage directory: $dll"
-            }
-          }
-
-          # Ensure required CUDA runtime DLLs are explicitly bundled in the CUDA portable root
-          if ($variant -eq "cuda") {
-            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
-              $stagedDll = Join-Path "src-tauri\cuda-runtime" $dll
-              if (-not (Test-Path $stagedDll)) {
-                throw "Staged CUDA runtime DLL missing: $stagedDll"
-              }
-              Copy-Item -Path $stagedDll -Destination (Join-Path $portableStage $dll) -Force
-              if (-not (Test-Path (Join-Path $portableStage $dll))) {
-                throw "Failed to copy $dll into portable stage directory"
-              }
-            }
-          }
-
-          # Copy license & README files for self-contained portable distribution
-          foreach ($doc in @("LICENSE", "README.md", "README_ZH.md")) {
-            if (Test-Path $doc) {
-              Copy-Item -Path $doc -Destination $portableStage -Force
-            }
-          }
-          $dictLicense = "src-tauri\resources\BUILTIN_DICT_LICENSE.md"
-          if (-not (Test-Path $dictLicense)) {
-            throw "Bundled dictionary license file missing: $dictLicense"
-          }
-          Copy-Item -Path $dictLicense -Destination (Join-Path $portableStage "BUILTIN_DICT_LICENSE.md") -Force
-
-          # Create empty portable marker file so KotobaLive stores all data & WebView2 inside ./data/
-          New-Item -ItemType File -Force -Path (Join-Path $portableStage "portable") | Out-Null
-
-          $portableZip = Join-Path $distOut "KotobaLive_${version}_x64-${suffix}-portable.zip"
-          Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
-
-          # Clean staging folder so only the 2 final artifacts are uploaded
-          Remove-Item -Recurse -Force $portableStage
-
-          Write-Host "Packaged artifacts for variant '$variant':"
-          Get-ChildItem -Path $distOut -File | Format-Table Name, Length -AutoSize
-
-      - name: Upload variant artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          name: kotobalive-${{ matrix.variant }}-windows-x64
-          path: dist-artifacts/*
+          python-version: "3.12"
+
+      - name: Use compatible Windows libclang for whisper-rs-sys
+        shell: pwsh
+        run: |
+          python -m pip install --target src-tauri/target/build-deps libclang==18.1.1
+          "LIBCLANG_PATH=$((Resolve-Path src-tauri/target/build-deps/clang/native).Path)" >> $env:GITHUB_ENV
+          "BINDGEN_EXTRA_CLANG_ARGS=-fms-compatibility" >> $env:GITHUB_ENV
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+
+      - name: Build CUDA worker and stage redistributables
+        if: steps.component.outputs.reuse != 'true'
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release --example cuda_worker --features asr-cuda
+          python ../scripts/package.py cuda
+
+      - name: Pin component digest in the CPU app
+        run: python scripts/package.py pin
+
+      - run: cargo test --locked
+        working-directory: src-tauri
+      - run: pnpm tauri build --bundles nsis
+      - run: python scripts/package.py app
+
+      - name: Verify NSIS contents
+        shell: pwsh
+        run: |
+          $listing = 7z l (Get-Item src-tauri/target/packages/*-setup.exe).FullName | Out-String
+          foreach ($file in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','LICENSE','BUILTIN_DICT_LICENSE.md') {
+            if (!$listing.Contains($file)) { throw "Missing $file" }
+          }
+          if ($listing -match 'cublas|cudart|cuda_worker') { throw "CUDA leaked into the app" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kotobalive-${{ steps.metadata.outputs.tag }}-windows-x64
+          path: |
+            src-tauri/target/packages/*-setup.exe
+            src-tauri/target/packages/*-portable.zip
+            src-tauri/target/packages/${{ steps.component.outputs.asset }}
+            src-tauri/target/packages/SHA256SUMS.txt
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
     needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
+    env:
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+      CUDA_ASSET: ${{ needs.build.outputs.cuda }}
     steps:
-      - name: Resolve release metadata
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_FULL: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG_LABEL: ${{ inputs.tag_label }}
-        run: |
-          set -euo pipefail
-          if [[ "${EVENT_NAME}" == "push" && "${REF_FULL}" == refs/tags/* ]]; then
-            IS_TAG_RELEASE="true"
-            RELEASE_TAG="${REF_NAME}"
-          else
-            IS_TAG_RELEASE="false"
-            RELEASE_TAG="${INPUT_TAG_LABEL:-v0.1.0-preview}"
-          fi
-          if [[ "${RELEASE_TAG}" == *$'\n'* || "${RELEASE_TAG}" == *$'\r'* || "${RELEASE_TAG}" == *".."* || ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
-            echo "ERROR: Invalid release tag label: must be a single-line safe filename token matching [A-Za-z0-9._-]." >&2
-            exit 1
-          fi
-          RELEASE_VERSION="${RELEASE_TAG#v}"
-          if [[ -z "${RELEASE_VERSION}" ]]; then
-            echo "ERROR: Derived release version is empty." >&2
-            exit 1
-          fi
-          {
-            echo "IS_TAG_RELEASE=${IS_TAG_RELEASE}"
-            echo "RELEASE_TAG=${RELEASE_TAG}"
-            echo "RELEASE_VERSION=${RELEASE_VERSION}"
-          } >> "${GITHUB_ENV}"
-          echo "Release tag: ${RELEASE_TAG} | Version: ${RELEASE_VERSION} | Publish: ${IS_TAG_RELEASE}"
-
-      - name: Download all variant artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: kotobalive-*-windows-x64
-          merge-multiple: true
+          name: kotobalive-${{ needs.build.outputs.tag }}-windows-x64
           path: release-dist
-
-      - name: Verify all 4 release binaries and generate unified SHA256SUMS.txt
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected=(
-            "KotobaLive_${RELEASE_VERSION}_x64-cpu-portable.zip"
-            "KotobaLive_${RELEASE_VERSION}_x64-cpu-setup.exe"
-            "KotobaLive_${RELEASE_VERSION}_x64-cuda-portable.zip"
-            "KotobaLive_${RELEASE_VERSION}_x64-cuda-setup.exe"
-          )
-
-          for file in "${expected[@]}"; do
-            if [[ ! -f "release-dist/${file}" ]]; then
-              echo "ERROR: Missing expected release artifact: release-dist/${file}" >&2
-              ls -la release-dist
-              exit 1
-            fi
-          done
-
-          (
-            cd release-dist
-            sha256sum "${expected[@]}" > SHA256SUMS.txt
-          )
-
-          echo "=== Unified SHA256SUMS.txt ==="
-          cat release-dist/SHA256SUMS.txt
-
-      - name: Generate Release Notes
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && env.IS_TAG_RELEASE == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat <<'EOF' > release-notes.md
-          ## KotobaLive __RELEASE_TAG__
-
-          Open-source AI real-time Japanese subtitle & immersive language learning desktop app for Windows.
-
-          ### Choose Your Build (4 Downloads)
-
-          | Build Variant | Installer (NSIS) | Portable (`.zip`) | Recommended For |
-          | :--- | :--- | :--- | :--- |
-          | **CPU Universal** | `KotobaLive___RELEASE_VERSION___x64-cpu-setup.exe` | `KotobaLive___RELEASE_VERSION___x64-cpu-portable.zip` | Works out of the box on all Windows 10/11 (x64 AVX2) PCs with zero GPU requirements |
-          | **CUDA Accelerated** | `KotobaLive___RELEASE_VERSION___x64-cuda-setup.exe` | `KotobaLive___RELEASE_VERSION___x64-cuda-portable.zip` | NVIDIA RTX 20 / 30 / 40 series GPUs (Compute Capability >= 7.5) — dramatically lowers local Whisper latency (bundles CUDA 12 runtime DLLs; older NVIDIA GPUs automatically fall back to CPU) |
-
-          - **Installer (`*-setup.exe`)**: Current-user Windows installer (no admin privileges required). Stores data in `%APPDATA%\com.kotobalive.app\`.
-          - **Portable (`*-portable.zip`)**: Extract-and-run archive bundled with a `portable` marker file. Stores all config, SQLite databases, downloaded Whisper models, audio clips, and WebView2 data inside `<folder>\data\`.
-          - **VC++ Runtime**: Microsoft Visual C++ 2015–2022 x64 CRT runtime DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) are bundled app-locally in both the installer and portable editions — no separate VC++ Redistributable installation required.
-          - **WebView2 Runtime**: Pre-installed on Windows 11 and modern Windows 10. If missing on a stripped Windows image for the Portable edition, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
-
-          ### Highlights
-          - **Three-Source WASAPI Audio Capture**: Single-app Process Loopback (Win10 Build 20348+ / Win11), System Loopback, and Microphone input with automatic Win10 build detection & guided fallback.
-          - **Hybrid Local & Cloud ASR**: Local `whisper.cpp` (Portable AVX2 CPU or bundled NVIDIA CUDA 12 acceleration with safe CPU fallback) + Silero VAD V5 with in-app model downloads (`Kotoba-Whisper v2`, `Whisper Small/Base`), plus cloud streaming via Deepgram Nova-3 & OpenAI-Compatible endpoints.
-          - **Dual-Role OpenAI-Compatible Translation & AI Context Explain**: Independent real-time translation & word-explanation models, sliding context window, Scene Presets with per-scene overrides, and Custom Idol/Streamer Glossaries.
-          - **Zero-Injection Smart Overlay & 8 Oshi Accents**: Transparent topmost subtitle bar with 30 Hz smart hover pass-through, accurate kanji `<ruby>` furigana (`lindera`), Light/Dark sync, and 8 curated OKLCH accent presets (`shiro`, `sakura`, `mint`, `fuji`, `ruri`, `kohaku`, `himawari`, `sumi`).
-          - **Offline Dictionaries & FSRS Learning Loop**: Built-in 24,753-entry SQLite dictionary + Yomitan `.zip` import, session history with original audio clip replay & SRT/Markdown export, Vocabulary Notebook, FSRS flashcards, and AnkiConnect / TSV export.
-
-          ### System Compatibility
-          - **OS / CPU**: Windows 10 22H2 / Windows 11 (x64, AVX2 + FMA + F16C). Single-app Process Loopback requires Build 20348+ (older Win10 builds automatically prompt to switch to System Loopback).
-          - **Fullscreen Games**: Compatible with browser fullscreen video and Borderless Fullscreen games (zero DLL injection / zero DirectX/OpenGL hooking). Switch Exclusive Fullscreen games to Borderless Fullscreen.
-
-          Verify downloads against `SHA256SUMS.txt` attached below.
-          EOF
-          sed -i "s|__RELEASE_TAG__|${RELEASE_TAG}|g; s|__RELEASE_VERSION__|${RELEASE_VERSION}|g" release-notes.md
-
-      - name: Create or update GitHub Release with all 5 assets
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && env.IS_TAG_RELEASE == 'true'
-        shell: bash
+      - name: Verify and publish release assets
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        working-directory: release-dist
         run: |
           set -euo pipefail
-          assets=(
-            "release-dist/KotobaLive_${RELEASE_VERSION}_x64-cpu-setup.exe"
-            "release-dist/KotobaLive_${RELEASE_VERSION}_x64-cpu-portable.zip"
-            "release-dist/KotobaLive_${RELEASE_VERSION}_x64-cuda-setup.exe"
-            "release-dist/KotobaLive_${RELEASE_VERSION}_x64-cuda-portable.zip"
-            "release-dist/SHA256SUMS.txt"
-          )
-
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release edit "${RELEASE_TAG}" \
-              --title "KotobaLive ${RELEASE_TAG}" \
-              --notes-file release-notes.md
-            gh release upload "${RELEASE_TAG}" "${assets[@]}" --clobber
+          sha256sum --check SHA256SUMS.txt
+          assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "KotobaLive_${RELEASE_VERSION}_x64-portable.zip" "$CUDA_ASSET" SHA256SUMS.txt)
+          notes="Both the installer and portable ZIP include CPU inference. Select CUDA during setup or in ASR settings for automatic installation. For offline use import $CUDA_ASSET in either edition. Keep the NVIDIA driver up to date. No Toolkit required."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release already exists. Preserve its published binaries and embedded component digest."
           else
-            gh release create "${RELEASE_TAG}" "${assets[@]}" \
-              --title "KotobaLive ${RELEASE_TAG}" \
-              --notes-file release-notes.md
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --notes "$notes"
           fi
-
-      - name: Upload combined workflow_dispatch dry-run artifacts
-        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/') || env.IS_TAG_RELEASE != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: kotobalive-${{ env.RELEASE_TAG }}-windows-x64-all
-          path: release-dist/*
-          if-no-files-found: error

@@ -18,6 +18,8 @@ import { Badge, Button, Dialog, Input, Select } from "@/design-system";
 import {
   type ActiveBackendInfo,
   type AppConfig,
+  type ComponentStatus,
+  type GithubNetwork,
   type ConfigPatch,
   type LocalComputeBackend,
   type LocalModelInfo,
@@ -40,6 +42,14 @@ export interface LocalWhisperModelManagerProps {
   }) => Promise<string | null>;
   compact?: boolean;
 }
+
+const GITHUB_OPTIONS = [
+  { value: "direct", label: "GitHub 直连" },
+  { value: "mirror", label: "镜像站" },
+  { value: "system", label: "系统代理" },
+  { value: "proxy", label: "自定义代理" },
+];
+const MIRRORS = ["https://ghfast.top", "https://gh-proxy.com"];
 
 const BACKEND_OPTIONS = [
   { value: "auto", label: "自动优选（Auto · 推荐）" },
@@ -374,8 +384,66 @@ export function LocalWhisperModelManager({
     };
   }, [onNotice, refreshAll]);
 
+  const [component, setComponent] = useState<ComponentStatus>();
+  const [network, setNetwork] = useState<GithubNetwork>(config.github ?? { mode: "direct" });
+  const [operation, setOperation] = useState("");
+  const [progress, setProgress] = useState<ModelDownloadProgressEvent>();
+  const [feedback, setFeedback] = useState("");
+  const [retry, setRetry] = useState("");
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void ipc.componentStatus().then(setComponent).catch((err) => setFeedback(parseAppError(err).message));
+    const subscription = ipc.onGithubProgress(setProgress);
+    return () => { void subscription.then((off) => off()); };
+  }, []);
+
+  const runAction = async (action: string) => {
+    if (operation || !isTauriRuntime()) return;
+    setFeedback("");
+    setProgress(undefined);
+    setOperation(action);
+    setRetry("");
+    try {
+      if (action === "test") {
+        await ipc.githubTest(network);
+        setFeedback("已连接并读取 GitHub 发布清单");
+        return;
+      }
+      if (["install", "repair", "update", "save"].includes(action)) {
+        await onPatchConfig({ github: network });
+        if (action === "save") {
+          setFeedback("已保存 GitHub 下载方式");
+          return;
+        }
+      }
+      const path = action === "import"
+        ? await onPickOpenFile?.({ title: "选择 CUDA 组件包", extensions: ["tar.xz"] })
+        : undefined;
+      if (action === "import" && !path) return;
+      const result = await ipc.componentAction(action, path ?? undefined);
+      setFeedback(result);
+      if (action !== "update") {
+        setComponent(await ipc.componentStatus());
+        setBackendInfo(action === "remove" ? await ipc.asrGetBackendInfo() : await ipc.asrSelectBackend("cuda"));
+      }
+    } catch (err) {
+      setFeedback(parseAppError(err).message);
+      if (!["save", "test"].includes(action)) setRetry(action);
+    } finally {
+      setOperation("");
+      setProgress(undefined);
+    }
+  };
+
   const handleBackendChange = async (preference: LocalComputeBackend) => {
-    if (preference === config.asr.local_backend) return;
+    if (preference === "cuda" && !component?.installed && isTauriRuntime()) {
+      if (!component?.supported) {
+        setFeedback("未检测到兼容的 NVIDIA 设备，请检查驱动或选择 CPU");
+        return;
+      }
+      await runAction("install");
+      return;
+    }
     setSwitchingBackend(true);
     try {
       if (isTauriRuntime()) {
@@ -797,17 +865,16 @@ export function LocalWhisperModelManager({
           </div>
         </div>
 
-        {!compact && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2">
             <div className="w-[188px]">
               <Select
                 aria-label="推理后端偏好"
                 value={config.asr.local_backend}
-                disabled={switchingBackend}
+                disabled={switchingBackend || !!operation}
                 onChange={(e) =>
                   void handleBackendChange(e.target.value as LocalComputeBackend)
                 }
-                options={BACKEND_OPTIONS}
+                options={BACKEND_OPTIONS.filter((item) => !compact || item.value !== "vulkan")}
               />
             </div>
             <Button
@@ -820,7 +887,64 @@ export function LocalWhisperModelManager({
               刷新
             </Button>
           </div>
-        )}
+      </div>
+
+      <div className="flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-3 text-xs text-[var(--text-secondary)]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-[var(--text-primary)]">
+            {component?.device ?? (component ? "未检测到 NVIDIA 设备" : "正在检测显卡…")}
+          </span>
+          {component && <span>CUDA {component.version} · {component.installed ? "已安装" : "未安装"}</span>}
+          {component && !component.supported && <span>请使用 CPU 或检查 NVIDIA 驱动与显卡兼容性</span>}
+        </div>
+        <p>CPU 已内置。选择 CUDA 将自动安装组件{component?.bytes ? "（" + formatBytes(component.bytes) + "）" : ""}。切换时会重新加载正在使用的本地模型。</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={!!operation || !component?.supported}
+            onClick={() => void runAction(component?.installed ? "repair" : "install")}>
+            {component?.installed ? "修复 CUDA" : "下载并启用 CUDA"}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={!!operation} onClick={() => void runAction("import")}>离线导入</Button>
+          {component?.installed && <Button size="sm" variant="ghost" disabled={!!operation}
+            onClick={() => void runAction("remove")}>卸载并切换 CPU</Button>}
+          {!compact && <Button size="sm" variant="ghost" disabled={!!operation}
+            onClick={() => void runAction("update")}>检查并下载程序更新</Button>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
+          <span>GitHub 下载</span>
+          <div className="w-[146px]">
+            <Select aria-label="GitHub 下载方式" options={GITHUB_OPTIONS} disabled={!!operation}
+              value={network.mode} onChange={(e) => {
+                const mode = e.target.value as GithubNetwork["mode"];
+                setNetwork(mode === "mirror" ? { mode, url: MIRRORS[0] } : mode === "proxy" ? { mode, url: "" } : { mode });
+              }} />
+          </div>
+          {(network.mode === "mirror" || network.mode === "proxy") && (
+            <div className="min-w-[190px] flex-1">
+              <Input aria-label="镜像或代理地址" disabled={!!operation} value={network.url ?? ""}
+                placeholder={network.mode === "mirror" ? "自定义镜像前缀 https://…" : "http:// 或 socks5://127.0.0.1:1080"}
+                onChange={(e) => setNetwork({ ...network, url: e.target.value.trim() })} />
+            </div>
+          )}
+          <Button size="sm" variant="ghost" disabled={!!operation} onClick={() => void runAction("test")}>测试连接</Button>
+          <Button size="sm" variant="secondary" disabled={!!operation} onClick={() => void runAction("save")}>保存</Button>
+        </div>
+        {network.mode === "mirror" && <div className="flex flex-wrap items-center gap-2">
+          第三方镜像，可输入自定义前缀或选择
+          {MIRRORS.map((url) => <button type="button" key={url} disabled={!!operation}
+            className="cursor-pointer text-[var(--accent-text)]" onClick={() => setNetwork({ mode: "mirror", url })}>{new URL(url).host}</button>)}
+        </div>}
+        {operation && <div role="status" className="flex items-center gap-2">
+          {progress && progress.status === "downloading" ? <>
+            <progress className="min-w-0 flex-1 accent-[var(--accent-text)]" max={progress.total_bytes || 1}
+              value={progress.total_bytes ? progress.downloaded_bytes : undefined} />
+            {formatBytes(progress.downloaded_bytes)} / {formatBytes(progress.total_bytes)}
+          </> : operation === "test" ? "正在测试连接…" : progress?.status === "completed" || operation === "import" ? "正在校验并安装…" : "正在处理…"}
+        </div>}
+        {feedback && <div role="status" className="break-all">{feedback}</div>}
+        {retry && <div className="flex gap-2">
+          <Button size="sm" variant="secondary" onClick={() => void runAction(retry)}>重试</Button>
+          <Button size="sm" variant="ghost" onClick={() => { setRetry(""); setFeedback(""); void handleBackendChange("cpu"); }}>使用 CPU</Button>
+        </div>}
       </div>
 
       {/* Gentle CPU Fallback Explanation */}
@@ -834,8 +958,11 @@ export function LocalWhisperModelManager({
             <span className="font-medium text-[var(--text-primary)]">
               已平稳回退至 CPU 推理：
             </span>
-            {backendInfo.fallback_reason}。仍可正常离线识别，若追求更低延迟也可随时切换云端
-            Deepgram / OpenAI 兼容识别。
+            {backendInfo.fallback_reason}
+            {component?.installed && backendInfo.requested !== "cpu" && (
+              <Button size="sm" variant="ghost" disabled={!!operation || switchingBackend}
+                onClick={() => void handleBackendChange("cuda")}>重试 CUDA</Button>
+            )}
           </p>
         </div>
       )}
@@ -846,7 +973,7 @@ export function LocalWhisperModelManager({
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
               <Globe className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-              下载源
+              模型下载源
             </span>
             <div
               role="group"

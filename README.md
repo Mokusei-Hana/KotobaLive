@@ -67,16 +67,15 @@ Revisit full bilingual transcripts with original audio replay, or study saved vo
 
 ## Download & Installation
 
-Every [GitHub Release](https://github.com/Mokusei-Hana/KotobaLive/releases) publishes **4 prebuilt Windows packages** (CPU Universal & CUDA Accelerated, each in Installer and Portable formats) along with a unified `SHA256SUMS.txt` checksum file:
+[GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) provides two CPU-ready apps, one optional CUDA component, and `SHA256SUMS.txt`.
 
 | Edition | Download File | Hardware / Driver Requirements | Data & Model Storage | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **CPU Universal · Installer (NSIS)** | `KotobaLive_<ver>_x64-cpu-setup.exe` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `%APPDATA%\com.kotobalive.app\` | Daily desktop use out of the box, Start Menu shortcuts, current-user install (no admin rights required) |
-| **CPU Universal · Portable (`.zip`)** | `KotobaLive_<ver>_x64-cpu-portable.zip` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `<app_folder>\data\` (`config.json`, `app.db`, `dictionaries.db`, `models/`, `audio_cache/`, `webview2/`) | Extract-and-run usage on any PC, USB/external drives, self-contained backups |
-| **CUDA Accelerated · Installer (NSIS)** | `KotobaLive_<ver>_x64-cuda-setup.exe` | **NVIDIA RTX 20 / 30 / 40 series GPU** + up-to-date NVIDIA driver (**no CUDA Toolkit needed**) | `%APPDATA%\com.kotobalive.app\` | Dramatically lower local Whisper latency (recommended for `Kotoba-Whisper v2` / `Whisper Small`), daily desktop install |
-| **CUDA Accelerated · Portable (`.zip`)** | `KotobaLive_<ver>_x64-cuda-portable.zip` | **NVIDIA RTX 20 / 30 / 40 series GPU** + up-to-date NVIDIA driver (**no CUDA Toolkit needed**) | `<app_folder>\data\` (all config, models, databases & WebView2 self-contained) | GPU-accelerated extract-and-run usage without writing to system user directories |
+| **Installer (NSIS)** | `KotobaLive_<ver>_x64-setup.exe` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `%APPDATA%\com.kotobalive.app\` | Daily desktop use out of the box, Start Menu shortcuts, current-user install (no admin rights required) |
+| **Portable (`.zip`)** | `KotobaLive_<ver>_x64-portable.zip` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `<app_folder>\data\` (`config.json`, `app.db`, `dictionaries.db`, `models/`, `audio_cache/`, `webview2/`) | Extract-and-run usage on any PC, USB/external drives, self-contained backups |
+| CUDA component | `KotobaLive_CUDA_<component-version>_x64.tar.xz` | NVIDIA compute capability ≥ 7.5 and a CUDA 12.6 compatible driver | `components/` under the data directory | Both editions use the same archive. No Toolkit required. |
 
-> **Zero-Setup CUDA Runtime**: Both CUDA packages bundle the required CUDA 12 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) right next to `KotobaLive.exe` and use `/DELAYLOAD` fallback — just keep your NVIDIA graphics driver up to date (no separate CUDA Toolkit installation required).
+Choose CUDA in onboarding or local ASR settings to download, verify and install it. Offline users can import the intact `.tar.xz` file. Keep the portable `data` directory when updating. GitHub downloads support direct access, mirror prefixes, system proxies and HTTP/SOCKS5 proxies. Check the official checksum before manually applying downloaded updates.
 
 > **How Portable Mode works**: KotobaLive checks whether an empty `portable` or `portable.txt` marker file exists next to `KotobaLive.exe`. Both portable `.zip` archives include this marker out of the box. You can check the active mode (*Installed* / *Portable*) and exact data directory anytime under **Settings → Shortcuts & Storage**.
 
@@ -108,14 +107,14 @@ Measured on Windows 11 Pro (Build 26200), AMD Ryzen 7 9800X3D, 64 GB RAM, NVIDIA
 - **Local Japanese NLP (`lindera`)**: P50 **0.020 ms** / P95 **0.034 ms** per utterance.
 - **Offline SQLite Dictionary (24,753 entries)**: P50 **0.013 ms** / P95 **0.021 ms**.
 - **Cold Start & Idle Footprint (Default CPU Release)**: Main window visible in **123 ms**; Rust native process idle Working Set **57.1 MB** (Private Bytes **20.5 MB**); zero frame drops on 160 Hz DWM compositing (`160.0 FPS`) with overlay active.
-- **Distribution Backend Choice**: Prebuilt releases ship both **CPU Universal** (portable AVX2 baseline, zero GPU requirements) and **CUDA Accelerated** (NVIDIA RTX 20/30/40 series with bundled CUDA 12 runtime DLLs and safe CPU fallback). Non-NVIDIA discrete GPU users can also build with `--features asr-vulkan` from source.
+- Both editions can run CPU inference independently. Vulkan is available in source builds via `--features asr-vulkan`.
 
 ---
 
 ## Quick Start & Building from Source
 
 ### Download Prebuilt Release
-1. Download the **CPU Universal** or **CUDA Accelerated** build — either the NSIS Installer (`*-setup.exe`) or Portable archive (`*-portable.zip`) — from [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases).
+1. Download the installer or portable ZIP from [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases).
 2. Launch KotobaLive and complete (or skip) the **3-step onboarding**.
 3. Add your favorite idol group / streamer terms under **Presets & Glossary**, pick your browser or game audio source, and start watching.
 
@@ -146,9 +145,16 @@ $env:VULKAN_SDK = "C:\VulkanSDK\1.4.x.x"
 $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
 pnpm tauri build --features asr-vulkan
 
-# NVIDIA CUDA acceleration (requires CUDA Toolkit 12+)
+# CUDA component (CUDA Toolkit 12.6, Python 3.11+, MSVC x64, Ninja)
 $env:CMAKE_CUDA_ARCHITECTURES = "75;80;86;89"
-pnpm tauri build --features asr-cuda
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_CUDA_FLAGS = "-allow-unsupported-compiler -Xcompiler=/utf-8"
+cd src-tauri
+cargo build --locked --release --example cuda_worker --features asr-cuda
+cd ..
+python scripts/package.py cuda
+pnpm tauri build --bundles nsis
+python scripts/package.py app
 ```
 
 > `src-tauri/.cargo/config.toml` includes `cmake/portable-cpu.cmake`, locking `whisper.cpp` CPU codegen to portable `AVX2 + FMA + F16C` so binaries built on AVX-512 hosts never crash with `STATUS_ILLEGAL_INSTRUCTION` on consumer CPUs.

@@ -197,12 +197,12 @@ fn format_reqwest_error(err: reqwest::Error) -> String {
 /// Cross-process exclusive lock on a model file's `.lock` sentinel so dual portable
 /// instances sharing the same `models/` directory cannot truncate or delete each other's
 /// `.part` / `.part.meta` / `.bin` files.
-struct ModelFileLock {
+pub(crate) struct ModelFileLock {
     _file: fs::File,
 }
 
 impl ModelFileLock {
-    fn try_acquire(models_dir: &Path, file_name: &str, model_id: &str) -> AppResult<Self> {
+    pub(crate) fn try_acquire(models_dir: &Path, file_name: &str, model_id: &str) -> AppResult<Self> {
         fs::create_dir_all(models_dir)?;
         let lock_path = models_dir.join(format!("{file_name}.lock"));
 

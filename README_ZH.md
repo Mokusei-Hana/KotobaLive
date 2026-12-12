@@ -68,16 +68,15 @@
 
 ## 下载与安装
 
-每次 [GitHub Release](https://github.com/Mokusei-Hana/KotobaLive/releases) 均同时发布 **CPU 通用版** 与 **CUDA 加速版** 双架构产物，每种架构均提供 **NSIS 安装版** 与 **绿色便携版（`.zip`）** 共 4 个版本，并附带统一的 `SHA256SUMS.txt` 校验文件：
+[GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 提供两种内置 CPU 的主程序、可选的 CUDA 组件以及 `SHA256SUMS.txt`。
 
 | 版本类型 | 发布产物 | 硬件与驱动要求 | 数据与模型存储位置 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **CPU 通用版 · 安装版（NSIS）** | `KotobaLive_<版本>_x64-cpu-setup.exe` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `%APPDATA%\com.kotobalive.app\` | 日常桌面开箱即用，自动创建开始菜单快捷方式，当前用户安装无需管理员权限 |
-| **CPU 通用版 · 便携版（`.zip`）** | `KotobaLive_<版本>_x64-cpu-portable.zip` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `<程序目录>\data\`（含 `config.json`、`app.db`、`dictionaries.db`、`models/`、`audio_cache/` 与 `webview2/`） | 任意电脑解压即用、不写系统用户目录、适合 U 盘/移动硬盘或整目录打包迁移 |
-| **CUDA 加速版 · 安装版（NSIS）** | `KotobaLive_<版本>_x64-cuda-setup.exe` | **NVIDIA RTX 20 / 30 / 40 系显卡** + 最新 N 卡驱动（**无需额外安装 CUDA Toolkit**） | `%APPDATA%\com.kotobalive.app\` | 大幅降低本地 Whisper（如 `Kotoba-Whisper v2` / `Whisper Small`）识别延迟，日常桌面长期使用 |
-| **CUDA 加速版 · 便携版（`.zip`）** | `KotobaLive_<版本>_x64-cuda-portable.zip` | **NVIDIA RTX 20 / 30 / 40 系显卡** + 最新 N 卡驱动（**无需额外安装 CUDA Toolkit**） | `<程序目录>\data\`（配置、模型、数据库与 WebView2 全量自包含） | 面向 N 卡用户的绿色便携 GPU 加速体验，解压即用且不污染系统目录 |
+| **安装版（NSIS）** | `KotobaLive_<版本>_x64-setup.exe` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `%APPDATA%\com.kotobalive.app\` | 日常桌面开箱即用，自动创建开始菜单快捷方式，当前用户安装无需管理员权限 |
+| **便携版（`.zip`）** | `KotobaLive_<版本>_x64-portable.zip` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `<程序目录>\data\`（含 `config.json`、`app.db`、`dictionaries.db`、`models/`、`audio_cache/` 与 `webview2/`） | 任意电脑解压即用、不写系统用户目录、适合 U 盘/移动硬盘或整目录打包迁移 |
+| CUDA 组件 | `KotobaLive_CUDA_<组件版本>_x64.tar.xz` | NVIDIA 计算能力 ≥ 7.5，兼容 CUDA 12.6 的驱动 | 数据目录下的 `components/` | 两种主程序共用同一个下载包，无需 Toolkit |
 
-> **CUDA 版零配置开箱**：CUDA 加速版（安装版与便携版）均已随包内置必需的 CUDA 12 运行时 DLL（`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`）并启用了延迟加载安全回退，终端用户只需保持最新 NVIDIA 显卡驱动即可直接启用 GPU 加速，无需额外安装体积庞大的 CUDA Toolkit。
+首次引导或「语音识别 → 本地」中选择 CUDA 即可下载、校验并安装，也可直接导入完整的 `.tar.xz` 文件。升级便携版时保留 `data` 目录即可复用组件。GitHub 下载支持直连、镜像前缀、系统代理及 HTTP/SOCKS5 代理。程序更新下载后请与官方校验值核对，再手动运行或解压。
 
 > **便携模式机制**：启动时自动检测 `KotobaLive.exe` 同级目录是否存在 `portable` 或 `portable.txt` 标记文件（便携版压缩包均已内置空 `portable` 文件）。你随时可以在「**设置 → 快捷键与存储**」中查看当前运行模式（安装版 / 便携版）与实际数据目录路径。
 
@@ -109,14 +108,14 @@
 - **本地日语 NLP（`lindera`）**：P50 **0.020 ms** / P95 **0.034 ms**。
 - **离线 SQLite 词典查词（24,753 词条）**：P50 **0.013 ms** / P95 **0.021 ms**。
 - **冷启动与帧率共存（默认 CPU 发布版）**：主窗冷启动可见 **123 ms**，Rust 主进程空闲 Working Set **57.1 MB**（Private Bytes **20.5 MB**）；160 Hz 悬浮窗活跃置顶合成帧率 **160.0 FPS**（零掉帧）。
-- **发行后端说明**：预编译 Release 同时提供 **CPU 通用版**（可移植 AVX2 基线，无显卡要求）与 **CUDA 加速版**（面向 NVIDIA RTX 20/30/40 系显卡，随包内置 CUDA 12 运行时 DLL，无驱动时安全回退 CPU）。非 N 卡独显用户也可按下方命令启用 `--features asr-vulkan` 源码构建。
+- 安装版和便携版均可独立运行 CPU 推理。Vulkan 仍可通过 `--features asr-vulkan` 源码构建。
 
 ---
 
 ## 快速开始与本地构建
 
 ### 下载发布版
-1. 前往 [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases)，按上方选型表选择 **CPU 通用版** 或 **CUDA 加速版** 的 NSIS 安装包（`*-setup.exe`）或绿色便携版（`*-portable.zip`）。
+1. 在 [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 下载安装版或便携版。
 2. 启动后跟随 **3 步开箱轻引导**（随时可跳过）配置识别与翻译。
 3. 在「预设与术语」中添加常看偶像团/主播的专有名词，回到「实时」页选择浏览器或游戏音频源即可开播。
 
@@ -147,9 +146,16 @@ $env:VULKAN_SDK = "C:\VulkanSDK\1.4.x.x"
 $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
 pnpm tauri build --features asr-vulkan
 
-# NVIDIA CUDA 加速版（需安装 NVIDIA CUDA Toolkit 12+）
+# CUDA component (CUDA Toolkit 12.6, Python 3.11+, MSVC x64, Ninja)
 $env:CMAKE_CUDA_ARCHITECTURES = "75;80;86;89"
-pnpm tauri build --features asr-cuda
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_CUDA_FLAGS = "-allow-unsupported-compiler -Xcompiler=/utf-8"
+cd src-tauri
+cargo build --locked --release --example cuda_worker --features asr-cuda
+cd ..
+python scripts/package.py cuda
+pnpm tauri build --bundles nsis
+python scripts/package.py app
 ```
 
 > `src-tauri/.cargo/config.toml` 已自动引入 `cmake/portable-cpu.cmake`，将 `whisper.cpp` CPU 指令集锁定为可移植的 `AVX2 + FMA + F16C`，避免在支持 AVX-512 的机器上编译出的程序在其他消费级 CPU 触发 `STATUS_ILLEGAL_INSTRUCTION`。

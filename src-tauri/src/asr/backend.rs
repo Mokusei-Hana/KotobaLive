@@ -74,7 +74,7 @@ impl BackendProbe {
 
         Self {
             cpu_name,
-            compiled_cuda,
+            compiled_cuda: compiled_cuda || crate::releases::installed().is_some(),
             compiled_vulkan,
             cuda_runtime_available,
             cuda_device_name,
@@ -128,7 +128,7 @@ pub fn resolve_backend(preference: LocalComputeBackend, probe: &BackendProbe) ->
                 return cpu_fallback(
                     requested,
                     &probe.cpu_name,
-                    "当前构建未启用 CUDA 加速后端（asr-cuda），已自动回退至 CPU",
+                    "未安装兼容的 CUDA 组件，已自动回退至 CPU",
                 );
             }
             if !probe.cuda_runtime_available {
@@ -227,7 +227,7 @@ pub fn resolve_backend(preference: LocalComputeBackend, probe: &BackendProbe) ->
             } else if probe.compiled_cuda || probe.compiled_vulkan {
                 Some("未检测到可用的 GPU 推理设备或运行库，已自动回退至 CPU".to_string())
             } else {
-                Some("当前构建为 CPU 通用兼容基线（未编译 CUDA/Vulkan 后端），使用 CPU 推理".to_string())
+                None
             };
             BackendDecision {
                 use_gpu: false,
@@ -324,7 +324,11 @@ pub fn load_whisper_context_with_fallback(
         )));
     }
 
-    let decision = resolve_backend(preference, probe);
+    let mut decision = resolve_backend(preference, probe);
+    // This API returns an in-process context. External CUDA sessions use Engine::load.
+    if decision.info.active == "cuda" && !cfg!(feature = "asr-cuda") {
+        decision = cpu_fallback(decision.info.requested, &probe.cpu_name, "进程内推理使用 CPU");
+    }
 
     if decision.use_gpu {
         let mut gpu_params = WhisperContextParameters::new();

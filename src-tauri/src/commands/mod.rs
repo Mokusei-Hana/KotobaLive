@@ -137,6 +137,7 @@ pub struct ConfigPatch {
     pub proxy_mode: Option<ProxyMode>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub custom_proxy_url: Option<Option<String>>,
+    pub github: Option<crate::releases::Network>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +227,9 @@ fn apply_overlay_patch_to_config(cfg: &mut AppConfig, patch: OverlaySettingsPatc
 /// Atomically patches selected config domains against the latest persisted config (avoids full-config Lost Updates).
 #[tauri::command]
 pub async fn config_patch(state: State<'_, AppState>, patch: ConfigPatch) -> AppResult<AppConfig> {
+    if let Some(network) = &patch.github {
+        network.resolve("")?;
+    }
     let store = state.config.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let updated = store.update_with_if_changed(|cfg| {
@@ -381,6 +385,12 @@ pub async fn config_patch(state: State<'_, AppState>, patch: ConfigPatch) -> App
             if let Some(proxy_mode) = patch.proxy_mode {
                 if cfg.proxy_mode != proxy_mode {
                     cfg.proxy_mode = proxy_mode;
+                    changed = true;
+                }
+            }
+            if let Some(network) = patch.github {
+                if cfg.github != network {
+                    cfg.github = network;
                     changed = true;
                 }
             }
@@ -1114,12 +1124,7 @@ pub async fn asr_select_backend(
     state: State<'_, AppState>,
     preference: String,
 ) -> AppResult<ActiveBackendInfo> {
-    let asr = state.asr.clone();
-    let (info, _updated_cfg) =
-        tauri::async_runtime::spawn_blocking(move || asr.select_backend(&preference))
-            .await
-            .map_err(|err| AppError::Internal(err.to_string()))??;
-    Ok(info)
+    state.asr.apply_backend(preference, state.audio.as_ref(), &state.glossary).await
 }
 
 #[tauri::command]

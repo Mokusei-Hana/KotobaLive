@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-changed=target/cuda-pin.txt");
+    if let Ok(pin) = std::fs::read_to_string("target/cuda-pin.txt") {
+        println!("cargo:rustc-env=CUDA_PIN={}", pin.trim());
+    }
     configure_gpu_delayload();
     stage_msvc_runtime_dlls();
     tauri_build::try_build(

@@ -1,3 +1,4 @@
+pub(crate) mod worker;
 pub mod backend;
 pub mod cloud_common;
 pub mod deepgram;

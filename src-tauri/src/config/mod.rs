@@ -715,6 +715,8 @@ pub struct AppConfig {
     pub proxy_mode: ProxyMode,
     #[serde(default)]
     pub custom_proxy_url: Option<String>,
+    #[serde(default)]
+    pub github: crate::releases::Network,
 }
 
 impl AppConfig {
@@ -746,6 +748,7 @@ impl Default for AppConfig {
             custom_mirror_url: None,
             proxy_mode: ProxyMode::default(),
             custom_proxy_url: None,
+            github: Default::default(),
         }
     }
 }

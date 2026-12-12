@@ -114,6 +114,7 @@ function applyConfigPatchLocally(
     ...(patch.minimize_to_tray !== undefined
       ? { minimize_to_tray: patch.minimize_to_tray }
       : {}),
+    ...(patch.github ? { github: patch.github } : {}),
     ...(patch.model_mirror !== undefined
       ? { model_mirror: patch.model_mirror }
       : {}),

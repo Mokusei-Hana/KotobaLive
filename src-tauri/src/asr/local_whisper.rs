@@ -313,9 +313,9 @@ impl AsrProvider for LocalWhisperProvider {
 
         // Probe hardware and load BOTH WhisperContext and WhisperState off Tokio threads so
         // DLL/driver probing and GPU OOM fallback never block the async runtime.
-        let (whisper_ctx, whisper_state, active_info) = tokio::task::spawn_blocking(move || {
+        let (decoder, active_info) = tokio::task::spawn_blocking(move || {
             let probe = probe_override.unwrap_or_else(BackendProbe::detect);
-            load_whisper_context_with_fallback(&model_path, preference, &probe)
+            Engine::load(&model_path, preference, &probe)
         })
         .await
         .map_err(|err| AppError::Asr(format!("Whisper model loader task failed: {err}")))??;
@@ -360,21 +360,22 @@ impl AsrProvider for LocalWhisperProvider {
         let vad_queue = Arc::clone(&queue);
         let vad_stop = Arc::clone(&stop_flag);
         let (vad_ready_tx, vad_ready_rx) = std::sync::mpsc::sync_channel::<AppResult<()>>(1);
-        let vad_thread = match thread::Builder::new()
-            .name("kotoba-vad".to_string())
-            .spawn(move || {
-                run_vad_loop(vad_config, vad_rx_queue, vad_queue, vad_stop, vad_ready_tx);
-            }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                stop_flag.store(true, Ordering::Release);
-                let _ = stop_tx.send(true);
-                vad_input.close_and_clear();
-                queue.close_and_clear();
-                let _ = bridge_task.await;
-                return Err(AppError::Asr(format!("failed to spawn VAD thread: {err}")));
-            }
-        };
+        let vad_thread =
+            match thread::Builder::new()
+                .name("kotoba-vad".to_string())
+                .spawn(move || {
+                    run_vad_loop(vad_config, vad_rx_queue, vad_queue, vad_stop, vad_ready_tx);
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    stop_flag.store(true, Ordering::Release);
+                    let _ = stop_tx.send(true);
+                    vad_input.close_and_clear();
+                    queue.close_and_clear();
+                    let _ = bridge_task.await;
+                    return Err(AppError::Asr(format!("failed to spawn VAD thread: {err}")));
+                }
+            };
 
         let vad_init_result = tokio::task::spawn_blocking(move || vad_ready_rx.recv())
             .await
@@ -417,8 +418,7 @@ impl AsrProvider for LocalWhisperProvider {
             .name("kotoba-whisper".to_string())
             .spawn(move || {
                 run_whisper_loop(
-                    whisper_ctx,
-                    whisper_state,
+                    decoder,
                     is_gpu,
                     language,
                     glossary_prompt,
@@ -490,7 +490,10 @@ impl AsrProvider for LocalWhisperProvider {
             .write()
             .map_err(|_| AppError::Internal("glossary prompt lock poisoned".to_string()))?;
         *guard = prompt;
-        debug!(prompt_len = guard.chars().count(), "Updated Whisper initial_prompt");
+        debug!(
+            prompt_len = guard.chars().count(),
+            "Updated Whisper initial_prompt"
+        );
         Ok(())
     }
 }
@@ -608,10 +611,97 @@ pub(crate) fn clamp_prompt_for_tokenize(prompt: &str) -> Option<String> {
     }
 }
 
+pub(crate) enum Engine {
+    Native(Decoder),
+    Cuda(super::worker::Worker),
+}
+
+impl Engine {
+    pub(crate) fn load(
+        path: &std::path::Path,
+        preference: LocalComputeBackend,
+        probe: &BackendProbe,
+    ) -> AppResult<(Self, ActiveBackendInfo)> {
+        let decision = resolve_backend(preference, probe);
+        if decision.info.active == "cuda" && !cfg!(feature = "asr-cuda") {
+            let attempt = crate::releases::installed()
+                .ok_or_else(|| AppError::Asr("组件不可用".into()))
+                .and_then(|dir| super::worker::Worker::start(&dir, path));
+            match attempt {
+                Ok(worker) => return Ok((Self::Cuda(worker), decision.info)),
+                Err(err) => {
+                    let (ctx, state, mut info) =
+                        load_whisper_context_with_fallback(path, LocalComputeBackend::Cpu, probe)?;
+                    info.requested = decision.info.requested;
+                    info.fallback_reason =
+                        Some(format!("CUDA 初始化失败：{err}。可重试或修复组件"));
+                    return Ok((Self::Native(Decoder::new(ctx, state)), info));
+                }
+            }
+        }
+        let (ctx, state, info) = load_whisper_context_with_fallback(path, preference, probe)?;
+        Ok((Self::Native(Decoder::new(ctx, state)), info))
+    }
+}
+
+pub struct Decoder {
+    ctx: WhisperContext,
+    state: WhisperState,
+    prompt: String,
+    tokens: Vec<WhisperTokenId>,
+}
+
+impl Decoder {
+    pub fn new(ctx: WhisperContext, state: WhisperState) -> Self {
+        Self {
+            ctx,
+            state,
+            prompt: String::new(),
+            tokens: Vec::new(),
+        }
+    }
+
+    pub fn decode(
+        &mut self,
+        samples: &[f32],
+        language: &str,
+        n_threads: i32,
+        prompt_snapshot: String,
+        stop_flag: &Arc<AtomicBool>,
+    ) -> AppResult<Option<String>> {
+        if prompt_snapshot != self.prompt {
+            self.tokens = if prompt_snapshot.is_empty() {
+                Vec::new()
+            } else {
+                let mut tokens = self
+                    .ctx
+                    .tokenize(&prompt_snapshot, TOKENIZE_BUF_CAP)
+                    .unwrap_or_default();
+                tokens.truncate(MAX_WHISPER_PROMPT_TOKENS);
+                tokens
+            };
+            self.prompt = prompt_snapshot;
+            debug!(
+                prompt = %self.prompt,
+                tokens = self.tokens.len(),
+                "Refreshed cached Whisper initial_prompt tokens"
+            );
+        }
+
+        transcribe_segment(
+            &mut self.state,
+            samples,
+            language,
+            n_threads,
+            &self.tokens,
+            stop_flag,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_whisper_loop(
-    whisper_ctx: WhisperContext,
-    mut state: WhisperState,
+    mut decoder: Engine,
     is_gpu: bool,
     language: String,
     glossary_prompt: Arc<RwLock<String>>,
@@ -620,8 +710,6 @@ fn run_whisper_loop(
     stop_flag: Arc<AtomicBool>,
 ) {
     let n_threads = optimal_whisper_threads(is_gpu);
-    let mut cached_prompt_text = String::new();
-    let mut cached_prompt_tokens: Vec<WhisperTokenId> = Vec::new();
     info!(n_threads, is_gpu, language = %language, "Whisper inference worker started");
 
     while let Some(job) = queue.pop() {
@@ -634,34 +722,20 @@ fn run_whisper_loop(
             .ok()
             .and_then(|g| clamp_prompt_for_tokenize(&g))
             .unwrap_or_default();
-        if prompt_snapshot != cached_prompt_text {
-            cached_prompt_tokens = if prompt_snapshot.is_empty() {
-                Vec::new()
-            } else {
-                let mut tokens = whisper_ctx
-                    .tokenize(&prompt_snapshot, TOKENIZE_BUF_CAP)
-                    .unwrap_or_default();
-                tokens.truncate(MAX_WHISPER_PROMPT_TOKENS);
-                tokens
-            };
-            cached_prompt_text = prompt_snapshot;
-            debug!(
-                prompt = %cached_prompt_text,
-                tokens = cached_prompt_tokens.len(),
-                "Refreshed cached Whisper initial_prompt tokens"
-            );
-        }
-
         let started_at = Instant::now();
-        let decoded = transcribe_segment(
-            &mut state,
-            &job.samples,
-            &language,
-            n_threads,
-            &cached_prompt_tokens,
-            &stop_flag,
-        );
-
+        let prompt_applied = !prompt_snapshot.is_empty();
+        let decoded = match &mut decoder {
+            Engine::Native(native) => native.decode(
+                &job.samples,
+                &language,
+                n_threads,
+                prompt_snapshot,
+                &stop_flag,
+            ),
+            Engine::Cuda(worker) => {
+                worker.decode(&job.samples, &language, &prompt_snapshot, &stop_flag)
+            }
+        };
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
@@ -674,7 +748,7 @@ fn run_whisper_loop(
                     stage = ?job.stage,
                     audio_ms = job.duration_ms,
                     infer_ms = elapsed_ms,
-                    prompt_applied = !cached_prompt_tokens.is_empty(),
+                    prompt_applied,
                     text = %text_ja,
                     "Whisper transcription produced output"
                 );
@@ -950,7 +1024,10 @@ mod tests {
             &stop_flag,
         );
         killer.join().unwrap();
-        assert!(!sent, "must abort cleanly when stop_flag fires on full channel");
+        assert!(
+            !sent,
+            "must abort cleanly when stop_flag fires on full channel"
+        );
     }
 
     #[test]

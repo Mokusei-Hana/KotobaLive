@@ -9,6 +9,7 @@ pub mod glossary;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
+mod releases;
 pub mod preview;
 pub mod storage;
 pub mod translate;
@@ -451,6 +452,7 @@ pub fn run() {
                 let data_dir = app.path().app_data_dir()?;
                 AppPaths::from_data_dir_with_mode(data_dir, false)?
             };
+            releases::init(&paths.data_dir);
             let log_guard = init_logging(&paths.logs_dir);
 
             let config = Arc::new(ConfigStore::load_or_init(paths.config_file.clone())?);
@@ -647,6 +649,9 @@ pub fn run() {
             commands::audio_get_status,
             commands::preview_capture_window,
             commands::asr_list_local_models,
+            releases::component_status,
+            releases::github_test,
+            releases::component_action,
             commands::asr_download_model,
             commands::asr_cancel_download,
             commands::asr_delete_model,

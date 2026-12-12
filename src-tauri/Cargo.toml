@@ -1,6 +1,6 @@
 [package]
 name = "kotobalive"
-version = "0.1.1"
+version = "0.1.2"
 description = "KotobaLive - AI real-time Japanese subtitle and immersive language learning desktop app"
 authors = ["KotobaLive Contributors"]
 edition = "2021"
@@ -21,12 +21,18 @@ asr-vulkan = ["whisper-rs/vulkan"]
 # 启用 NVIDIA CUDA GPU 加速：需安装 NVIDIA CUDA Toolkit（设置 CUDA_PATH）、CMake 与 LLVM/libclang。
 # Windows MSVC 构建时自动对 nvcuda.dll 及 CUDA 运行库 DLL 启用 /DELAYLOAD：运行库存在但无 NVIDIA 驱动/可用 GPU 时自动回退 CPU；
 # 若物理缺失对应版本的 CUDA 运行库 DLL（cudart/cublas/cublasLt），则拦截本地 Whisper 启动并返回错误提示改用默认 CPU 兼容版。
-asr-cuda = ["whisper-rs/cuda"]
+asr-cuda = ["whisper-rs/cuda", "whisper-rs/raw-api"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile = "3"
+tar = "0.4"
+lzma-rust2 = { version = "0.13", default-features = false, features = ["std", "xz", "optimization", "encoder"] }
+sha2 = "0.10"
+semver = "1"
+bytemuck = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -82,5 +88,8 @@ windows = { version = "0.61", features = [
 tauri-plugin-global-shortcut = "~2.3"
 
 [dev-dependencies]
-tempfile = "3"
 hound = "3.5"
+
+[[example]]
+name = "cuda_worker"
+required-features = ["asr-cuda"]

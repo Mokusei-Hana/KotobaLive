@@ -159,7 +159,45 @@ impl AsrManager {
         self.active_session.lock().await.as_ref().map(|s| s.kind)
     }
 
-    pub fn select_backend(&self, preference_str: &str) -> AppResult<(ActiveBackendInfo, AppConfig)> {
+    /// Reuse the current audio source and output channel when changing engines mid-session.
+    pub async fn apply_backend(
+        self: &Arc<Self>,
+        preference: String,
+        audio: &dyn AudioCapture,
+        glossary: &GlossaryStore,
+    ) -> AppResult<ActiveBackendInfo> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let manager = self.clone();
+        let (info, cfg) = tokio::task::spawn_blocking(move || manager.select_backend(&preference))
+            .await
+            .map_err(|err| AppError::Internal(err.to_string()))??;
+        let current = self
+            .active_session
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| s.kind == AsrProviderKind::LocalWhisper)
+            .map(|s| (s.model_id_override.clone(), s.downstream_tx.clone()));
+        if let Some((model, downstream)) = current {
+            if info.requested != info.active {
+                self.start_locked(
+                    &cfg,
+                    AsrProviderKind::LocalWhisper,
+                    audio.subscribe_pcm(),
+                    glossary,
+                    model,
+                    downstream,
+                )
+                .await?;
+            }
+        }
+        Ok(self.get_backend_info())
+    }
+
+    pub fn select_backend(
+        &self,
+        preference_str: &str,
+    ) -> AppResult<(ActiveBackendInfo, AppConfig)> {
         let preference = parse_backend_preference(preference_str)?;
         let updated_cfg = self.config.update_with(|cfg| {
             cfg.asr.local_backend = preference;
@@ -174,12 +212,7 @@ impl AsrManager {
             .get()
             .map(|c| c.asr.local_backend)
             .unwrap_or(preference);
-        let info = if let Some(live) = self
-            .running_backend
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-        {
+        let info = if let Some(live) = self.running_backend.read().ok().and_then(|g| g.clone()) {
             merge_running_backend_with_pref(&live, latest_pref)
         } else {
             let probe = BackendProbe::detect();
@@ -431,7 +464,9 @@ impl AsrManager {
         let mut session = self.active_session.lock().await;
         if let Some(active) = session.as_mut() {
             let push_res = match active.kind {
-                AsrProviderKind::Deepgram => active.provider.update_glossary_keyterms(keyterms).await,
+                AsrProviderKind::Deepgram => {
+                    active.provider.update_glossary_keyterms(keyterms).await
+                }
                 AsrProviderKind::LocalWhisper | AsrProviderKind::OpenaiCompat => {
                     active.provider.update_glossary_prompt(prompt).await
                 }
@@ -775,9 +810,7 @@ impl AsrManager {
             stop_res?;
         }
 
-        let probe = tokio::task::spawn_blocking(BackendProbe::detect)
-            .await
-            .ok();
+        let probe = tokio::task::spawn_blocking(BackendProbe::detect).await.ok();
         let _state_guard = self
             .backend_state_lock
             .lock()
@@ -800,20 +833,12 @@ fn merge_running_backend_with_pref(
     preference: LocalComputeBackend,
 ) -> ActiveBackendInfo {
     let requested = backend_to_str(preference).to_string();
-    let fallback_reason = if requested != live.active && requested != "auto" {
-        Some(format!(
-            "已保存后端偏好（{requested}），当前运行会话仍使用 {}，重启本地识别后生效",
-            live.active
-        ))
-    } else if requested == "auto" && live.active != "cpu" {
-        None
-    } else if requested != live.requested {
-        Some(format!(
-            "已保存后端偏好（{requested}），当前运行会话仍使用 {}，重启本地识别后生效",
-            live.active
-        ))
-    } else {
+    let fallback_reason = if requested == live.requested {
         live.fallback_reason.clone()
+    } else if requested == live.active || requested == "auto" {
+        None
+    } else {
+        Some(format!("正在切换至 {requested}，当前会话仍使用 {}", live.active))
     };
     ActiveBackendInfo {
         requested,

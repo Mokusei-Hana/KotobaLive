@@ -156,6 +156,7 @@ export interface AppConfig {
   custom_mirror_url?: string | null;
   proxy_mode?: ProxyMode;
   custom_proxy_url?: string | null;
+  github?: GithubNetwork;
 }
 
 export interface GlossaryProfile {
@@ -790,6 +791,7 @@ export interface ConfigPatch {
   custom_mirror_url?: string | null;
   proxy_mode?: ProxyMode;
   custom_proxy_url?: string | null;
+  github?: GithubNetwork;
 }
 
 export interface ShortcutSyncFailure {
@@ -856,6 +858,19 @@ export interface LocalModelInfo {
   download_url: string | null;
   mirror_url: string | null;
   is_custom: boolean;
+}
+
+export type GithubNetwork = {
+  mode: "direct" | "mirror" | "system" | "proxy";
+  url?: string;
+};
+
+export interface ComponentStatus {
+  installed: boolean;
+  supported: boolean;
+  device: string | null;
+  version: string;
+  bytes: number;
 }
 
 export type ModelDownloadStatus =
@@ -1110,6 +1125,12 @@ export const ipc = {
     invoke<void>("asr_delete_model", { modelId }),
   asrImportLocalModel: (path: string, name: string) =>
     invoke<LocalModelInfo>("asr_import_local_model", { path, name }),
+  componentStatus: () => invoke<ComponentStatus>("component_status"),
+  githubTest: (network: GithubNetwork) => invoke<void>("github_test", { network }),
+  componentAction: (action: string, path?: string) =>
+    invoke<string>("component_action", { action, path }),
+  onGithubProgress: (handler: (event: ModelDownloadProgressEvent) => void) =>
+    listen<ModelDownloadProgressEvent>("github:progress", (e) => handler(e.payload)),
   asrGetBackendInfo: () => invoke<ActiveBackendInfo>("asr_get_backend_info"),
   asrSelectBackend: (preference: LocalComputeBackend) =>
     invoke<ActiveBackendInfo>("asr_select_backend", { preference }),
