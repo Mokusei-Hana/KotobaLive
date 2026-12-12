@@ -1,6 +1,9 @@
 use crate::{
     asr::{
-        models::{build_download_client, ModelManager},
+        models::{
+            build_download_client, remove_part_and_meta_async, ModelDownloadProgressEvent,
+            ModelDownloadStatus, ModelManager,
+        },
         worker::Worker,
         BackendProbe,
     },
@@ -14,9 +17,10 @@ use std::{
     fs,
     io::{self, BufReader},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::watch;
 
 const REPO: &str = "https://github.com/Mokusei-Hana/KotobaLive";
 const VERSION: &str = include_str!("../cuda-version.txt");
@@ -204,8 +208,106 @@ fn install(root: &Path, file: fs::File, hash: &str) -> AppResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Running,
+    Paused,
+    Resume,
+    Cancelled,
+}
+
+#[derive(Default)]
+pub struct CudaDownload(Mutex<Option<(ModelManager, watch::Sender<Transfer>)>>);
+
+impl CudaDownload {
+    fn control(&self, action: &str) -> AppResult<String> {
+        let active = self.0.lock().unwrap();
+        let (manager, tx) = active
+            .as_ref()
+            .ok_or_else(|| AppError::Asr("当前没有 CUDA 下载任务".into()))?;
+        let current = *tx.borrow();
+        let (next, message) = match (current, action) {
+            (Transfer::Running, "pause" | "cancel")
+                if manager.cancel_download_with_options("github", true)? =>
+            {
+                if action == "pause" {
+                    (Transfer::Paused, "正在暂停 CUDA 下载")
+                } else {
+                    (Transfer::Cancelled, "正在中断 CUDA 下载")
+                }
+            }
+            (Transfer::Paused, "resume") => (Transfer::Resume, "正在继续 CUDA 下载"),
+            (Transfer::Paused | Transfer::Resume, "cancel") => {
+                (Transfer::Cancelled, "正在中断 CUDA 下载")
+            }
+            _ => return Err(AppError::Asr("当前 CUDA 下载状态不支持该操作".into())),
+        };
+        tx.send_replace(next);
+        Ok(message.into())
+    }
+
+    async fn run(
+        &self,
+        manager: ModelManager,
+        address: &str,
+        name: &str,
+        bytes: u64,
+        emit: impl Fn(ModelDownloadProgressEvent) + Clone + Send + Sync + 'static,
+    ) -> AppResult<PathBuf> {
+        // The component directory lock serializes installs, including while paused.
+        let (tx, mut rx) = watch::channel(Transfer::Running);
+        *self.0.lock().unwrap() = Some((manager.clone(), tx.clone()));
+        let part = manager.models_dir().join(format!("{name}.part"));
+        let result = loop {
+            let progress = emit.clone();
+            let result = manager
+                .download_from_urls("github", name, bytes, &[address, address], move |event| {
+                    if event.status != ModelDownloadStatus::Cancelled {
+                        progress(event);
+                    }
+                })
+                .await;
+            // Synchronize with control() before interpreting the downloader's cancellation.
+            let current = {
+                let _guard = self.0.lock().unwrap();
+                *rx.borrow()
+            };
+            if current == Transfer::Running {
+                break result;
+            }
+            let mut event = ModelDownloadProgressEvent {
+                model_id: "github".into(),
+                downloaded_bytes: tokio::fs::metadata(&part).await.map_or(0, |m| m.len()),
+                total_bytes: bytes,
+                status: ModelDownloadStatus::Paused,
+                active_source: None,
+                error: None,
+            };
+            if current == Transfer::Paused {
+                emit(event.clone());
+                let _ = rx.wait_for(|state| *state != Transfer::Paused).await;
+            }
+            {
+                let _guard = self.0.lock().unwrap();
+                if *rx.borrow() == Transfer::Resume {
+                    tx.send_replace(Transfer::Running);
+                    continue;
+                }
+            }
+            remove_part_and_meta_async(&part).await;
+            event.status = ModelDownloadStatus::Cancelled;
+            event.downloaded_bytes = 0;
+            emit(event);
+            break Err(AppError::Asr("CUDA 下载已中断".into()));
+        };
+        *self.0.lock().unwrap() = None;
+        result
+    }
+}
+
 async fn download(
     app: AppHandle,
+    cuda: Option<&CudaDownload>,
     network: &Network,
     root: &Path,
     resource: &str,
@@ -215,6 +317,13 @@ async fn download(
     let (client, address) = network.resolve(resource)?;
     let manager = ModelManager::with_client(root.to_owned(), client)?;
     let name = format!("{hash}.bin");
+    if let Some(cuda) = cuda {
+        return cuda
+            .run(manager, &address, &name, bytes, move |event| {
+                let _ = app.emit("github:progress", event);
+            })
+            .await;
+    }
     manager
         .download_from_urls(
             "github",
@@ -232,9 +341,13 @@ async fn download(
 pub async fn component_action(
     app: AppHandle,
     state: State<'_, AppState>,
+    cuda: State<'_, CudaDownload>,
     action: String,
     path: Option<PathBuf>,
 ) -> AppResult<String> {
+    if matches!(action.as_str(), "pause" | "resume" | "cancel") {
+        return cuda.control(&action);
+    }
     let root = state.paths.data_dir.join("components");
     fs::create_dir_all(&root)?;
     let _file_lock = crate::asr::models::ModelFileLock::try_acquire(&root, "release", "GitHub")
@@ -274,6 +387,7 @@ pub async fn component_action(
         }
         let file = download(
             app,
+            None,
             &network,
             &root,
             &format!("releases/latest/download/{name}"),
@@ -329,7 +443,7 @@ pub async fn component_action(
                 env!("CARGO_PKG_VERSION"),
                 version()
             );
-            download(app, &network, &root, &resource, hash, bytes).await?
+            download(app, Some(&cuda), &network, &root, &resource, hash, bytes).await?
         }
     };
     blocking(move || {
@@ -346,6 +460,86 @@ pub async fn component_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cuda_download_controls() -> AppResult<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        const PREFIX: usize = 256 * 1024;
+        for action in ["resume", "cancel", "pause_then_cancel"] {
+            let dir = tempfile::tempdir()?;
+            let manager = ModelManager::new(dir.path().into())?;
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/cuda", server.local_addr()?);
+            let serve = async {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut req = [0; 2048];
+                assert!(socket.read(&mut req).await.unwrap() > 0);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 262147\r\n\r\n")
+                    .await
+                    .unwrap();
+                socket.write_all(&vec![1; PREFIX]).await.unwrap();
+                // Leave the body incomplete until the client stops the transfer.
+                assert_eq!(socket.read(&mut req).await.unwrap(), 0);
+                if action == "resume" {
+                    let (mut socket, _) = server.accept().await.unwrap();
+                    let n = socket.read(&mut req).await.unwrap();
+                    let request = String::from_utf8_lossy(&req[..n]).to_lowercase();
+                    assert!(request.contains("range: bytes=262144-"));
+                    assert!(request.contains("if-range: \"v1\""));
+                    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 262144-262146/262147\r\nContent-Length: 3\r\n\r\nend").await.unwrap();
+                }
+            };
+            let cuda = CudaDownload::default();
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let download = cuda.run(manager, &url, "cuda.bin", 262147, move |event| {
+                tx.send(event).unwrap();
+            });
+            let controls = async {
+                while events.recv().await.unwrap().downloaded_bytes < PREFIX as u64 {}
+                if action != "cancel" {
+                    cuda.control("pause").unwrap();
+                    let paused = events.recv().await.unwrap();
+                    assert_eq!(paused.status, ModelDownloadStatus::Paused);
+                    assert_eq!(paused.downloaded_bytes, PREFIX as u64);
+                }
+                cuda.control(if action == "resume" {
+                    "resume"
+                } else {
+                    "cancel"
+                })
+                .unwrap();
+                loop {
+                    let status = events.recv().await.unwrap().status;
+                    if matches!(
+                        status,
+                        ModelDownloadStatus::Completed | ModelDownloadStatus::Cancelled
+                    ) {
+                        break status;
+                    }
+                }
+            };
+            let (_, result, status) = timeout(Duration::from_secs(5), async {
+                tokio::join!(serve, download, controls)
+            })
+            .await
+            .unwrap();
+            assert!(!dir.path().join("cuda.bin.part").exists());
+            assert!(!dir.path().join("cuda.bin.part.meta").exists());
+            assert!(cuda.control("cancel").is_err());
+            if action == "resume" {
+                assert_eq!(status, ModelDownloadStatus::Completed);
+                assert_eq!(&fs::read(result?)?[PREFIX..], b"end");
+            } else {
+                assert_eq!(status, ModelDownloadStatus::Cancelled);
+                assert!(result.is_err());
+                assert!(!dir.path().join("cuda.bin").exists());
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn github_routes_and_mirror_connection() -> AppResult<()> {

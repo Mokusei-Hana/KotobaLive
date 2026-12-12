@@ -44,6 +44,7 @@ pub struct LocalModelInfo {
 pub enum ModelDownloadStatus {
     Starting,
     Downloading,
+    Paused,
     Verifying,
     Completed,
     Cancelled,
@@ -137,7 +138,7 @@ async fn remove_part_meta_async(part_path: &Path) {
     let _ = tokio::fs::remove_file(part_meta_path(part_path)).await;
 }
 
-async fn remove_part_and_meta_async(part_path: &Path) {
+pub(crate) async fn remove_part_and_meta_async(part_path: &Path) {
     let _ = tokio::fs::remove_file(part_path).await;
     remove_part_meta_async(part_path).await;
 }
@@ -1267,16 +1268,12 @@ impl ModelManager {
 
             loop {
                 if cancel_signal.is_cancelled() {
-                    drop(file);
-                    return Err(DownloadAttemptError::Cancelled);
+                    break;
                 }
 
                 let next_chunk = tokio::select! {
                     biased;
-                    _ = wait_cancelled(&mut cancel_rx) => {
-                        drop(file);
-                        return Err(DownloadAttemptError::Cancelled);
-                    }
+                    _ = wait_cancelled(&mut cancel_rx) => break,
                     chunk = response.chunk() => chunk.map_err(|e| DownloadAttemptError::Failed(format_reqwest_error(e)))?,
                 };
 
@@ -1316,14 +1313,14 @@ impl ModelManager {
                 }
             }
 
-            if cancel_signal.is_cancelled() {
-                drop(file);
-                return Err(DownloadAttemptError::Cancelled);
-            }
-
+            // Finish pending Tokio writes before reporting a resumable offset or removing the file.
             file.flush()
                 .await
                 .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+
+            if cancel_signal.is_cancelled() {
+                return Err(DownloadAttemptError::Cancelled);
+            }
 
             if is_partial {
                 let expected_seg = expected_segment_len.unwrap_or(0);

@@ -876,6 +876,7 @@ export interface ComponentStatus {
 export type ModelDownloadStatus =
   | "starting"
   | "downloading"
+  | "paused"
   | "verifying"
   | "completed"
   | "cancelled"

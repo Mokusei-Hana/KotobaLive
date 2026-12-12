@@ -285,6 +285,58 @@ rt {
   animation: kl-pop-in 140ms var(--ease-out);
 }
 
+/* Subtle download progress bar shimmer & indeterminate glide */
+@keyframes kl-progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes kl-progress-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.kl-progress-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.kl-progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 100%
+  );
+  animation: kl-progress-shimmer 1.8s var(--ease-out) infinite;
+}
+
+:root[data-mode="dark"] .kl-progress-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 100%
+  );
+}
+
+.kl-progress-indeterminate {
+  width: 32%;
+  animation: kl-progress-indeterminate 1.4s ease-in-out infinite;
+}
+
 /* Respect both OS prefers-reduced-motion and in-app reduced_motion */
 @media (prefers-reduced-motion: reduce) {
   *,

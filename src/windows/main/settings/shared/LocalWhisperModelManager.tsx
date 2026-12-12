@@ -7,10 +7,14 @@ import {
   FolderOpen,
   Globe,
   HardDriveDownload,
+  Loader2,
+  Pause,
+  Play,
   RefreshCw,
   RotateCw,
   Save,
   Shield,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -388,19 +392,36 @@ export function LocalWhisperModelManager({
   const [network, setNetwork] = useState<GithubNetwork>(config.github ?? { mode: "direct" });
   const [operation, setOperation] = useState("");
   const [progress, setProgress] = useState<ModelDownloadProgressEvent>();
+  const [controlPending, setControlPending] = useState<"" | "pause" | "resume" | "cancel">("");
   const [feedback, setFeedback] = useState("");
   const [retry, setRetry] = useState("");
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void ipc.componentStatus().then(setComponent).catch((err) => setFeedback(parseAppError(err).message));
-    const subscription = ipc.onGithubProgress(setProgress);
+    const subscription = ipc.onGithubProgress((event) => {
+      setProgress(event);
+      setControlPending("");
+    });
     return () => { void subscription.then((off) => off()); };
   }, []);
+
+  const controlDownload = async (action: "pause" | "resume" | "cancel") => {
+    if (!operation || controlPending || !isTauriRuntime()) return;
+    setFeedback("");
+    setControlPending(action);
+    try {
+      await ipc.componentAction(action);
+    } catch (err) {
+      setFeedback(parseAppError(err).message);
+      setControlPending("");
+    }
+  };
 
   const runAction = async (action: string) => {
     if (operation || !isTauriRuntime()) return;
     setFeedback("");
     setProgress(undefined);
+    setControlPending("");
     setOperation(action);
     setRetry("");
     try {
@@ -432,6 +453,7 @@ export function LocalWhisperModelManager({
     } finally {
       setOperation("");
       setProgress(undefined);
+      setControlPending("");
     }
   };
 
@@ -933,13 +955,149 @@ export function LocalWhisperModelManager({
           {MIRRORS.map((url) => <button type="button" key={url} disabled={!!operation}
             className="cursor-pointer text-[var(--accent-text)]" onClick={() => setNetwork({ mode: "mirror", url })}>{new URL(url).host}</button>)}
         </div>}
-        {operation && <div role="status" className="flex items-center gap-2">
-          {progress && progress.status === "downloading" ? <>
-            <progress className="min-w-0 flex-1 accent-[var(--accent-text)]" max={progress.total_bytes || 1}
-              value={progress.total_bytes ? progress.downloaded_bytes : undefined} />
-            {formatBytes(progress.downloaded_bytes)} / {formatBytes(progress.total_bytes)}
-          </> : operation === "test" ? "正在测试连接…" : progress?.status === "completed" || operation === "import" ? "正在校验并安装…" : "正在处理…"}
-        </div>}
+        {operation && (() => {
+          const isDownloading = progress?.status === "downloading";
+          const isPaused = progress?.status === "paused";
+          const showTransfer = isDownloading || isPaused;
+          const canControlCuda =
+            (operation === "install" || operation === "repair") && showTransfer;
+          const hasTotal = showTransfer && (progress?.total_bytes ?? 0) > 0;
+          const rawPct = hasTotal
+            ? Math.min(100, (progress.downloaded_bytes / progress.total_bytes) * 100)
+            : 0;
+          const pctLabel =
+            rawPct > 0 && rawPct < 1 ? `${rawPct.toFixed(1)}%` : `${Math.round(rawPct)}%`;
+          const fillWidth = hasTotal
+            ? progress.downloaded_bytes > 0
+              ? Math.max(2.5, rawPct)
+              : 0
+            : 0;
+          const statusLabel =
+            controlPending === "pause"
+              ? "正在暂停 CUDA 下载…"
+              : controlPending === "resume"
+                ? "正在继续 CUDA 下载…"
+                : controlPending === "cancel"
+                  ? "正在停止 CUDA 下载…"
+                  : isPaused
+                    ? "CUDA 下载已暂停"
+                    : isDownloading
+                      ? operation === "update"
+                        ? "正在下载程序更新…"
+                        : "正在下载 CUDA 组件…"
+                      : operation === "test"
+                        ? "正在测试 GitHub 连接…"
+                        : progress?.status === "completed" || operation === "import"
+                          ? "正在校验并安装组件…"
+                          : "正在处理…";
+
+          return (
+            <div
+              role="status"
+              className="mt-0.5 flex flex-col gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5"
+            >
+              <div className="flex items-center justify-between gap-3 text-[11.5px]">
+                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  {isPaused && !controlPending ? (
+                    <Pause
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
+                      strokeWidth={1.75}
+                    />
+                  ) : (
+                    <Loader2
+                      className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-text)]"
+                      strokeWidth={1.75}
+                    />
+                  )}
+                  <span className="truncate">{statusLabel}</span>
+                </span>
+                {showTransfer && (
+                  <span className="kl-tabular kl-font-mono flex shrink-0 items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                    <span>
+                      {formatBytes(progress.downloaded_bytes)} /{" "}
+                      {progress.total_bytes > 0 ? formatBytes(progress.total_bytes) : "—"}
+                    </span>
+                    {hasTotal && (
+                      <span
+                        className={
+                          isPaused
+                            ? "rounded-full bg-[color-mix(in_srgb,var(--status-warn)_14%,transparent)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--status-warn-text)]"
+                            : "rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--accent-text)]"
+                        }
+                      >
+                        {pctLabel}
+                      </span>
+                    )}
+                  </span>
+                )}
+              </div>
+              <div
+                role="progressbar"
+                aria-label={statusLabel}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={hasTotal ? Math.round(rawPct) : undefined}
+                className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] ring-1 ring-inset ring-[var(--border-subtle)]"
+              >
+                {hasTotal ? (
+                  <div
+                    className={
+                      isPaused
+                        ? "h-full rounded-full bg-[var(--status-warn)]/75 transition-[width] duration-300 ease-out"
+                        : "kl-progress-shimmer h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-300 ease-out"
+                    }
+                    style={{ width: `${fillWidth}%` }}
+                  />
+                ) : (
+                  <div className="kl-progress-indeterminate h-full rounded-full bg-[var(--accent-solid)]/80" />
+                )}
+              </div>
+              {canControlCuda && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {isPaused ? "已保留下载进度，可随时继续" : "支持断点续传，可随时暂停或停止"}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {isPaused ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!!controlPending}
+                        loading={controlPending === "resume"}
+                        leftIcon={<Play className="h-3 w-3" strokeWidth={1.75} />}
+                        onClick={() => void controlDownload("resume")}
+                      >
+                        继续
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!!controlPending}
+                        loading={controlPending === "pause"}
+                        leftIcon={<Pause className="h-3 w-3" strokeWidth={1.75} />}
+                        onClick={() => void controlDownload("pause")}
+                      >
+                        暂停
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="hover:text-[var(--status-danger)]"
+                      disabled={!!controlPending}
+                      loading={controlPending === "cancel"}
+                      leftIcon={<Square className="h-3 w-3" strokeWidth={1.75} />}
+                      onClick={() => void controlDownload("cancel")}
+                    >
+                      停止
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {feedback && <div role="status" className="break-all">{feedback}</div>}
         {retry && <div className="flex gap-2">
           <Button size="sm" variant="secondary" onClick={() => void runAction(retry)}>重试</Button>
@@ -1298,9 +1456,9 @@ export function LocalWhisperModelManager({
                         {formatBytes(progress.total_bytes)} ({pct}%)
                       </span>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] ring-1 ring-inset ring-[var(--border-subtle)]">
                       <div
-                        className="h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-200"
+                        className="kl-progress-shimmer h-full rounded-full bg-[var(--accent-solid)] transition-[width] duration-300 ease-out"
                         style={{ width: `${Math.max(4, pct)}%` }}
                       />
                     </div>

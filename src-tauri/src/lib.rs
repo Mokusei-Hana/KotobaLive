@@ -440,6 +440,7 @@ pub fn run() {
     };
 
     let app = match tauri::Builder::default()
+        .manage(releases::CudaDownload::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(overlay::handle_global_shortcut_event)
