@@ -32,7 +32,7 @@ if argv[1] == "cuda":
         archive.add(root / "LICENSE", "LICENSE")
 elif argv[1] == "app":
     import json
-    app = json.loads((src / "tauri.conf.json").read_text())["version"]
+    app = json.loads((src / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
     base = f"KotobaLive_{app}_x64"
     setup = out / f"{base}-setup.exe"
     portable = out / f"{base}-portable.zip"
