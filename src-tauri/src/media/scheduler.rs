@@ -1,9 +1,49 @@
 use super::*;
 use pipeline::{Model, Work};
 
+impl Job {
+    pub(super) fn discard_previews(&mut self) {
+        if !self.preview.is_empty() {
+            self.preview.clear();
+            self.subtitle_revision += 1;
+        }
+    }
+
+    fn cue_event(&self, block: u64, cues: &[Cue]) -> serde_json::Value {
+        serde_json::json!({
+            "job_id": self.id, "block": block, "cues": cues,
+            "preview_count": self.preview.len(), "committed_count": self.committed_count,
+            "subtitle_revision": self.subtitle_revision,
+        })
+    }
+}
+
+fn preview(app: &AppHandle, id: &str, n: u64, lines: &[Cue]) {
+    let service = app.state::<Service>();
+    let Ok(mut q) = service.queue.lock() else {
+        return;
+    };
+    if !q
+        .active
+        .as_ref()
+        .is_some_and(|(active, stop)| active == id && !stop.load(Ordering::Acquire))
+    {
+        return;
+    }
+    if let Some(j) = q
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == id && j.current_block == Some(n))
+    {
+        j.preview.extend_from_slice(lines);
+        j.subtitle_revision += 1;
+        let _ = app.emit("media:preview", j.cue_event(n, lines));
+    }
+}
+
 fn next(j: &Job, p: Option<&Playback>, rtf: f64) -> Option<u64> {
     let missing = |n: &u64| !j.done.contains(n);
-    if let Some(p) = p.filter(|p| p.media_id == j.media_id && p.track == j.track) {
+    if let Some(p) = p.filter(|p| p.matches(j)) {
         let current = (p.position_ms / BLOCK).min(j.total - 1);
         let ahead = (3. + rtf * p.speed * 3.).ceil().min(10.) as u64;
         if let Some(n) = (current..(current + ahead).min(j.total))
@@ -26,11 +66,7 @@ fn pick(q: &mut Queue, busy: bool, rtf: f64, mut notify: impl FnMut(&Job)) -> Op
         for j in &mut q.jobs {
             let rank = if j.mode == Mode::Watch {
                 0
-            } else if q
-                .playback
-                .as_ref()
-                .is_some_and(|p| p.media_id == j.media_id && p.track == j.track)
-            {
+            } else if q.playback.as_ref().is_some_and(|p| p.matches(j)) {
                 1
             } else {
                 2
@@ -94,6 +130,14 @@ pub(super) async fn run(app: AppHandle) {
         };
         q.active = None;
         if stop.load(Ordering::Acquire) {
+            if let Some(j) = q
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == job.id && !j.preview.is_empty())
+            {
+                j.discard_previews();
+                let _ = app.emit("media:preview", j.cue_event(n, &[]));
+            }
             drop(q);
             model = None;
             continue;
@@ -102,6 +146,9 @@ pub(super) async fn run(app: AppHandle) {
         j.current_block = None;
         let result = result.and_then(|lines| {
             let mut updated = j.clone();
+            updated.preview.clear();
+            updated.subtitle_revision += 1;
+            updated.committed_count += lines.len();
             updated.done.insert(n);
             updated.completed = updated.done.len() as u64;
             updated.status = if updated.completed == updated.total {
@@ -112,13 +159,11 @@ pub(super) async fn run(app: AppHandle) {
             store::save(&s.db, &updated, Some((n, &lines)))?;
             *j = updated;
             rtf = 0.7 * rtf + 0.3 * started.elapsed().as_secs_f64() / (BLOCK as f64 / 1000.);
-            let _ = app.emit(
-                "media:subtitles",
-                serde_json::json!({"job_id":j.id,"block":n,"cues":lines}),
-            );
+            let _ = app.emit("media:subtitles", j.cue_event(n, &lines));
             Ok(())
         });
         if let Err(e) = result {
+            j.discard_previews();
             j.status = Status::Failed;
             j.error = Some(serde_json::json!(e));
             let _ = store::save(&s.db, j, None);
@@ -153,12 +198,16 @@ async fn process(
     } else {
         vec![]
     };
-    let (plan, previous, mut lines) = if let Some(cached) = store::block(&s.db, &plan.raw, n)? {
+    // A translated job may finish recognition before its translation succeeds.
+    // Stage raw text separately so it cannot silently commit another job's block.
+    let raw_cache = format!("raw:{}", plan.raw);
+    let cached = match store::block(&s.db, &plan.raw, n)? {
+        Some(lines) => Some(lines),
+        None => store::block(&s.db, &raw_cache, n)?,
+    };
+    let (plan, previous, mut lines) = if let Some(cached) = cached {
         if j.translate {
-            let _ = app.emit(
-                "media:preview",
-                serde_json::json!({"job_id":j.id,"block":n,"cues":cached}),
-            );
+            preview(app, &j.id, n, &cached);
         }
         (plan, previous, cached)
     } else {
@@ -175,10 +224,7 @@ async fn process(
         let mut resident = model.take();
         let mut task = tauri::async_runtime::spawn_blocking(move || {
             let result = work.recognize(&asr, &mut resident, |cue| {
-                let _ = handle.emit(
-                    "media:preview",
-                    serde_json::json!({"job_id":work.plan.id,"block":n,"cues":[cue]}),
-                );
+                preview(&handle, &work.plan.id, n, std::slice::from_ref(cue));
             });
             (work, resident, result)
         });
@@ -194,7 +240,7 @@ async fn process(
             return Ok(vec![]);
         }
         if j.translate {
-            s.db.with_conn(|c| store::put(c, &work.plan.raw, n, &lines))?
+            s.db.with_conn(|c| store::put(c, &raw_cache, n, &lines))?
         }
         (work.plan, work.previous, lines)
     };
@@ -231,6 +277,9 @@ mod tests {
             status: Status::Running,
             total: 20,
             completed: 0,
+            committed_count: 0,
+            subtitle_revision: 0,
+            preview: Vec::new(),
             current_block: None,
             error: None,
             done: BTreeSet::new(),
@@ -252,6 +301,7 @@ mod tests {
                 speed: 1.,
                 volume: 100.,
                 ended: false,
+                ..Default::default()
             }),
             jobs: vec![first, current],
             ..Default::default()
@@ -278,6 +328,7 @@ mod tests {
             speed: 1.,
             volume: 100.,
             ended: false,
+            ..Default::default()
         };
         assert_eq!(next(&j, Some(&p), 0.), Some(0));
         j.done.extend(0..3);
@@ -290,6 +341,41 @@ mod tests {
         j.mode = Mode::Full;
         assert_eq!(next(&j, None, 1.), Some(3));
     }
+    #[test]
+    fn changing_layout_keeps_asr_but_watch_follows_the_actual_stream() {
+        let job = job();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut p = Playback {
+            media_id: job.media_id.clone(),
+            track: job.track,
+            ..Default::default()
+        };
+        let mut q = Queue {
+            active: Some((job.id.clone(), stop.clone())),
+            playback: Some(p.clone()),
+            jobs: vec![job],
+            ..Default::default()
+        };
+        p.layout = Layout::Detached;
+        p.fullscreen = true;
+        p.speed = 1.5;
+        q.set_playback(Some(p.clone()), false);
+        assert!(!stop.load(Ordering::Acquire));
+        p.track = 0;
+        q.set_playback(Some(p.clone()), false);
+        assert!(stop.load(Ordering::Acquire));
+        stop.store(false, Ordering::Release);
+        q.jobs[0].mode = Mode::Full;
+        p.track = 2;
+        q.set_playback(Some(p.clone()), false);
+        q.set_playback(None, false);
+        assert!(!stop.load(Ordering::Acquire));
+        q.set_playback(Some(p.clone()), false);
+        p.position_ms = 9 * BLOCK;
+        q.set_playback(Some(p), true);
+        assert!(stop.load(Ordering::Acquire));
+    }
+
     #[test]
     fn restore_sparse_silent_and_bilingual_blocks() -> AppResult<()> {
         let db = crate::db::Database::open_in_memory()?;
@@ -306,6 +392,8 @@ mod tests {
         let recovered = store::restore(&db)?.pop().unwrap();
         assert_eq!(recovered.status, Status::Paused);
         assert_eq!(recovered.completed, 2);
+        assert_eq!(recovered.committed_count, 1);
+        assert!(recovered.preview.is_empty());
         assert_eq!(recovered.done, BTreeSet::from([0, 2]));
         let lines = store::lines(&db, &j.id, 39800, 40000)?;
         assert_eq!(

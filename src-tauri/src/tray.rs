@@ -413,6 +413,15 @@ pub fn graceful_shutdown_and_exit_with_code(app: AppHandle, exit_code: i32) {
     }
 
     tauri::async_runtime::spawn(async move {
+        // libmpv and the native video host must shut down while the UI loop
+        // can still dispatch window messages. Never join them on RunEvent::Exit.
+        let media_app = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(media) = media_app.try_state::<crate::media::Service>() {
+                media.shutdown();
+            }
+        })
+        .await;
         if let Some(state) = app.try_state::<AppState>() {
             state.overlay.shutdown();
             state.dictionary.shutdown();

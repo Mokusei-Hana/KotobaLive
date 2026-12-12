@@ -1015,19 +1015,71 @@ export interface MediaInfo {
   tracks: MediaTrack[];
 }
 
-export interface MediaPlayback {
+export type MediaLayout = "embedded" | "detached";
+
+export interface MediaViewport {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type MediaSubtitleMode =
+  | "off"
+  | "original_only"
+  | "translated_only"
+  | "bilingual";
+
+export interface MediaVideoStyle {
+  font_family: string;
+  font_size: number;
+  translation_size: number;
+  original_color: string;
+  translation_color: string;
+  outline_color: string;
+  outline_width: number;
+  bottom_margin: number;
+  bold: boolean;
+}
+
+export interface MediaVideoSubtitles {
+  mode: MediaSubtitleMode;
+  style: MediaVideoStyle;
+}
+
+export interface MediaPosition {
+  session_id: number;
+  revision: number;
+  position_ms: number;
+}
+
+export interface MediaPlayback extends MediaPosition {
   media_id: string;
   track: number;
-  position_ms: number;
+  duration_ms: number;
   paused: boolean;
   speed: number;
   volume: number;
   ended: boolean;
+  layout: MediaLayout;
+  fullscreen: boolean;
+  subtitle_job_id: string | null;
+  subtitles: MediaVideoSubtitles;
 }
 
 export type MediaControlAction =
   | { type: "play" | "pause" | "close" | "status" }
-  | { type: "seek" | "speed" | "volume" | "track"; value: number };
+  | { type: "seek" | "speed" | "volume" | "track"; value: number }
+  | { type: "layout"; value: MediaLayout }
+  | { type: "fullscreen"; value: boolean }
+  | { type: "subtitle_job"; value: string }
+  | {
+      type: "subtitles";
+      value: {
+        mode?: MediaSubtitleMode;
+        style?: Partial<MediaVideoStyle>;
+      };
+    };
 
 export type MediaJobMode = "watch" | "full";
 export type MediaJobAction = "pause" | "resume" | "cancel" | "watch" | "full";
@@ -1046,7 +1098,13 @@ export interface MediaError {
   message: string;
 }
 
-export interface MediaJob {
+export interface MediaSubtitleCounts {
+  committed_count: number;
+  preview_count: number;
+  subtitle_revision: number;
+}
+
+export interface MediaJob extends MediaSubtitleCounts {
   id: string;
   media_id: string;
   track: number;
@@ -1068,10 +1126,25 @@ export interface MediaCue {
   translation: string | null;
 }
 
-export interface MediaCueEvent {
+export interface MediaCueEvent extends MediaSubtitleCounts {
   job_id: string;
   block: number;
   cues: MediaCue[];
+}
+
+export interface MediaSubtitleSnapshot extends MediaSubtitleCounts {
+  job_id: string;
+  preview_block: number | null;
+  preview: MediaCue[];
+  committed: MediaCue[];
+}
+
+export interface MediaOpenArgs {
+  mediaId: string;
+  track: number;
+  jobId?: string;
+  layout?: MediaLayout;
+  viewport?: MediaViewport | null;
 }
 
 export const ipc = {
@@ -1505,10 +1578,23 @@ export const ipc = {
   mediaCapabilities: () => invoke<MediaCapabilities>("media_capabilities"),
   mediaImport: (path: string) => invoke<MediaInfo>("media_import", { path }),
   mediaInfo: (mediaId: string) => invoke<MediaInfo>("media_info", { mediaId }),
-  mediaOpen: (mediaId: string, track: number) =>
-    invoke<MediaPlayback>("media_open", { mediaId, track }),
-  mediaControl: (action: MediaControlAction) =>
-    invoke<MediaPlayback | null>("media_control", { action }),
+  mediaOpen: (args: MediaOpenArgs) =>
+    invoke<MediaPlayback>("media_open", {
+      mediaId: args.mediaId,
+      track: args.track,
+      ...(args.jobId !== undefined ? { jobId: args.jobId } : {}),
+      ...(args.layout !== undefined ? { layout: args.layout } : {}),
+      ...(args.viewport !== undefined && args.viewport !== null
+        ? { viewport: args.viewport }
+        : {}),
+    }),
+  mediaControl: (action: MediaControlAction, sessionId?: number) =>
+    invoke<MediaPlayback | null>("media_control", {
+      action,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    }),
+  mediaViewport: (sessionId: number, rect: MediaViewport | null) =>
+    invoke<void>("media_viewport", { sessionId, rect }),
   mediaAudioClip: (
     mediaId: string,
     track: number,
@@ -1536,12 +1622,18 @@ export const ipc = {
       ...(startMs !== undefined ? { startMs } : {}),
       ...(endMs !== undefined ? { endMs } : {}),
     }),
+  mediaSubtitleSnapshot: (jobId: string) =>
+    invoke<MediaSubtitleSnapshot>("media_subtitle_snapshot", { jobId }),
   mediaExport: (jobId: string, path: string) =>
     invoke<number>("media_export", { jobId, path }),
   onMediaPlayback: (
     handler: (playback: MediaPlayback | null) => void,
   ): Promise<UnlistenFn> =>
     listen<MediaPlayback | null>("media:playback", (e) => handler(e.payload)),
+  onMediaPosition: (
+    handler: (position: MediaPosition) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaPosition>("media:position", (e) => handler(e.payload)),
   onMediaJob: (handler: (job: MediaJob) => void): Promise<UnlistenFn> =>
     listen<MediaJob>("media:job", (e) => handler(e.payload)),
   onMediaPreview: (

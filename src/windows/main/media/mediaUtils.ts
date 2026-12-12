@@ -6,7 +6,11 @@ import type {
   MediaInfo,
   MediaJob,
   MediaJobStatus,
+  MediaSubtitleMode,
   MediaTrack,
+  MediaVideoStyle,
+  MediaVideoSubtitles,
+  MediaViewport,
 } from "@/lib/ipc";
 
 export const SUPPORTED_MEDIA_EXTENSIONS = [
@@ -26,9 +30,217 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
   "m4a",
 ] as const;
 
-export const PLAYBACK_SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+export const PLAYBACK_SPEED_OPTIONS = [
+  0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4,
+] as const;
 
 export const MAX_AUDIO_CLIP_MS = 30_000;
+
+export const DEFAULT_VIDEO_STYLE: MediaVideoStyle = {
+  font_family: "Microsoft YaHei UI",
+  font_size: 36,
+  translation_size: 30,
+  original_color: "#FFFFFF",
+  translation_color: "#FFE49A",
+  outline_color: "#111111",
+  outline_width: 2,
+  bottom_margin: 40,
+  bold: true,
+};
+
+export const DEFAULT_VIDEO_SUBTITLES: MediaVideoSubtitles = {
+  mode: "bilingual",
+  style: { ...DEFAULT_VIDEO_STYLE },
+};
+
+export const VIDEO_FONT_PRESETS = [
+  "Microsoft YaHei UI",
+  "Yu Gothic UI",
+  "Meiryo UI",
+  "Noto Sans CJK JP",
+  "Source Han Sans SC",
+  "SimHei",
+] as const;
+
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const PREFS_STORAGE_KEY = "kotobalive:local-media-prefs:v1";
+
+export interface MediaPlayerPrefs {
+  volume: number;
+  speed: number;
+  subtitles: MediaVideoSubtitles;
+}
+
+export function isValidHexColor(value: string): boolean {
+  return HEX_COLOR_RE.test(value.trim());
+}
+
+/**
+ * Validate font_family per docs/LOCAL_MEDIA.md:
+ * non-empty, <= 128 UTF-8 bytes, no control chars, backslash, or braces.
+ */
+export function sanitizeFontFamily(value: string): string {
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F\\{}]/g, "")
+    .trim();
+  if (!cleaned) return DEFAULT_VIDEO_STYLE.font_family;
+  const encoder = new TextEncoder();
+  if (encoder.encode(cleaned).length <= 128) return cleaned;
+  let result = "";
+  for (const ch of cleaned) {
+    if (encoder.encode(result + ch).length > 128) break;
+    result += ch;
+  }
+  return result.trim() || DEFAULT_VIDEO_STYLE.font_family;
+}
+
+export function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function sanitizeVideoStyle(
+  partial?: Partial<MediaVideoStyle> | null,
+): MediaVideoStyle {
+  const src = partial ?? {};
+  return {
+    font_family:
+      typeof src.font_family === "string"
+        ? sanitizeFontFamily(src.font_family)
+        : DEFAULT_VIDEO_STYLE.font_family,
+    font_size: clampInt(
+      src.font_size ?? DEFAULT_VIDEO_STYLE.font_size,
+      10,
+      120,
+    ),
+    translation_size: clampInt(
+      src.translation_size ?? DEFAULT_VIDEO_STYLE.translation_size,
+      10,
+      120,
+    ),
+    original_color:
+      typeof src.original_color === "string" &&
+      isValidHexColor(src.original_color)
+        ? src.original_color.toUpperCase()
+        : DEFAULT_VIDEO_STYLE.original_color,
+    translation_color:
+      typeof src.translation_color === "string" &&
+      isValidHexColor(src.translation_color)
+        ? src.translation_color.toUpperCase()
+        : DEFAULT_VIDEO_STYLE.translation_color,
+    outline_color:
+      typeof src.outline_color === "string" &&
+      isValidHexColor(src.outline_color)
+        ? src.outline_color.toUpperCase()
+        : DEFAULT_VIDEO_STYLE.outline_color,
+    outline_width: clampInt(
+      src.outline_width ?? DEFAULT_VIDEO_STYLE.outline_width,
+      0,
+      10,
+    ),
+    bottom_margin: clampInt(
+      src.bottom_margin ?? DEFAULT_VIDEO_STYLE.bottom_margin,
+      0,
+      360,
+    ),
+    bold:
+      typeof src.bold === "boolean" ? src.bold : DEFAULT_VIDEO_STYLE.bold,
+  };
+}
+
+const VALID_SUBTITLE_MODES: readonly MediaSubtitleMode[] = [
+  "off",
+  "original_only",
+  "translated_only",
+  "bilingual",
+];
+
+export function sanitizeVideoSubtitles(
+  partial?: Partial<MediaVideoSubtitles> | null,
+): MediaVideoSubtitles {
+  const mode =
+    partial?.mode && VALID_SUBTITLE_MODES.includes(partial.mode)
+      ? partial.mode
+      : DEFAULT_VIDEO_SUBTITLES.mode;
+  return {
+    mode,
+    style: sanitizeVideoStyle(partial?.style),
+  };
+}
+
+export function loadMediaPlayerPrefs(): MediaPlayerPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) {
+      return {
+        volume: 80,
+        speed: 1,
+        subtitles: { ...DEFAULT_VIDEO_SUBTITLES, style: { ...DEFAULT_VIDEO_STYLE } },
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<MediaPlayerPrefs>;
+    const volume = clampInt(
+      typeof parsed.volume === "number" ? parsed.volume : 80,
+      0,
+      100,
+    );
+    const speedRaw = typeof parsed.speed === "number" ? parsed.speed : 1;
+    const speed = Number.isFinite(speedRaw)
+      ? Math.min(4, Math.max(0.25, speedRaw))
+      : 1;
+    return {
+      volume,
+      speed,
+      subtitles: sanitizeVideoSubtitles(parsed.subtitles),
+    };
+  } catch {
+    return {
+      volume: 80,
+      speed: 1,
+      subtitles: { ...DEFAULT_VIDEO_SUBTITLES, style: { ...DEFAULT_VIDEO_STYLE } },
+    };
+  }
+}
+
+export function saveMediaPlayerPrefs(prefs: MediaPlayerPrefs): void {
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota or private mode errors.
+  }
+}
+
+/**
+ * Measure a DOM element in physical pixels relative to the main window client area.
+ * Multiply all four edges by devicePixelRatio, round, then subtract to avoid 1px drift.
+ */
+export function measureViewportRect(el: HTMLElement | null): MediaViewport | null {
+  if (!el || !el.isConnected) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  const dpr = window.devicePixelRatio || 1;
+  const px = (v: number) => Math.round(v * dpr);
+  const x = px(r.left);
+  const y = px(r.top);
+  const width = px(r.right) - x;
+  const height = px(r.bottom) - y;
+  if (width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+export function viewportEquals(
+  a: MediaViewport | null,
+  b: MediaViewport | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height
+  );
+}
 
 export interface DisplayMediaCue extends MediaCue {
   isPreview: boolean;
@@ -276,7 +488,12 @@ export function findActiveCueIndex(
 }
 
 export function shouldClearPreviews(status: MediaJobStatus): boolean {
-  return status === "paused" || status === "cancelled" || status === "failed";
+  return (
+    status === "paused" ||
+    status === "cancelled" ||
+    status === "failed" ||
+    status === "blocked"
+  );
 }
 
 // ---- Browser preview mock data (non-Tauri runtime only) ----
@@ -329,6 +546,9 @@ export const MOCK_JOBS: MediaJob[] = [
     completed: 5,
     current_block: null,
     error: null,
+    committed_count: 3,
+    preview_count: 0,
+    subtitle_revision: 3,
   },
 ];
 

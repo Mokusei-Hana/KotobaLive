@@ -1,7 +1,7 @@
 use super::*;
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::ptr;
+use std::{ptr, sync::OnceLock};
 
 type Handle = *mut c_void;
 type Str = *const c_char;
@@ -13,18 +13,34 @@ struct Api {
     option: Set,
     set: Set,
     get: unsafe extern "C" fn(Handle, Str) -> *mut c_char,
+    property: unsafe extern "C" fn(Handle, Str, c_int, Handle) -> c_int,
+    observe: unsafe extern "C" fn(Handle, u64, Str, c_int) -> c_int,
     free: unsafe extern "C" fn(Handle),
     command: unsafe extern "C" fn(Handle, *const Str) -> c_int,
     wait: unsafe extern "C" fn(Handle, f64) -> *const Event,
     destroy: unsafe extern "C" fn(Handle),
     _lib: Library,
 }
-// Only the first member of mpv_event is read, before the next wait_event.
+// Stable prefix of mpv_event. Data belongs to libmpv until the next wait.
 #[repr(C)]
 struct Event {
     id: c_int,
+    error: c_int,
+    userdata: u64,
 }
 impl Api {
+    fn shared() -> AppResult<&'static Self> {
+        // On Windows a real VO registers native callbacks/classes in the DLL.
+        // Unloading and reloading between handles crashes on the next video open.
+        // Pin only a successfully resolved API, so a missing runtime is retryable.
+        static API: OnceLock<Api> = OnceLock::new();
+        if let Some(api) = API.get() {
+            return Ok(api);
+        }
+        let api = Self::load()?;
+        Ok(API.get_or_init(|| api))
+    }
+
     fn load() -> AppResult<Self> {
         let err = |e: libloading::Error| AppError::Internal(format!("libmpv: {e}"));
         // SAFETY: resolve the stable libmpv client ABI from the configured runtime.
@@ -37,6 +53,8 @@ impl Api {
                 option: *lib.get(b"mpv_set_option_string").map_err(err)?,
                 set: *lib.get(b"mpv_set_property_string").map_err(err)?,
                 get: *lib.get(b"mpv_get_property_string").map_err(err)?,
+                property: *lib.get(b"mpv_get_property").map_err(err)?,
+                observe: *lib.get(b"mpv_observe_property").map_err(err)?,
                 free: *lib.get(b"mpv_free").map_err(err)?,
                 command: *lib.get(b"mpv_command").map_err(err)?,
                 wait: *lib.get(b"mpv_wait_event").map_err(err)?,
@@ -46,14 +64,14 @@ impl Api {
         }
     }
 }
-pub struct Player {
-    api: Api,
+// Owned by the playback thread. No cross-thread client calls or concurrent Drop.
+pub(super) struct Player {
+    api: &'static Api,
     h: Handle,
-    media: Media,
-    track: u32,
+    // (ffprobe stream index, mpv aid)
+    audio: Vec<(u32, String)>,
 }
-// SAFETY: libmpv client calls are thread safe. One mutex serializes access including wait_event and Drop.
-unsafe impl Send for Player {}
+
 impl Drop for Player {
     fn drop(&mut self) {
         unsafe { (self.api.destroy)(self.h) }
@@ -70,33 +88,44 @@ fn c(s: &str) -> AppResult<CString> {
     CString::new(s).map_err(|_| invalid("Unexpected NUL"))
 }
 
-#[derive(Clone, Serialize, Debug)]
-pub struct Playback {
-    pub media_id: String,
-    pub track: u32,
-    pub position_ms: u64,
-    pub paused: bool,
-    pub speed: f64,
-    pub volume: f64,
-    pub ended: bool,
-}
-#[derive(Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum Control {
-    Play,
-    Pause,
-    Seek(u64),
-    Speed(f64),
-    Volume(f64),
-    Track(u32),
-    Close,
-    Status,
+#[derive(Default)]
+pub(super) struct Changes {
+    pub closed: bool,
+    pub properties: bool,
+    pub resize: bool,
+    pub restart: bool,
 }
 
 impl Player {
-    fn set(&self, set: Set, k: &str, v: &str) -> AppResult<()> {
-        check(unsafe { set(self.h, c(k)?.as_ptr(), c(v)?.as_ptr()) }, k)
+    pub fn set(&self, k: &str, v: &str) -> AppResult<()> {
+        check(
+            unsafe { (self.api.set)(self.h, c(k)?.as_ptr(), c(v)?.as_ptr()) },
+            k,
+        )
     }
+
+    pub fn number(&self, key: &CStr) -> Option<f64> {
+        let mut value = 0.0_f64;
+        // MPV_FORMAT_DOUBLE writes into the caller's buffer without allocating a string.
+        let result = unsafe {
+            (self.api.property)(self.h, key.as_ptr(), 5, ptr::addr_of_mut!(value).cast())
+        };
+        (result >= 0 && value.is_finite()).then_some(value)
+    }
+
+    pub fn position(&self) -> Option<u64> {
+        self.number(c"time-pos").map(|v| (v * 1000.).round() as u64)
+    }
+
+    pub fn flag(&self, key: &CStr) -> bool {
+        // MPV_FORMAT_FLAG is an int in the client ABI.
+        let mut value: c_int = 0;
+        let result = unsafe {
+            (self.api.property)(self.h, key.as_ptr(), 3, ptr::addr_of_mut!(value).cast())
+        };
+        result >= 0 && value != 0
+    }
+
     fn get(&self, k: &str) -> Option<String> {
         unsafe {
             let p = (self.api.get)(self.h, c(k).ok()?.as_ptr());
@@ -108,7 +137,7 @@ impl Player {
             Some(s)
         }
     }
-    fn cmd(&self, args: &[&str]) -> AppResult<()> {
+    pub fn cmd(&self, args: &[&str]) -> AppResult<()> {
         let strings = args.iter().map(|s| c(s)).collect::<AppResult<Vec<_>>>()?;
         let mut argv: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
         argv.push(ptr::null());
@@ -117,9 +146,8 @@ impl Player {
             args[0],
         )
     }
-    pub fn open(media: Media, track: u32) -> AppResult<Self> {
-        media.check(track)?;
-        let api = Api::load()?;
+    pub fn open(media: &Media, track: u32, wid: Option<u32>) -> AppResult<Self> {
+        let api = Api::shared()?;
         let h = unsafe { (api.create)() };
         if h.is_null() {
             return Err(AppError::Internal("mpv_create failed".into()));
@@ -127,117 +155,149 @@ impl Player {
         let mut p = Self {
             api,
             h,
-            media,
-            track,
+            audio: Vec::new(),
+        };
+        let option = |k: &str, v: &str| {
+            check(
+                unsafe { (api.option)(h, c(k)?.as_ptr(), c(v)?.as_ptr()) },
+                k,
+            )
         };
         for (k, v) in [
             ("config", "no"),
             ("load-scripts", "no"),
             ("audio-file-auto", "no"),
             ("sub-auto", "no"),
+            ("sid", "no"),
+            ("demuxer", "lavf"), // Use the same stream numbering as ffprobe and FFmpeg.
             ("keep-open", "yes"),
             ("pause", "yes"),
             ("hwdec", "auto-safe"),
             ("input-default-bindings", "no"),
+            ("osd-level", "0"),
         ] {
-            p.set(p.api.option, k, v)?;
+            option(k, v)?;
         }
-        // Builds without scripting omit this option entirely.
-        let _ = p.set(p.api.option, "ytdl", "no");
+        let _ = option("ytdl", "no");
+        let _ = option("osc", "no");
+        if let Some(wid) = wid {
+            option("wid", &wid.to_string())?;
+            option("force-window", "yes")?;
+        }
         #[cfg(test)]
-        for k in ["vo", "ao"] {
-            p.set(p.api.option, k, "null")?
+        if wid.is_none() {
+            option("ao", "null")?;
+            if !tests::native_video() {
+                option("vo", "null")?;
+            }
         }
-        check(unsafe { (p.api.init)(h) }, "initialize")?;
-        p.cmd(&["loadfile", &p.media.path])?;
+        check(unsafe { (api.init)(h) }, "initialize")?;
+        p.cmd(&["loadfile", &media.path])?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(12) {
             match p.event(0.1) {
                 8 => {
+                    // MPV_EVENT_FILE_LOADED
+                    p.map_audio();
                     p.select(track)?;
+                    // NONE requests change notifications only. Read related properties together.
+                    for key in [
+                        "pause",
+                        "aid",
+                        "speed",
+                        "volume",
+                        "eof-reached",
+                        "osd-width",
+                        "osd-height",
+                    ] {
+                        let tag = u64::from(key.starts_with("osd-"));
+                        check(unsafe { (api.observe)(h, tag, c(key)?.as_ptr(), 0) }, key)?;
+                    }
                     return Ok(p);
-                } // MPV_EVENT_FILE_LOADED
+                }
                 1 | 7 => break,
                 _ => {}
             }
         }
         Err(invalid("libmpv could not open media"))
     }
+
     fn event(&self, timeout: f64) -> i32 {
         unsafe { (*(self.api.wait)(self.h, timeout)).id }
     }
-    pub fn closed(&self) -> bool {
+
+    pub fn changes(&self) -> Changes {
+        let mut changes = Changes::default();
         loop {
-            match self.event(0.) {
-                0 => return false,
-                1 | 7 => return true,
+            // Read the event before the next wait invalidates its storage.
+            let ev = unsafe { &*(self.api.wait)(self.h, 0.) };
+            match ev.id {
+                0 => break,
+                1 | 7 => {
+                    changes.closed = true;
+                    break;
+                }
+                17 => changes.resize = true,  // VIDEO_RECONFIG
+                21 => changes.restart = true, // PLAYBACK_RESTART
+                22 if ev.userdata == 1 => changes.resize = true,
+                22 => changes.properties = true, // PROPERTY_CHANGE
                 _ => {}
             }
         }
+        changes
     }
-    fn select(&mut self, index: u32) -> AppResult<()> {
+
+    fn map_audio(&mut self) {
         let count = self
             .get("track-list/count")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_default();
         for n in 0..count {
             let prop = |k: &str| self.get(&format!("track-list/{n}/{k}"));
-            if prop("type").as_deref() == Some("audio")
-                && prop("ff-index") == Some(index.to_string())
-            {
-                self.set(
-                    self.api.set,
-                    "aid",
-                    &prop("id").ok_or_else(|| invalid("Missing mpv track id"))?,
-                )?;
-                self.track = index;
-                return Ok(());
-            }
-        }
-        Err(invalid("No matching audio track"))
-    }
-    pub fn state(&self) -> Playback {
-        let num = |k: &str, default| {
-            self.get(k)
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(default)
-        };
-        Playback {
-            media_id: self.media.id.clone(),
-            track: self.track,
-            position_ms: (num("time-pos", 0.) * 1000.).round() as u64,
-            paused: self.get("pause").as_deref() == Some("yes"),
-            speed: num("speed", 1.),
-            volume: num("volume", 100.),
-            ended: self.get("eof-reached").as_deref() == Some("yes"),
-        }
-    }
-    pub fn apply(&mut self, action: Control) -> AppResult<()> {
-        let set = self.api.set;
-        match action {
-            Control::Play => {
-                if self.state().ended {
-                    self.apply(Control::Seek(0))?
+            if prop("type").as_deref() == Some("audio") {
+                if let (Some(index), Some(id)) =
+                    (prop("ff-index").and_then(|s| s.parse().ok()), prop("id"))
+                {
+                    self.audio.push((index, id));
                 }
-                self.set(set, "pause", "no")
             }
-            Control::Pause => self.set(set, "pause", "yes"),
-            Control::Seek(ms) if ms <= self.media.duration_ms => {
-                self.cmd(&["seek", &(ms as f64 / 1000.).to_string(), "absolute+exact"])
-            }
-            Control::Speed(v) if (0.25..=4.).contains(&v) => self.set(set, "speed", &v.to_string()),
-            Control::Volume(v) if (0.0..=100.).contains(&v) => {
-                self.set(set, "volume", &v.to_string())
-            }
-            Control::Track(i) => self.select(i),
-            Control::Status => Ok(()),
-            _ => Err(invalid("Control value out of bounds")),
         }
+    }
+
+    pub fn audio_track(&self) -> AppResult<u32> {
+        let aid = self.get("aid");
+        self.audio
+            .iter()
+            .find(|(_, id)| Some(id) == aid.as_ref())
+            .map(|(index, _)| *index)
+            .ok_or_else(|| invalid("No selected audio stream"))
+    }
+
+    pub fn select(&self, index: u32) -> AppResult<()> {
+        let (_, aid) = self
+            .audio
+            .iter()
+            .find(|(ff, _)| *ff == index)
+            .ok_or_else(|| invalid("No matching audio stream"))?;
+        self.set("aid", aid)?;
+        if self.audio_track()? != index {
+            return Err(invalid("libmpv did not select the requested audio stream"));
+        }
+        Ok(())
+    }
+
+    pub fn seek(&self, ms: u64) -> AppResult<()> {
+        self.cmd(&["seek", &(ms as f64 / 1000.).to_string(), "absolute+exact"])
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn native_video() -> bool {
+        std::env::var("KOTOBA_TEST_NATIVE_VIDEO").as_deref() == Ok("1")
+    }
+
     #[test]
     #[ignore = "requires ffmpeg, ffprobe and libmpv-2.dll"]
     fn video_playback() -> AppResult<()> {
@@ -283,20 +343,37 @@ mod tests {
             .pcm(2, 1600, 900, None)?
             .iter()
             .any(|v| v.abs() > 0.01));
-        let mut p = Player::open(media, 1)?;
-        assert!(p.state().paused);
-        p.apply(Control::Track(2))?;
-        assert_eq!(p.get("aid").as_deref(), Some("2"));
-        p.apply(Control::Volume(35.))?;
-        p.apply(Control::Speed(1.5))?;
-        p.apply(Control::Seek(1800))?;
-        p.apply(Control::Play)?;
+        for _ in 0..3 {
+            let p = Player::open(&media, 1, None)?;
+            assert_eq!(p.audio_track()?, 1);
+            if native_video() {
+                // FILE_LOADED can precede the first frame. Exercise a configured
+                // real video output on every cycle, including the second open.
+                let start = Instant::now();
+                while !p.flag(c"vo-configured") && start.elapsed() < Duration::from_secs(5) {
+                    p.event(0.05);
+                }
+                assert!(p.flag(c"vo-configured"));
+                let vo = p.get("current-vo").expect("video output");
+                assert_ne!(vo, "null");
+                eprintln!("libmpv configured {vo} video output");
+            }
+        }
+        let p = Player::open(&media, 1, None)?;
+        assert!(p.flag(c"pause"));
+        p.select(2)?;
+        assert_eq!(p.audio_track()?, 2);
+        assert!(p.select(0).is_err());
+        assert_eq!(p.audio_track()?, 2);
+        p.set("volume", "35")?;
+        p.set("speed", "1.5")?;
+        p.seek(1800)?;
+        p.set("pause", "no")?;
         std::thread::sleep(Duration::from_millis(450));
-        p.apply(Control::Pause)?;
-        let state = p.state();
-        assert_eq!(state.speed, 1.5);
-        assert_eq!(state.volume, 35.);
-        assert!(state.paused && state.position_ms > 1800, "{state:?}");
+        p.set("pause", "yes")?;
+        assert_eq!(p.number(c"speed"), Some(1.5));
+        assert_eq!(p.number(c"volume"), Some(35.));
+        assert!(p.flag(c"pause") && p.position().unwrap() > 1800);
         Ok(())
     }
 }

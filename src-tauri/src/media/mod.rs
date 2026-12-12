@@ -1,16 +1,19 @@
+mod captions;
 mod pipeline;
 mod player;
 mod scheduler;
+mod session;
 mod source;
 mod store;
+mod surface;
 
 use crate::{
     error::{AppError, AppResult},
     AppState,
 };
 use pipeline::Plan;
-use player::{Control, Playback, Player};
 use serde::{Deserialize, Serialize};
+use session::{Control, Layout, Operation, Playback};
 use source::Media;
 use std::{
     collections::BTreeSet,
@@ -20,6 +23,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use surface::Viewport;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const BLOCK: u64 = 20000;
@@ -31,7 +35,7 @@ fn lock<T>(m: &Mutex<T>) -> AppResult<std::sync::MutexGuard<'_, T>> {
         .map_err(|_| AppError::Internal("media lock poisoned".into()))
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Cue {
     pub id: String,
     pub start_ms: u64,
@@ -77,11 +81,25 @@ pub struct Job {
     status: Status,
     total: u64,
     completed: u64,
+    #[serde(default)]
+    committed_count: usize,
+    #[serde(default)]
+    subtitle_revision: u64,
+    #[serde(
+        skip_deserializing,
+        serialize_with = "preview_count",
+        rename = "preview_count"
+    )]
+    preview: Vec<Cue>,
     current_block: Option<u64>,
     error: Option<serde_json::Value>,
     #[serde(skip)]
     done: BTreeSet<u64>,
 }
+fn preview_count<S: serde::Serializer>(preview: &[Cue], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(preview.len() as u64)
+}
+
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
@@ -100,8 +118,7 @@ impl Queue {
 }
 #[derive(Default)]
 pub(crate) struct Service {
-    player: Mutex<Option<Player>>,
-    polling: AtomicBool,
+    player: session::Controller,
     queue: Mutex<Queue>,
     shutdown: AtomicBool,
 }
@@ -120,28 +137,10 @@ impl Service {
         if let Ok(q) = self.queue.lock() {
             q.interrupt(None)
         }
-        if let Ok(mut p) = self.player.lock() {
-            *p = None
-        }
-    }
-    fn publish(&self, app: &AppHandle, state: Option<Playback>, interrupt: bool) -> AppResult<()> {
-        let mut q = lock(&self.queue)?;
-        let affects_queue = interrupt
-            && q.jobs.iter().any(|j| {
-                j.status.active()
-                    && [state.as_ref(), q.playback.as_ref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|p| p.media_id == j.media_id && p.track == j.track)
-            });
-        q.playback = state.clone();
-        if affects_queue {
-            q.interrupt(None)
-        }
-        app.emit("media:playback", state)?;
-        Ok(())
+        self.player.stop();
     }
 }
+
 #[tauri::command]
 pub async fn media_capabilities() -> serde_json::Value {
     serde_json::json!({
@@ -187,73 +186,57 @@ pub async fn media_info(state: State<'_, AppState>, media_id: String) -> AppResu
     store::file(&state.db, &media_id)
 }
 #[tauri::command]
-pub async fn media_open(app: AppHandle, media_id: String, track: u32) -> AppResult<Playback> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let service = app.state::<Service>();
-        let mut guard = lock(&service.player)?;
-        let p = Player::open(store::file(&app.state::<AppState>().db, &media_id)?, track)?;
-        let state = p.state();
-        *guard = Some(p);
-        service.publish(&app, Some(state.clone()), true)?;
-        if !service.polling.swap(true, Ordering::AcqRel) {
-            let handle = app.clone();
-            tauri::async_runtime::spawn_blocking(move || poll(handle));
-        }
-        Ok(state)
-    })
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))?
+pub async fn media_open(
+    app: AppHandle,
+    service: State<'_, Service>,
+    media_id: String,
+    track: u32,
+    job_id: Option<String>,
+    layout: Option<Layout>,
+    viewport: Option<Viewport>,
+) -> AppResult<Playback> {
+    service
+        .player
+        .request(
+            &app,
+            None,
+            Operation::Open {
+                media_id,
+                track,
+                job_id,
+                layout,
+                viewport,
+            },
+        )
+        .await?
+        .ok_or_else(|| invalid("No player"))
 }
-fn poll(app: AppHandle) {
-    let service = app.state::<Service>();
-    loop {
-        std::thread::sleep(Duration::from_millis(200));
-        let Ok(mut g) = service.player.lock() else {
-            return;
-        };
-        let Some(p) = g.as_ref() else {
-            service.polling.store(false, Ordering::Release);
-            return;
-        };
-        if p.closed() {
-            service.polling.store(false, Ordering::Release);
-            *g = None;
-            let _ = service.publish(&app, None, true);
-            return;
-        }
-        let _ = service.publish(&app, Some(p.state()), false);
-    }
-}
+
 #[tauri::command]
-pub async fn media_control(app: AppHandle, action: Control) -> AppResult<Option<Playback>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let service = app.state::<Service>();
-        let mut g = lock(&service.player)?;
-        let seek_target = match &action {
-            Control::Seek(ms) => Some(*ms),
-            _ => None,
-        };
-        let interrupt = matches!(
-            action,
-            Control::Seek(_) | Control::Track(_) | Control::Close
-        );
-        if matches!(action, Control::Close) {
-            *g = None
-        } else if let Some(p) = g.as_mut() {
-            p.apply(action)?
-        } else if !matches!(action, Control::Status) {
-            return Err(invalid("No player"));
-        }
-        let mut state = g.as_ref().map(Player::state);
-        // mpv may still report the old clock until the next frame is decoded.
-        if let (Some(p), Some(ms)) = (&mut state, seek_target) {
-            p.position_ms = ms;
-        }
-        service.publish(&app, state.clone(), interrupt)?;
-        Ok(state)
-    })
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))?
+pub async fn media_control(
+    app: AppHandle,
+    service: State<'_, Service>,
+    action: Control,
+    session_id: Option<u64>,
+) -> AppResult<Option<Playback>> {
+    service
+        .player
+        .request(&app, session_id, Operation::Control(action))
+        .await
+}
+
+#[tauri::command]
+pub async fn media_viewport(
+    app: AppHandle,
+    service: State<'_, Service>,
+    session_id: u64,
+    rect: Option<Viewport>,
+) -> AppResult<()> {
+    service
+        .player
+        .request(&app, Some(session_id), Operation::Viewport(rect))
+        .await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -298,6 +281,9 @@ pub async fn media_start(
         status: Status::Queued,
         total: m.duration_ms.div_ceil(BLOCK),
         completed: 0,
+        committed_count: 0,
+        subtitle_revision: 0,
+        preview: Vec::new(),
         current_block: None,
         error: None,
         done: BTreeSet::new(),
@@ -347,13 +333,12 @@ fn update(app: &AppHandle, s: &AppState, q: &mut Queue, mut j: Job) -> AppResult
         j.status = Status::Running;
     } else {
         j.current_block = None;
+        j.discard_previews();
     }
     store::save(&s.db, &j, None)?;
     let preempt = j.mode == Mode::Watch
         && j.status.active()
-        && q.playback
-            .as_ref()
-            .is_some_and(|p| p.media_id == j.media_id && p.track == j.track);
+        && q.playback.as_ref().is_some_and(|p| p.matches(&j));
     if !continuing {
         if preempt {
             q.interrupt(None)
@@ -391,6 +376,48 @@ pub async fn media_subtitles(
     }
     store::lines(&state.db, &job_id, start, end)
 }
+#[derive(Serialize)]
+pub struct SubtitleSnapshot {
+    job_id: String,
+    subtitle_revision: u64,
+    preview_block: Option<u64>,
+    preview_count: usize,
+    preview: Vec<Cue>,
+    committed_count: usize,
+    committed: Vec<Cue>,
+}
+
+#[tauri::command]
+pub async fn media_subtitle_snapshot(
+    state: State<'_, AppState>,
+    service: State<'_, Service>,
+    job_id: String,
+) -> AppResult<SubtitleSnapshot> {
+    // Blocks are append-only, and the scheduler publishes counts and previews
+    // under the queue lock after committing. Keep the long read outside that
+    // lock unless a non-empty block was committed between the two reads.
+    let read = || store::lines(&state.db, &job_id, 0, i64::MAX as u64);
+    let mut committed = read()?;
+    let q = lock(&service.queue)?;
+    let job = q
+        .jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .ok_or_else(|| AppError::NotFound("job".into()))?;
+    if committed.len() != job.committed_count {
+        committed = read()?;
+    }
+    Ok(SubtitleSnapshot {
+        job_id,
+        subtitle_revision: job.subtitle_revision,
+        preview_block: job.current_block,
+        preview_count: job.preview.len(),
+        preview: job.preview.clone(),
+        committed_count: committed.len(),
+        committed,
+    })
+}
+
 #[tauri::command]
 pub async fn media_export(
     state: State<'_, AppState>,
@@ -399,16 +426,43 @@ pub async fn media_export(
     path: String,
 ) -> AppResult<usize> {
     let lines = media_subtitles(state, service, job_id, None, None).await?;
-    let output = match std::path::Path::new(&path)
+    export_lines(&path, &lines).await
+}
+
+async fn export_lines(path: &str, lines: &[Cue]) -> AppResult<usize> {
+    if lines.is_empty() {
+        return Err(invalid("暂无可导出的已提交字幕，预览字幕不会导出"));
+    }
+    let output = match std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_lowercase)
         .as_deref()
     {
-        Some("srt") => store::srt(&lines),
-        Some("json") => serde_json::to_string_pretty(&lines)?,
+        Some("srt") => store::srt(lines),
+        Some("json") => serde_json::to_string_pretty(lines)?,
         _ => return Err(invalid("Expected .srt or .json")),
     };
     tokio::fs::write(path, output).await?;
     Ok(lines.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_committed_lines_never_creates_or_truncates_an_export() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        for ext in ["srt", "json"] {
+            let file = dir.path().join(format!("字幕.{ext}"));
+            let path = file.to_str().unwrap();
+            assert!(export_lines(path, &[]).await.is_err());
+            assert!(!file.exists());
+            std::fs::write(path, "keep me")?;
+            assert!(export_lines(path, &[]).await.is_err());
+            assert_eq!(std::fs::read_to_string(path)?, "keep me");
+        }
+        Ok(())
+    }
 }

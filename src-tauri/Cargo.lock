@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "kotobalive"
-version = "0.1.3-beta.2"
+version = "0.1.3-beta.3"
 dependencies = [
  "async-trait",
  "bytemuck",

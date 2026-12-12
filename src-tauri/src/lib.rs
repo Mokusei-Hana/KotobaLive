@@ -627,10 +627,12 @@ pub fn run() {
             media::media_info,
             media::media_open,
             media::media_control,
+            media::media_viewport,
             media::media_start,
             media::media_jobs,
             media::media_job_control,
             media::media_subtitles,
+            media::media_subtitle_snapshot,
             media::media_export,
             commands::app_ping,
             commands::config_get,
@@ -761,9 +763,6 @@ pub fn run() {
     };
 
     app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event {
-            app.state::<media::Service>().shutdown();
-        }
         if let tauri::RunEvent::Ready = event {
             update::healthy(app);
         }

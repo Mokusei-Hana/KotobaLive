@@ -33,10 +33,15 @@ pub(super) fn restore(db: &Database) -> AppResult<Vec<Job>> {
                 job.current_block = None;
                 job.status = Status::Paused
             }
-            let mut blocks = c.prepare("SELECT block FROM media_blocks WHERE cache_key=?")?;
-            job.done = blocks
-                .query_map([&job.id], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
+            let mut blocks = c.prepare(
+                "SELECT block, json_array_length(cues) FROM media_blocks WHERE cache_key=?",
+            )?;
+            job.committed_count = 0;
+            for block in blocks.query_map([&job.id], |r| Ok((r.get(0)?, r.get::<_, usize>(1)?)))? {
+                let (index, count) = block?;
+                job.done.insert(index);
+                job.committed_count += count;
+            }
             job.completed = job.done.len() as u64;
             if job.completed == job.total {
                 job.status = Status::Completed;
@@ -52,6 +57,13 @@ pub(super) fn save(db: &Database, j: &Job, cues: Option<(u64, &[Cue])>) -> AppRe
         let tx = c.transaction()?;
         if let Some((n, lines)) = cues {
             put(&tx, &j.id, n, lines)?;
+            if !j.translate {
+                // The committed raw block now serves both types of job.
+                tx.execute(
+                    "DELETE FROM media_blocks WHERE cache_key=? AND block=?",
+                    params![format!("raw:{}", j.id), n],
+                )?;
+            }
         }
         tx.execute(
             "INSERT INTO media_jobs VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",

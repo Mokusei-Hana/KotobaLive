@@ -928,6 +928,7 @@ export function MainApp({
         mediaView={
           <LocalMediaView
             config={effectiveConfig}
+            occluded={onboardingOpen || runtime.fallbackDialog.open}
             onToggleFurigana={handleToggleFurigana}
             onNavigateAsrSettings={() => openSettingsSection("asr")}
             onNavigateTranslationSettings={() =>
