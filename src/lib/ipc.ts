@@ -251,6 +251,61 @@ export interface AudioRuntimeStatus {
   rms_level: number;
 }
 
+export type AnchorPlacement = "bottom_inside" | "bottom_outside" | "top_inside";
+
+export type AnchorRuntimeStatus =
+  | "unbound"
+  | "following"
+  | "target_minimized"
+  | "target_occluded"
+  | "target_hidden"
+  | "target_closed";
+
+export interface OverlayAnchorCandidate {
+  hwnd: number;
+  pid: number;
+  process_name: string;
+  title: string;
+  width: number;
+  height: number;
+  minimized: boolean;
+  is_topmost: boolean;
+  is_pip: boolean;
+}
+
+export interface OverlayAnchorRequest {
+  hwnd: number;
+  expected_pid?: number | null;
+  placement?: AnchorPlacement | null;
+  sync_width?: boolean;
+  hide_when_occluded?: boolean;
+}
+
+export interface OverlayAnchorOptionsPatch {
+  placement?: AnchorPlacement | null;
+  sync_width?: boolean;
+  hide_when_occluded?: boolean;
+  reset_offset?: boolean;
+}
+
+export interface OverlayAnchorState {
+  state_rev: number;
+  generation: number;
+  active: boolean;
+  status: AnchorRuntimeStatus;
+  hwnd: number | null;
+  pid: number | null;
+  process_name: string | null;
+  title: string | null;
+  is_pip: boolean;
+  placement: AnchorPlacement;
+  sync_width: boolean;
+  hide_when_occluded: boolean;
+  offset_x: number;
+  offset_y: number;
+  auto_hidden: boolean;
+}
+
 export type WindowPreviewStatus =
   | "ok"
   | "minimized"
@@ -667,6 +722,8 @@ export interface OverlayRuntimeState {
   locked: boolean;
   hovered: boolean;
   bounds: OverlayBounds;
+  anchor_active?: boolean;
+  anchor_generation?: number;
 }
 
 export interface OverlayHoverEvent {
@@ -914,10 +971,54 @@ export const ipc = {
   overlaySetLocked: (locked: boolean) =>
     invoke<boolean>("overlay_set_locked", { locked }),
   overlayGetState: () => invoke<OverlayRuntimeState>("overlay_get_state"),
-  overlaySaveBounds: (bounds: OverlayBounds) =>
-    invoke<OverlayBounds>("overlay_save_bounds", { bounds }),
-  overlaySetGeometry: (x: number, y: number, width: number, height: number) =>
-    invoke<OverlayBounds>("overlay_set_geometry", { x, y, width, height }),
+  overlaySaveBounds: (
+    bounds: OverlayBounds,
+    manualWidthResize = false,
+    expectedAnchorGen?: number | null,
+  ) =>
+    invoke<OverlayBounds>("overlay_save_bounds", {
+      bounds,
+      manualWidthResize,
+      expectedAnchorGen: expectedAnchorGen ?? null,
+    }),
+  overlaySetGeometry: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    expectedAnchorGen?: number | null,
+    manualWidthResize = false,
+  ) =>
+    invoke<OverlayBounds>("overlay_set_geometry", {
+      x,
+      y,
+      width,
+      height,
+      manualWidthResize,
+      expectedAnchorGen: expectedAnchorGen ?? null,
+    }),
+  overlaySetLookupExpanded: (
+    expanded: boolean,
+    restoreHeight?: number | null,
+    expectedAnchorGen?: number | null,
+  ) =>
+    invoke<OverlayBounds>("overlay_set_lookup_expanded", {
+      expanded,
+      restoreHeight: restoreHeight ?? null,
+      expectedAnchorGen: expectedAnchorGen ?? null,
+    }),
+  overlayListAnchorWindows: () =>
+    invoke<OverlayAnchorCandidate[]>("overlay_list_anchor_windows"),
+  overlayGetAnchorState: () =>
+    invoke<OverlayAnchorState>("overlay_get_anchor_state"),
+  overlaySetAnchor: (request: OverlayAnchorRequest | null) =>
+    invoke<OverlayAnchorState>("overlay_set_anchor", { request }),
+  overlayUpdateAnchorOptions: (patch: OverlayAnchorOptionsPatch) =>
+    invoke<OverlayAnchorState>("overlay_update_anchor_options", { patch }),
+  onOverlayAnchorState: (
+    handler: (state: OverlayAnchorState) => void,
+  ): Promise<UnlistenFn> =>
+    listen<OverlayAnchorState>("overlay:anchor-state", (e) => handler(e.payload)),
   onOverlayVisibility: (
     handler: (visible: boolean) => void,
   ): Promise<UnlistenFn> =>

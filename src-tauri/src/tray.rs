@@ -565,9 +565,13 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         }
         MENU_TOGGLE_OVERLAY => {
             if let Some(state) = app.try_state::<AppState>() {
-                if let Err(err) = state.overlay.toggle_visibility(app) {
-                    warn!(error = %err, "Tray toggle_overlay failed");
-                }
+                let overlay = state.overlay.clone();
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(err) = overlay.toggle_visibility(&app_handle) {
+                        warn!(error = %err, "Tray toggle_overlay failed");
+                    }
+                });
             }
         }
         MENU_TOGGLE_LOCK => {

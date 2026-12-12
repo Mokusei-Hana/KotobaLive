@@ -22,7 +22,10 @@ use crate::glossary::{
     GlossaryProfile, UpdateGlossaryProfileInput, UpsertGlossaryEntryInput,
 };
 use crate::nlp::{analyze_japanese, LiveSubtitleSnapshot, SubtitleClearEvent, SubtitleToken};
-use crate::overlay::{LogicalRect, OverlayBounds, OverlayRuntimeState, ShortcutSyncFailure};
+use crate::overlay::{
+    LogicalRect, OverlayAnchorCandidate, OverlayAnchorOptionsPatch, OverlayAnchorRequest,
+    OverlayAnchorState, OverlayBounds, OverlayRuntimeState, ShortcutSyncFailure,
+};
 use crate::storage::{
     AudioCacheStats, AudioClipData, ExportFormat, ExportSessionResult, SessionSummary,
     UtteranceRecord, UtteranceSearchHit,
@@ -856,14 +859,20 @@ pub async fn overlay_save_bounds(
     app: AppHandle,
     state: State<'_, AppState>,
     bounds: OverlayBounds,
+    manual_width_resize: Option<bool>,
+    expected_anchor_gen: Option<u64>,
 ) -> AppResult<OverlayBounds> {
     let overlay = state.overlay.clone();
-    tauri::async_runtime::spawn_blocking(move || overlay.save_bounds(&app, bounds))
-        .await
-        .map_err(|err| AppError::Internal(err.to_string()))?
+    let is_manual_width = manual_width_resize.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        overlay.save_bounds(&app, bounds, is_manual_width, expected_anchor_gen)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn overlay_set_geometry(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -871,9 +880,79 @@ pub async fn overlay_set_geometry(
     y: i32,
     width: f64,
     height: f64,
+    manual_width_resize: Option<bool>,
+    expected_anchor_gen: Option<u64>,
 ) -> AppResult<OverlayBounds> {
     let overlay = state.overlay.clone();
-    tauri::async_runtime::spawn_blocking(move || overlay.set_geometry(&app, x, y, width, height))
+    let is_manual_width = manual_width_resize.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        overlay.set_geometry(
+            &app,
+            x,
+            y,
+            width,
+            height,
+            is_manual_width,
+            expected_anchor_gen,
+        )
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn overlay_set_lookup_expanded(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expanded: bool,
+    restore_height: Option<f64>,
+    expected_anchor_gen: Option<u64>,
+) -> AppResult<OverlayBounds> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        overlay.set_lookup_expanded(&app, expanded, restore_height, expected_anchor_gen)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn overlay_list_anchor_windows(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<OverlayAnchorCandidate>> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.list_anchor_windows())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))
+}
+
+#[tauri::command]
+pub async fn overlay_get_anchor_state(
+    state: State<'_, AppState>,
+) -> AppResult<OverlayAnchorState> {
+    Ok(state.overlay.get_anchor_state())
+}
+
+#[tauri::command]
+pub async fn overlay_set_anchor(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: Option<OverlayAnchorRequest>,
+) -> AppResult<OverlayAnchorState> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.set_anchor(&app, request))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn overlay_update_anchor_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: OverlayAnchorOptionsPatch,
+) -> AppResult<OverlayAnchorState> {
+    let overlay = state.overlay.clone();
+    tauri::async_runtime::spawn_blocking(move || overlay.update_anchor_options(&app, patch))
         .await
         .map_err(|err| AppError::Internal(err.to_string()))?
 }

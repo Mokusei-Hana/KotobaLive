@@ -279,14 +279,22 @@ pub fn handle_global_shortcut_event(app: &AppHandle, shortcut: &Shortcut, event:
 
     match action {
         ShortcutAction::ToggleOverlay => {
-            if let Err(err) = state.overlay.toggle_visibility(app) {
-                warn!(error = %err, "Global shortcut toggle_overlay failed");
-            }
+            let overlay = state.overlay.clone();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(err) = overlay.toggle_visibility(&app_handle) {
+                    warn!(error = %err, "Global shortcut toggle_overlay failed");
+                }
+            });
         }
         ShortcutAction::ToggleClickThroughLock => {
-            if let Err(err) = state.overlay.toggle_locked(app) {
-                warn!(error = %err, "Global shortcut toggle_click_through_lock failed");
-            }
+            let overlay = state.overlay.clone();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(err) = overlay.toggle_locked(&app_handle) {
+                    warn!(error = %err, "Global shortcut toggle_click_through_lock failed");
+                }
+            });
         }
         ShortcutAction::ToggleCapture => {
             let _ = app.emit("shortcut:toggle-capture", ());

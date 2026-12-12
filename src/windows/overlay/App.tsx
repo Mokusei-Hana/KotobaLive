@@ -20,6 +20,7 @@ import { RubyText, type RubyToken, useThemeSync } from "@/design-system";
 import {
   type AppConfig,
   type LogicalRect,
+  type OverlayAnchorState,
   type OverlayBounds,
   type OverlaySettings,
   type OverlaySettingsPatch,
@@ -170,6 +171,15 @@ export function OverlayApp({
   const [canvasMode, setCanvasMode] = useState<OverlayCanvasMode>("normal");
   const [popoverCanvasReady, setPopoverCanvasReady] = useState(true);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
+  const [anchorState, setAnchorState] = useState<OverlayAnchorState | null>(
+    null,
+  );
+  const anchorStateRef = useRef<OverlayAnchorState | null>(null);
+  anchorStateRef.current = anchorState;
+  const lastAnchorRevRef = useRef(-1);
+  const lookupOpenedAnchorGenRef = useRef<number | null>(null);
+  const lookupOpenedWhileAnchoredRef = useRef(false);
+  const lockEventSeqRef = useRef(0);
 
   const subtitleCardRef = useRef<HTMLDivElement | null>(null);
   const mainPillRef = useRef<HTMLDivElement | null>(null);
@@ -275,20 +285,46 @@ export function OverlayApp({
       .catch(() => {})
       .then(async () => {
         const savedBase = prePopoverBoundsRef.current;
+        const wasAnchoredOnOpen = lookupOpenedWhileAnchoredRef.current;
+        const openAnchorGen = lookupOpenedAnchorGenRef.current;
+        lookupOpenedWhileAnchoredRef.current = false;
+        lookupOpenedAnchorGenRef.current = null;
         if (!savedBase) {
           canvasExpandedRef.current = false;
+          if (openAnchorGen !== null) {
+            void ipc
+              .overlaySetLookupExpanded(false, null, openAnchorGen)
+              .catch(() => {});
+          }
           return;
         }
         try {
-          const restored = await ipc.overlaySetGeometry(
-            savedBase.x,
-            savedBase.y,
-            savedBase.width,
-            savedBase.height,
-          );
-          boundsCacheRef.current = restored;
+          if (wasAnchoredOnOpen || anchorStateRef.current?.active) {
+            // If anchored (or unbound mid-lookup), delegate collapse to backend with the exact
+            // opening generation so stale closes never alter a newly bound or unbound overlay.
+            const restored = await ipc.overlaySetLookupExpanded(
+              false,
+              savedBase.height,
+              openAnchorGen,
+            );
+            boundsCacheRef.current = restored;
+          } else {
+            if (openAnchorGen !== null) {
+              await ipc
+                .overlaySetLookupExpanded(false, null, openAnchorGen)
+                .catch(() => {});
+            }
+            const restored = await ipc.overlaySetGeometry(
+              savedBase.x,
+              savedBase.y,
+              savedBase.width,
+              savedBase.height,
+              openAnchorGen,
+            );
+            boundsCacheRef.current = restored;
+          }
         } catch {
-          // Ignore transient restore IPC failure; next expand reads authoritative state.
+          // Ignore transient/stale restore IPC failure; next expand reads authoritative state.
         } finally {
           prePopoverBoundsRef.current = null;
           canvasExpandedRef.current = false;
@@ -340,7 +376,10 @@ export function OverlayApp({
         const cardHeight = cardDom?.height ?? 110;
         const existingTopSpace = Math.max(0, (cardDom?.top ?? 40) - 10);
 
-        let baseBounds = boundsCacheRef.current;
+        // Atomically sample bounds + anchor mode + generation under one backend lock.
+        let baseBounds: OverlayBounds;
+        let openedAnchored: boolean;
+        let expandAnchorGen: number;
         try {
           const state = await ipc.overlayGetState();
           if (
@@ -351,20 +390,16 @@ export function OverlayApp({
           }
           baseBounds = state.bounds;
           boundsCacheRef.current = state.bounds;
+          openedAnchored = Boolean(state.anchor_active);
+          expandAnchorGen = state.anchor_generation ?? 0;
         } catch {
           if (
-            !baseBounds ||
-            canvasOpSeqRef.current !== seq ||
-            activeLookupRef.current === null
+            canvasOpSeqRef.current === seq &&
+            activeLookupRef.current !== null
           ) {
-            if (
-              canvasOpSeqRef.current === seq &&
-              activeLookupRef.current !== null
-            ) {
-              setPopoverCanvasReady(true);
-            }
-            return;
+            setPopoverCanvasReady(true);
           }
+          return;
         }
 
         const targetHeight = Math.min(
@@ -376,6 +411,35 @@ export function OverlayApp({
         );
         const extraHeight = Math.max(0, targetHeight - baseBounds.height);
 
+        // Notify backend in BOTH free and anchored modes so `pre_lookup_bounds` is preserved
+        // against mid-lookup anchor binds, hides, and delayed native resize/DPI echoes.
+        lookupOpenedWhileAnchoredRef.current = openedAnchored;
+        lookupOpenedAnchorGenRef.current = expandAnchorGen;
+        try {
+          await ipc.overlaySetLookupExpanded(true, null, expandAnchorGen);
+        } catch {
+          lookupOpenedWhileAnchoredRef.current = false;
+          lookupOpenedAnchorGenRef.current = null;
+          if (
+            canvasOpSeqRef.current === seq &&
+            activeLookupRef.current !== null
+          ) {
+            setPopoverCanvasReady(true);
+          }
+          return;
+        }
+        if (
+          canvasOpSeqRef.current !== seq ||
+          activeLookupRef.current === null
+        ) {
+          lookupOpenedWhileAnchoredRef.current = false;
+          lookupOpenedAnchorGenRef.current = null;
+          await ipc
+            .overlaySetLookupExpanded(false, null, expandAnchorGen)
+            .catch(() => {});
+          return;
+        }
+
         // Prefer expanding upward so the subtitle card stays visually anchored in place.
         const desiredTopY =
           baseBounds.y - Math.round(extraHeight * baseBounds.scale_factor);
@@ -386,9 +450,15 @@ export function OverlayApp({
             desiredTopY,
             baseBounds.width,
             targetHeight,
+            expandAnchorGen,
           );
         } catch {
-          // Expansion failed; do not store stale prePopoverBoundsRef so future lookups can retry.
+          lookupOpenedWhileAnchoredRef.current = false;
+          lookupOpenedAnchorGenRef.current = null;
+          await ipc
+            .overlaySetLookupExpanded(false, null, expandAnchorGen)
+            .catch(() => {});
+          // Expansion failed or anchor generation changed; do not store stale prePopoverBoundsRef.
           prePopoverBoundsRef.current = null;
           canvasExpandedRef.current = false;
           if (
@@ -426,6 +496,7 @@ export function OverlayApp({
               baseBounds.y,
               baseBounds.width,
               targetHeight,
+              expandAnchorGen,
             );
             if (
               canvasOpSeqRef.current !== seq ||
@@ -488,7 +559,7 @@ export function OverlayApp({
 
     void (async () => {
       try {
-        const [uHover, uLock, uVis] = await Promise.all([
+        const [uHover, uLock, uVis, uAnchor] = await Promise.all([
           ipc.onOverlayHoverState((ev) => {
             if (disposed) return;
             hoverEventSeqRef.current += 1;
@@ -500,6 +571,7 @@ export function OverlayApp({
           ipc.onOverlayLockState((ev) => {
             if (disposed) return;
             hoverEventSeqRef.current += 1;
+            lockEventSeqRef.current += 1;
             setLocked(ev.locked);
             if (ev.locked) {
               activeResizeCleanupRef.current?.(false);
@@ -521,6 +593,7 @@ export function OverlayApp({
               closeLookup();
             } else {
               const seqBeforeShow = hoverEventSeqRef.current;
+              const lockSeqBeforeShow = lockEventSeqRef.current;
               setToolbarDismissedForHover(false);
               void refreshSubtitlesRef.current();
               void ipc
@@ -528,12 +601,37 @@ export function OverlayApp({
                 .then((st) => {
                   if (disposed) return;
                   boundsCacheRef.current = st.bounds;
-                  setLocked(st.locked);
+                  if (lockEventSeqRef.current === lockSeqBeforeShow) {
+                    setLocked(st.locked);
+                  }
                   if (hoverEventSeqRef.current === seqBeforeShow) {
                     setHovered(st.hovered);
                   }
                 })
                 .catch(() => {});
+            }
+          }),
+          ipc.onOverlayAnchorState((nextAnchor) => {
+            if (disposed) return;
+            if (nextAnchor.state_rev < lastAnchorRevRef.current) {
+              return;
+            }
+            lastAnchorRevRef.current = nextAnchor.state_rev;
+            const prevGen = anchorStateRef.current?.generation;
+            anchorStateRef.current = nextAnchor;
+            setAnchorState(nextAnchor);
+            if (
+              nextAnchor.auto_hidden ||
+              (prevGen !== undefined && prevGen !== nextAnchor.generation)
+            ) {
+              activeResizeCleanupRef.current?.(false);
+              if (
+                activeLookupRef.current !== null ||
+                canvasExpandedRef.current ||
+                prePopoverBoundsRef.current !== null
+              ) {
+                closeLookup();
+              }
             }
           }),
         ]);
@@ -542,19 +640,29 @@ export function OverlayApp({
           uHover();
           uLock();
           uVis();
+          uAnchor();
           return;
         }
-        unlisteners.push(uHover, uLock, uVis);
+        unlisteners.push(uHover, uLock, uVis, uAnchor);
 
         const seqBeforeInit = hoverEventSeqRef.current;
-        const [cfg, state] = await Promise.all([
+        const lockSeqBeforeInit = lockEventSeqRef.current;
+        const [cfg, state, initAnchor] = await Promise.all([
           ipc.configGet(),
           ipc.overlayGetState(),
+          ipc.overlayGetAnchorState().catch(() => null),
         ]);
         if (disposed) return;
         applyConfirmedConfig(cfg, false);
-        setLocked(state.locked);
+        if (lockEventSeqRef.current === lockSeqBeforeInit) {
+          setLocked(state.locked);
+        }
         boundsCacheRef.current = state.bounds;
+        if (initAnchor && initAnchor.state_rev >= lastAnchorRevRef.current) {
+          lastAnchorRevRef.current = initAnchor.state_rev;
+          anchorStateRef.current = initAnchor;
+          setAnchorState(initAnchor);
+        }
         if (hoverEventSeqRef.current === seqBeforeInit) {
           setHovered(state.hovered);
         }
@@ -761,11 +869,18 @@ export function OverlayApp({
     const cardHeight = subtitleCardRef.current.getBoundingClientRect().height;
     if (cardHeight <= 0) return;
 
+    const controlBarHeight =
+      mainPillRef.current?.parentElement?.getBoundingClientRect().height ?? 0;
+    const toolbarReserve = Math.max(
+      TOOLBAR_RESERVE_LOGICAL,
+      Math.ceil(controlBarHeight) + 4,
+    );
+
     const neededHeight = Math.min(
       MAX_HEIGHT_LOGICAL,
       Math.max(
         MIN_HEIGHT_LOGICAL,
-        Math.ceil(cardHeight + TOOLBAR_RESERVE_LOGICAL + CANVAS_PADDING_LOGICAL),
+        Math.ceil(cardHeight + toolbarReserve + CANVAS_PADDING_LOGICAL),
       ),
     );
     const currentHeight = window.innerHeight;
@@ -792,7 +907,13 @@ export function OverlayApp({
         if (Math.abs(deltaLogical) < 12) return;
         const nextY = b.y - Math.round(deltaLogical * b.scale_factor);
         return ipc
-          .overlaySetGeometry(b.x, nextY, b.width, neededHeight)
+          .overlaySetGeometry(
+            b.x,
+            nextY,
+            b.width,
+            neededHeight,
+            state.anchor_generation ?? null,
+          )
           .then((updated) => {
             if (canvasOpSeqRef.current === seq) {
               boundsCacheRef.current = updated;
@@ -819,7 +940,12 @@ export function OverlayApp({
     });
 
     if (subtitleCardRef.current) observer.observe(subtitleCardRef.current);
-    if (mainPillRef.current) observer.observe(mainPillRef.current);
+    if (mainPillRef.current) {
+      observer.observe(mainPillRef.current);
+      if (mainPillRef.current.parentElement) {
+        observer.observe(mainPillRef.current.parentElement);
+      }
+    }
     if (contextPillRef.current) observer.observe(contextPillRef.current);
 
     const handleResize = () => {
@@ -939,11 +1065,20 @@ export function OverlayApp({
       const target = event.currentTarget;
       const pointerId = event.pointerId;
       const startScreenX = event.screenX;
-      target.setPointerCapture(pointerId);
+      try {
+        target.setPointerCapture(pointerId);
+      } catch {
+        // Ignore capture errors for synthetic or non-active pointers.
+      }
       resizingRef.current = true;
 
-      let startBounds: OverlayBounds | null = boundsCacheRef.current;
-      let latestBounds: OverlayBounds | null = startBounds;
+      // Always seed resize from authoritative backend state so prior native drags or anchor
+      // following never cause a stale-cache jump on the first pointermove frame.
+      let startBounds: OverlayBounds | null = null;
+      let latestBounds: OverlayBounds | null = null;
+      let latestScreenX: number | null = null;
+      let widthDragged = false;
+      let resizeStartAnchorGen: number | null = null;
       let pendingTarget: { x: number; y: number; width: number; height: number } | null = null;
       let geometryInFlight: Promise<void> | null = null;
       let ended = false;
@@ -954,7 +1089,7 @@ export function OverlayApp({
           return geometryInFlight;
         }
         geometryInFlight = (async () => {
-          while (pendingTarget !== null) {
+          while (pendingTarget !== null && resizeStartAnchorGen !== null) {
             const next = pendingTarget;
             pendingTarget = null;
             try {
@@ -963,11 +1098,13 @@ export function OverlayApp({
                 next.y,
                 next.width,
                 next.height,
+                resizeStartAnchorGen,
+                true,
               );
               latestBounds = applied;
               boundsCacheRef.current = applied;
             } catch {
-              // Ignore transient resize IPC error; next pointer delta or save recovers.
+              // Ignore transient or stale-generation resize IPC error.
             }
           }
         })().finally(() => {
@@ -976,21 +1113,10 @@ export function OverlayApp({
         return geometryInFlight;
       };
 
-      void ipc
-        .overlayGetState()
-        .then((st) => {
-          if (!ended) {
-            startBounds = st.bounds;
-            latestBounds = st.bounds;
-            boundsCacheRef.current = st.bounds;
-          }
-        })
-        .catch(() => {});
-
-      const onMove = (moveEvent: PointerEvent) => {
-        if (ended || !startBounds) return;
+      const scheduleTargetFromScreenX = (screenX: number) => {
+        if (ended || !startBounds || resizeStartAnchorGen === null) return;
         const base = startBounds;
-        const deltaLogical = moveEvent.screenX - startScreenX;
+        const deltaLogical = screenX - startScreenX;
 
         const nextWidth = Math.round(
           Math.max(
@@ -1009,6 +1135,9 @@ export function OverlayApp({
             ? base.x
             : base.x + Math.round((base.width - nextWidth) * base.scale_factor);
 
+        if (Math.abs(nextWidth - base.width) >= 1) {
+          widthDragged = true;
+        }
         pendingTarget = {
           x: nextX,
           y: base.y,
@@ -1022,6 +1151,27 @@ export function OverlayApp({
             void pumpGeometry();
           });
         }
+      };
+
+      void ipc
+        .overlayGetState()
+        .then((st) => {
+          if (!ended) {
+            startBounds = st.bounds;
+            latestBounds = st.bounds;
+            boundsCacheRef.current = st.bounds;
+            resizeStartAnchorGen = st.anchor_generation ?? 0;
+            if (latestScreenX !== null) {
+              scheduleTargetFromScreenX(latestScreenX);
+            }
+          }
+        })
+        .catch(() => {});
+
+      const onMove = (moveEvent: PointerEvent) => {
+        if (ended) return;
+        latestScreenX = moveEvent.screenX;
+        scheduleTargetFromScreenX(moveEvent.screenX);
       };
 
       const finish = (shouldSave: boolean) => {
@@ -1047,14 +1197,20 @@ export function OverlayApp({
           // Ignore release errors when window loses focus.
         }
 
-        if (shouldSave) {
+        if (shouldSave && resizeStartAnchorGen !== null) {
           // Flush any pending final pointer target and wait for in-flight geometry before persisting.
           void pumpGeometry()
             .then(() => {
-              if (!latestBounds) return;
-              return ipc.overlaySaveBounds(latestBounds).then((saved) => {
-                boundsCacheRef.current = saved;
-              });
+              if (!latestBounds || resizeStartAnchorGen === null) return;
+              return ipc
+                .overlaySaveBounds(
+                  latestBounds,
+                  widthDragged,
+                  resizeStartAnchorGen,
+                )
+                .then((saved) => {
+                  boundsCacheRef.current = saved;
+                });
             })
             .catch(() => {})
             .finally(() => {
@@ -1246,6 +1402,14 @@ export function OverlayApp({
         onHideOverlay={() => {
           if (isTauri) {
             void ipc.overlayToggleVisibility(false).catch(() => {});
+          }
+        }}
+        anchorState={anchorState}
+        onUnbindAnchor={() => {
+          if (isTauri) {
+            void ipc.overlaySetAnchor(null).catch(() => {
+              showTransientLockNotice("取消吸附失败，请重试");
+            });
           }
         }}
       />

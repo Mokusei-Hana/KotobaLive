@@ -593,7 +593,11 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     if let Some(state) = window.try_state::<AppState>() {
-                        let _ = state.overlay.set_visibility(window.app_handle(), false);
+                        let overlay = state.overlay.clone();
+                        let app_handle = window.app_handle().clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = overlay.set_visibility(&app_handle, false);
+                        });
                     }
                 }
                 _ => {}
@@ -629,6 +633,11 @@ pub fn run() {
             commands::overlay_get_state,
             commands::overlay_save_bounds,
             commands::overlay_set_geometry,
+            commands::overlay_set_lookup_expanded,
+            commands::overlay_list_anchor_windows,
+            commands::overlay_get_anchor_state,
+            commands::overlay_set_anchor,
+            commands::overlay_update_anchor_options,
             commands::audio_get_capabilities,
             commands::audio_list_devices,
             commands::audio_list_input_devices,

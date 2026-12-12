@@ -35,6 +35,7 @@ import {
   parseProcessOptionKey,
 } from "../layout";
 import { LiveControlDock } from "./LiveControlDock";
+import { OverlayAnchorPopover } from "./OverlayAnchorPopover";
 import {
   type ActiveWorkbenchTokenSelection,
   VirtualizedSubtitleList,
@@ -485,6 +486,12 @@ export function LiveSessionView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <OverlayAnchorPopover
+            audioTargetHwnd={previewTarget.hwnd}
+            audioTargetPid={previewTarget.pid}
+            audioTargetName={previewTarget.name}
+          />
+
           {hasPreviewTarget && (
             <button
               type="button"

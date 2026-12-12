@@ -4,11 +4,13 @@ import {
   EyeOff,
   GripHorizontal,
   Lock,
+  Magnet,
   Pause,
   Play,
   X,
 } from "lucide-react";
 import type {
+  OverlayAnchorState,
   OverlaySettings,
   ShortcutSettings,
   SubtitleDisplayMode,
@@ -41,6 +43,8 @@ export interface OverlayControlBarProps {
   onLockClickThrough: () => void;
   onDismissToolbar: () => void;
   onHideOverlay: () => void;
+  anchorState?: OverlayAnchorState | null;
+  onUnbindAnchor?: () => void;
 }
 
 const MODE_OPTIONS: readonly {
@@ -73,6 +77,8 @@ export function OverlayControlBar({
   onLockClickThrough,
   onDismissToolbar,
   onHideOverlay,
+  anchorState = null,
+  onUnbindAnchor,
 }: OverlayControlBarProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -92,7 +98,7 @@ export function OverlayControlBar({
     <div
       ref={containerRef}
       aria-hidden={!visible}
-      className={`pointer-events-none flex w-full items-center justify-between gap-2 pb-2 transition-[opacity,transform] duration-[140ms] ease-[var(--ease-out)] ${
+      className={`pointer-events-none flex w-full flex-wrap-reverse items-center justify-between gap-x-2 gap-y-1.5 pb-2 transition-[opacity,transform] duration-[140ms] ease-[var(--ease-out)] ${
         visible
           ? "translate-y-0 opacity-100"
           : "translate-y-1 opacity-0"
@@ -101,13 +107,17 @@ export function OverlayControlBar({
       {/* Main minimal floating control pill */}
       <div
         ref={mainPillRef}
-        className={`inline-flex h-[30px] items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 text-[11.5px] text-[var(--text-primary)] shadow-[var(--shadow-dock)] ${
+        className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 text-[11.5px] text-[var(--text-primary)] shadow-[var(--shadow-dock)] ${
           visible ? "pointer-events-auto" : "pointer-events-none"
         }`}
       >
         <button
           type="button"
-          title="按住拖动字幕位置"
+          title={
+            anchorState?.active
+              ? "按住拖动可微调相对吸附偏移（仍保持跟随目标窗口）"
+              : "按住拖动字幕位置"
+          }
           aria-label="拖动字幕位置"
           onMouseDown={(event) => {
             if (event.button === 0) {
@@ -223,15 +233,40 @@ export function OverlayControlBar({
         </button>
       </div>
 
-      {/* Right-aligned restrained context pill: standby note (or selected word chip only when external hook overrides popover) */}
+      {/* Right-aligned restrained context pills: active anchor badge + status/action pill */}
       <div
         ref={contextPillRef}
-        className={`flex items-center gap-1.5 ${
+        className={`flex max-w-full min-w-0 items-center gap-1.5 ${
           visible ? "pointer-events-auto" : "pointer-events-none"
         }`}
       >
+        {anchorState?.active && (
+          <div className="inline-flex h-[26px] max-w-[220px] min-w-0 items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
+            <Magnet
+              className="h-3 w-3 shrink-0 text-[var(--accent-text)]"
+              strokeWidth={1.6}
+            />
+            <span className="truncate">
+              已吸附 ·{" "}
+              {anchorState.is_pip
+                ? "画中画"
+                : anchorState.title || anchorState.process_name || "目标窗"}
+            </span>
+            {onUnbindAnchor && (
+              <button
+                type="button"
+                aria-label="取消窗口吸附"
+                title="取消窗口吸附（恢复自由位置）"
+                onClick={onUnbindAnchor}
+                className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-2.5 w-2.5" strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
+        )}
         {selectedToken ? (
-          <div className="inline-flex h-[28px] max-w-[260px] items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
+          <div className="inline-flex h-[28px] max-w-[260px] min-w-0 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11px] text-[var(--text-primary)] shadow-[var(--shadow-dock)]">
             <span className="truncate font-medium text-[var(--accent-text)]">
               {selectedToken.token.lemma || selectedToken.token.surface}
             </span>
@@ -259,11 +294,11 @@ export function OverlayControlBar({
             type="button"
             onClick={onOpenTranslationSettings}
             title="打开主窗口设置翻译 API 密钥"
-            className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--status-warn)_45%,transparent)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] font-medium text-[var(--status-warn)] shadow-[var(--shadow-dock)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)]"
+            className="inline-flex h-[26px] max-w-[168px] min-w-0 cursor-pointer items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--status-warn)_45%,transparent)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] font-medium text-[var(--status-warn)] shadow-[var(--shadow-dock)] transition-colors duration-[130ms] hover:bg-[var(--bg-subtle)]"
           >
-            <span>未填翻译密钥 · 去设置</span>
+            <span className="truncate">未填翻译密钥 · 去设置</span>
           </button>
-        ) : isStandby ? (
+        ) : !anchorState?.active && isStandby ? (
           <span className="inline-flex h-[26px] items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[10.5px] text-[var(--text-secondary)] shadow-[var(--shadow-dock)]">
             预览效果 · 点击词语可查词
           </span>
