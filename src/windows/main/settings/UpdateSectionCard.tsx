@@ -194,7 +194,9 @@ export function UpdateSectionCard({
         );
       }
     } catch (err) {
-      onNotice(null, `切换更新通道失败：${(err as Error).message}`);
+      const switched = useUpdateStore.getState().status.settings.channel === nextChannel;
+      const reason = switched ? "已切换更新通道，但检查更新失败" : "切换更新通道失败";
+      onNotice(null, `${reason}：${(err as Error).message}`);
     }
   };
 
