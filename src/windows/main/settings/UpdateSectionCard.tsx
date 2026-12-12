@@ -64,6 +64,8 @@ function getPhaseBadge(
   switch (phase) {
     case "checking":
       return { label: "正在检查…", tone: "accent" };
+    case "feed_unavailable":
+      return { label: "暂无更新清单", tone: "neutral" };
     case "current":
       return { label: "已是最新", tone: "live" };
     case "available":
@@ -180,6 +182,8 @@ export function UpdateSectionCard({
         onNotice(
           `已切换至 ${nextChannel === "beta" ? "测试版 (Beta)" : "正式版 (Stable)"}，发现版本 v${next.target ?? ""}`,
         );
+      } else if (next.phase === "feed_unavailable") {
+        onNotice(`已切换更新通道。${next.message}`);
       } else if (next.phase === "current") {
         onNotice(
           `已切换至 ${nextChannel === "beta" ? "测试版 (Beta)" : "正式版 (Stable)"}，当前已是最新`,
@@ -215,7 +219,9 @@ export function UpdateSectionCard({
   const handleCheck = async () => {
     try {
       const next = await check();
-      if (next.phase === "current") {
+      if (next.phase === "feed_unavailable") {
+        onNotice(next.message);
+      } else if (next.phase === "current") {
         onNotice(`当前已是最新版本（v${next.current}）`);
       } else if (next.phase === "available") {
         onNotice(
@@ -441,6 +447,12 @@ export function UpdateSectionCard({
               是否有可用更新…
             </span>
           </div>
+        )}
+
+        {status.phase === "feed_unavailable" && (
+          <p role="status" className="text-xs text-[var(--text-secondary)]">
+            {status.message}
+          </p>
         )}
 
         {/* Phase: Current */}

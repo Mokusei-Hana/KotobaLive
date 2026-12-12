@@ -231,6 +231,7 @@ enum Phase {
     #[default]
     Idle,
     Checking,
+    FeedUnavailable,
     Available,
     Current,
     Downloading,
@@ -323,6 +324,22 @@ fn diff(base: &Path, data: &Path, portable: bool, feed: &Feed) -> Vec<Asset> {
         .cloned()
         .collect()
 }
+async fn read_feed(response: reqwest::Response) -> AppResult<Option<Envelope>> {
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let mut response = response
+        .error_for_status()
+        .map_err(|e| error(e.without_url()))?;
+    let mut buf = Vec::new();
+    while let Some(bytes) = response.chunk().await.map_err(|e| error(e.without_url()))? {
+        if buf.len() + bytes.len() > 1024 * 1024 {
+            return Err(error("清单过大"));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(Some(serde_json::from_slice(&buf)?))
+}
 async fn check(app: &AppHandle, network: &Network) -> AppResult<()> {
     let mut settings = update_status(app.clone()).settings;
     let channel = settings.channel;
@@ -337,21 +354,25 @@ async fn check(app: &AppHandle, network: &Network) -> AppResult<()> {
         "releases/download/updates-{}/feed.json",
         channel.name()
     ))?;
-    let mut response = client
+    let response = client
         .get(url)
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .and_then(|r| r.error_for_status())
         .map_err(|e| error(e.without_url()))?;
-    let mut buf = Vec::new();
-    while let Some(bytes) = response.chunk().await.map_err(|e| error(e.without_url()))? {
-        if buf.len() + bytes.len() > 1024 * 1024 {
-            return Err(error("清单过大"));
-        }
-        buf.extend_from_slice(&bytes);
-    }
-    let source: Envelope = serde_json::from_slice(&buf)?;
+    let Some(source) = read_feed(response).await? else {
+        change(app, |s| {
+            s.phase = Phase::FeedUnavailable;
+            let name = match channel {
+                Channel::Stable => "正式版",
+                Channel::Beta => "测试版",
+            };
+            s.message = format!(
+                "暂未找到{name}的签名更新清单，当前仍使用 v{CURRENT}。请稍后重新检查或更换下载源。"
+            );
+        });
+        return Ok(());
+    };
     let feed = source.verify(channel)?;
     let high = &mut settings.sequence[channel as usize];
     if feed.sequence < *high {
@@ -702,6 +723,9 @@ pub async fn manual(app: AppHandle) -> AppResult<String> {
     }
     update_check(app.clone()).await?;
     let status = update_status(app.clone());
+    if matches!(status.phase, Phase::FeedUnavailable) {
+        return Ok(status.message);
+    }
     if !status
         .changes
         .iter()
@@ -738,6 +762,20 @@ fn app_file(name: &str) -> bool {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn only_missing_feed_is_unavailable() {
+        let response = |status: u16| {
+            tauri::http::Response::builder()
+                .status(status)
+                .body("invalid")
+                .unwrap()
+                .into()
+        };
+        assert!(matches!(read_feed(response(404)).await, Ok(None)));
+        assert!(read_feed(response(503)).await.is_err());
+        assert!(read_feed(response(200)).await.is_err());
+    }
 
     #[test]
     fn full_fallback_only_stages_selected_files() -> AppResult<()> {

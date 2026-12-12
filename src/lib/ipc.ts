@@ -897,6 +897,7 @@ export type UpdateChannel = "stable" | "beta";
 export type UpdatePhase =
   | "idle"
   | "checking"
+  | "feed_unavailable"
   | "current"
   | "available"
   | "downloading"

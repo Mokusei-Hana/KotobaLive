@@ -24,7 +24,7 @@
 
 ```ts
 type Channel = "stable" | "beta"
-type Phase = "idle" | "checking" | "current" | "available" | "downloading"
+type Phase = "idle" | "checking" | "feed_unavailable" | "current" | "available" | "downloading"
   | "ready" | "deferred" | "restarting" | "applied" | "rolled_back" | "failed"
 type Asset = {
   kind: "app" | "resource" | "model" | "cuda"
@@ -53,7 +53,8 @@ type UpdateStatus = {
 ```
 
 - idle 表示未检查，configured 为 false 时该构建没有发布公钥，禁用在线更新。默认 Stable，自动检查开启。有公钥时启动 20 秒后及之后每 24 小时检查一次。自动路径只暂存主包及随附资源，不主动重启、不自动下载模型或 CUDA、不自动降级。
-- checking 后进入 current、available 或 failed。current 表示没有可应用变更。available 的 changes 包含可选项，未安装的可选组件也可能在内。target 是通道公布的版本，比较时使用 SemVer。
+- checking 后进入 current、available、feed_unavailable 或 failed。current 表示没有可应用变更。available 的 changes 包含可选项，未安装的可选组件也可能在内。target 是通道公布的版本，比较时使用 SemVer。
+- 通道清单返回 404 时进入 feed_unavailable，保留所选通道和当前安装版本，展示 message 并允许重试。清单可能尚未发布或镜像尚未同步。只有获取并验证签名清单后才能升级或回退。
 - downloading 的 fallback 表示正在使用或已使用完整包。ready、deferred 时 changes 为所选文件。仅文档与许可证允许直接进入 applied。其他情况只有用户选择重启才进入 restarting。字幕正在启动或运行时禁止更新重启，保留待处理任务，不能代替用户停止字幕。
 - 新程序初始化成功后为 applied。替换或启动失败后旧程序报告 rolled_back，message 提供原因。检查或下载 failed 可重试，失效计划可 discard 后重查。
 
