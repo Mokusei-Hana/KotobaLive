@@ -52,5 +52,6 @@ if (process.argv[2] === "sign") {
   const log = `releases/${version}.md`;
   const notes = existsSync(log) ? read(log) : env.RELEASE_NOTES || "KotobaLive " + version;
   const sequence = Number(env.GITHUB_RUN_NUMBER || 1);
-  writeFileSync(join(dir, "feed-payload.json"), JSON.stringify({channel, version, sequence, notes, files, full}));
+  const delta_tag = `delta-v${version}`;
+  writeFileSync(join(dir, "feed-payload.json"), JSON.stringify({channel, version, sequence, notes, delta_tag, files, full}));
 }

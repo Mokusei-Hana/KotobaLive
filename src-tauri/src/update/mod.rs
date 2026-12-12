@@ -96,6 +96,7 @@ struct Feed {
     sequence: u64,
     version: String,
     notes: String,
+    delta_tag: Option<String>,
     files: Vec<Asset>,
     full: Asset,
 }
@@ -146,6 +147,10 @@ impl Envelope {
         let v = version(&feed.version)?;
         if feed.channel != channel
             || !safe(&feed.version)
+            || feed
+                .delta_tag
+                .as_ref()
+                .is_some_and(|tag| *tag != format!("delta-v{}", feed.version))
             || match channel {
                 Channel::Stable => !v.pre.is_empty(),
                 Channel::Beta => !v.pre.as_str().starts_with("beta."),
@@ -180,6 +185,16 @@ impl Envelope {
             return Err(error("缺少主程序"));
         }
         Ok(feed)
+    }
+}
+impl Feed {
+    fn download_path(&self, file: &Asset) -> String {
+        let tag = match file.kind {
+            Kind::App | Kind::Resource if file.asset.starts_with("delta-") => &self.delta_tag,
+            _ => &file.tag,
+        };
+        let tag = tag.clone().unwrap_or_else(|| format!("v{}", self.version));
+        format!("releases/download/{tag}/{}", file.asset)
     }
 }
 impl Asset {
@@ -419,13 +434,7 @@ async fn fetch(app: &AppHandle, network: &Network, feed: &Feed, file: &Asset) ->
         }
         fs::remove_file(&blob)?
     }
-    let (client, url) = network.resolve(&format!(
-        "releases/download/{}/{}",
-        file.tag
-            .clone()
-            .unwrap_or_else(|| format!("v{}", feed.version)),
-        file.asset
-    ))?;
+    let (client, url) = network.resolve(&feed.download_path(file))?;
     let manager = ModelManager::with_client(cache(&base), client)?;
     let handle = app.clone();
     change(app, |s| {
@@ -792,18 +801,33 @@ mod tests {
             version: "2.0.0".into(),
             sha256: format!("{:x}", Sha256::digest(content)),
         };
-        let feed = Feed {
+        let mut feed = Feed {
             channel: Channel::Stable,
             sequence: 1,
             version: "2.0.0".into(),
+            delta_tag: None,
             notes: String::new(),
             files: vec![app.clone()],
             full: Asset {
                 name: "full".into(),
+                asset: "KotobaLive_2.0.0_x64-portable.zip".into(),
                 sha256: "1".repeat(64),
                 ..app.clone()
             },
         };
+        assert_eq!(
+            feed.download_path(&app),
+            "releases/download/v2.0.0/delta-kotobalive.exe"
+        );
+        feed.delta_tag = Some("delta-v2.0.0".into());
+        assert_eq!(
+            feed.download_path(&app),
+            "releases/download/delta-v2.0.0/delta-kotobalive.exe"
+        );
+        assert_eq!(
+            feed.download_path(&feed.full),
+            "releases/download/v2.0.0/KotobaLive_2.0.0_x64-portable.zip"
+        );
         let mut zip = zip::ZipWriter::new(fs::File::create(feed.full.blob(base))?);
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("KotobaLive_2.0.0_x64-portable/KotobaLive.exe", options)

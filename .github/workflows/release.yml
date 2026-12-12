@@ -396,14 +396,23 @@ jobs:
           set -euo pipefail
           sha256sum --check SHA256SUMS.txt
           assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "KotobaLive_${RELEASE_VERSION}_x64-portable.zip" "$CUDA_ASSET" SHA256SUMS.txt)
-          assets+=(delta-* feed.json)
+          delta_tag="delta-$RELEASE_TAG"
           flags=(--latest)
           if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             # Retry only the channel pointer, never mix a rebuild with published binaries.
-            gh release download "$RELEASE_TAG" -p feed.json --clobber
+            gh release download "$delta_tag" -p feed.json --clobber
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --generate-notes "${flags[@]}"
+            if gh release view "$delta_tag" >/dev/null 2>&1; then
+              # A previous attempt published only the update files.
+              gh release download "$delta_tag" -p feed.json -D published
+              cmp published/feed.json feed.json
+            else
+              gh release create "$delta_tag" delta-* feed.json --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "KotobaLive $RELEASE_TAG update files" \
+                --notes "For automatic updates only. [Download the installer or portable ZIP](https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG)."
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --notes-file "../releases/$RELEASE_VERSION.md" "${flags[@]}"
           fi
           pointer="updates-$CHANNEL"
           if gh release view "$pointer" >/dev/null 2>&1; then
