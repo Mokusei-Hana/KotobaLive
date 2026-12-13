@@ -188,7 +188,22 @@ impl Envelope {
     }
 }
 impl Feed {
+    fn repository(&self, file: &Asset) -> &'static str {
+        match file.kind {
+            Kind::Cuda | Kind::Model => releases::RESOURCES,
+            _ if self.channel == Channel::Beta
+                || (file.asset.starts_with("delta-") && self.delta_tag.is_some()) =>
+            {
+                releases::RESOURCES
+            }
+            _ => releases::REPO,
+        }
+    }
+
     fn download_path(&self, file: &Asset) -> String {
+        if file.kind == Kind::Cuda {
+            return format!("releases/download/cuda-v{}/{}", file.version, file.asset);
+        }
         let tag = match file.kind {
             Kind::App | Kind::Resource if file.asset.starts_with("delta-") => &self.delta_tag,
             _ => &file.tag,
@@ -365,10 +380,10 @@ async fn check(app: &AppHandle, network: &Network) -> AppResult<()> {
     if key().is_none() {
         return Err(error("构建未配置更新公钥"));
     }
-    let (client, url) = network.resolve(&format!(
-        "releases/download/updates-{}/feed.json",
-        channel.name()
-    ))?;
+    let (client, url) = network.resolve_from(
+        releases::RESOURCES,
+        &format!("releases/download/updates-{}/feed.json", channel.name()),
+    )?;
     let response = client
         .get(url)
         .timeout(Duration::from_secs(30))
@@ -434,7 +449,7 @@ async fn fetch(app: &AppHandle, network: &Network, feed: &Feed, file: &Asset) ->
         }
         fs::remove_file(&blob)?
     }
-    let (client, url) = network.resolve(&feed.download_path(file))?;
+    let (client, url) = network.resolve_from(feed.repository(file), &feed.download_path(file))?;
     let manager = ModelManager::with_client(cache(&base), client)?;
     let handle = app.clone();
     change(app, |s| {
@@ -827,6 +842,21 @@ mod tests {
         assert_eq!(
             feed.download_path(&feed.full),
             "releases/download/v2.0.0/KotobaLive_2.0.0_x64-portable.zip"
+        );
+        assert_eq!(feed.repository(&app), releases::RESOURCES);
+        assert_eq!(feed.repository(&feed.full), releases::REPO);
+        feed.channel = Channel::Beta;
+        assert_eq!(feed.repository(&feed.full), releases::RESOURCES);
+        feed.channel = Channel::Stable;
+        let cuda = Asset {
+            kind: Kind::Cuda,
+            version: "1.0.0".into(),
+            asset: "component".into(),
+            ..app.clone()
+        };
+        assert_eq!(
+            feed.download_path(&cuda),
+            "releases/download/cuda-v1.0.0/component"
         );
         let mut zip = zip::ZipWriter::new(fs::File::create(feed.full.blob(base))?);
         let options = zip::write::SimpleFileOptions::default();

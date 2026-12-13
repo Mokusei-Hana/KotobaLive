@@ -10,6 +10,7 @@
 - 在 `beta` 上按需发布 `vX.Y.Z-beta.N` 预发布版，N 从 1 递增。功能积累到可发布的规模后，确认本批功能测试、CI、双通道升级与降级、安装版与便携版、字幕运行保护及失败回滚均通过，再自动发起或复用 `beta` → `main` 的 PR，待必需检查通过后自动合并。条件未满足时继续在 `beta` 积累和验证。
 - 合并到 `main` 不自动发布正式版。正式版只从 `main` 发布 `vX.Y.Z`，正式版修复同步回 `beta`。
 - 两分支及 PR 均运行 CI。打标签前同步 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `Cargo.lock` 的版本，补充 `releases/<版本号>.md` 更新日志，并确认当前分支 CI 通过。标签必须指向对应远端分支头。禁止覆盖已发布版本。
+- 应用版本标签始终推到本仓库。正式版发布在这里，Beta、签名清单、增量及独立组件发布到 [KotobaLive-Resources](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)。资源仓库同名标签只标识分发内容，源码以本仓库的标签为准。
 - 发布流程、签名配置、回滚约束和前端接口见 [UPDATES.md](UPDATES.md)。推送分支本身不会发布版本。
 
 ## 开发环境要求（Windows 10/11）

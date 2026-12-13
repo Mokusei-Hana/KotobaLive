@@ -68,7 +68,9 @@
 
 ## 下载与安装
 
-[GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 提供两种内置 CPU 的主程序、可选的 CUDA 组件以及 `SHA256SUMS.txt`。
+[正式版下载](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) · [Beta 下载](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=beta+-delta+-updates) · [CUDA 组件](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=cuda-v) · [模型与可选包](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)
+
+选择版本页的安装包或便携 ZIP，用同页的 `SHA256SUMS.txt` 校验。Beta 请选择 `vX.Y.Z-beta.N`。以 `updates-`、`delta-` 开头的页面仅供自动更新使用。
 
 | 版本类型 | 发布产物 | 硬件与驱动要求 | 数据与模型存储位置 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -115,7 +117,7 @@
 ## 快速开始与本地构建
 
 ### 下载发布版
-1. 在 [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 下载安装版或便携版。
+1. 在 [正式版下载页](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) 下载安装版或便携版。
 2. 启动后跟随 **3 步开箱轻引导**（随时可跳过）配置识别与翻译。
 3. 在「预设与术语」中添加常看偶像团/主播的专有名词，回到「实时」页选择浏览器或游戏音频源即可开播。
 

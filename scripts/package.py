@@ -45,7 +45,7 @@ elif argv[1] == "app":
                      src / "resources/BUILTIN_DICT_LICENSE.md", *(src / "vc-runtime").glob("*.dll")]:
             archive.write(file, folder + file.name)
     with (out / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as sums:
-        for file in (setup, portable, cuda):
+        for file in (setup, portable):
             sums.write(f"{digest(file)}  {file.name}\n")
 elif argv[1] != "pin":
     raise SystemExit("Usage: package.py cuda|pin|app")

@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      check_only:
+        description: "Verify release credentials without building or publishing"
+        type: boolean
+        default: false
       tag_label:
         description: "Dry-run artifact version label (workflow_dispatch does not publish a GitHub Release)"
         required: false
@@ -15,10 +19,33 @@ permissions:
   contents: read
 
 env:
+  RESOURCE_REPO: ${{ github.repository_owner }}/KotobaLive-Resources
   KOTOBA_UPDATE_PUBLIC_KEY: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY }}
 
 jobs:
+  credentials:
+    runs-on: ubuntu-latest
+    steps:
+      - if: inputs.check_only || github.event_name == 'push'
+        name: Check signing key against the client public key
+        env:
+          KOTOBA_UPDATE_PRIVATE_KEY: ${{ secrets.KOTOBA_UPDATE_PRIVATE_KEY }}
+        run: |
+          node -e 'const key = require("node:crypto").createPrivateKey(process.env.KOTOBA_UPDATE_PRIVATE_KEY);
+            const raw = Buffer.from(require("node:crypto").createPublicKey(key).export({format:"jwk"}).x, "base64url");
+            if(key.asymmetricKeyType !== "ed25519" || raw.toString("hex") !== process.env.KOTOBA_UPDATE_PUBLIC_KEY)
+              throw Error("Signing key mismatch")'
+      - if: inputs.check_only || github.event_name == 'push'
+        name: Check resource repository access
+        env:
+          GH_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
+        run: |
+          test "$(gh api "repos/$RESOURCE_REPO" --jq '.permissions.push')" = true
+          gh release list -R "$RESOURCE_REPO" --limit 1
+
   build:
+    needs: credentials
+    if: inputs.check_only != true
     name: Build Windows
     runs-on: windows-latest
     outputs:
@@ -116,12 +143,10 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid CUDA version" }
           $asset = "KotobaLive_CUDA_${version}_x64.tar.xz"
           "asset=$asset" >> $env:GITHUB_OUTPUT
-          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json -NoEnumerate
-          $existing = $(foreach ($page in $pages) { foreach ($release in $page) {
-            if (!$release.draft -and $release.assets.name -contains $asset) { $release }
-          } }) | Select-Object -First 1
-          if ($existing) {
-            gh release download $existing.tag_name --pattern $asset --dir src-tauri/target/packages
+          $tag = "cuda-v$version"
+          $tags = gh api --paginate "repos/$env:RESOURCE_REPO/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name'
+          if ($tags -contains $tag) {
+            gh release download $tag -R $env:RESOURCE_REPO --pattern $asset --dir src-tauri/target/packages
             "reuse=true" >> $env:GITHUB_OUTPUT
           }
 
@@ -390,35 +415,6 @@ jobs:
       - name: Verify and publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RESOURCE_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
         working-directory: release-dist
-        run: |
-          set -euo pipefail
-          sha256sum --check SHA256SUMS.txt
-          assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "KotobaLive_${RELEASE_VERSION}_x64-portable.zip" "$CUDA_ASSET" SHA256SUMS.txt)
-          delta_tag="delta-$RELEASE_TAG"
-          flags=(--latest)
-          if [[ "$CHANNEL" == beta ]]; then flags=(--prerelease --latest=false); fi
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            # Retry only the channel pointer, never mix a rebuild with published binaries.
-            gh release download "$delta_tag" -p feed.json --clobber
-          else
-            if gh release view "$delta_tag" >/dev/null 2>&1; then
-              # A previous attempt published only the update files.
-              gh release download "$delta_tag" -p feed.json -D published
-              cmp published/feed.json feed.json
-            else
-              gh release create "$delta_tag" delta-* feed.json --target "$GITHUB_SHA" --prerelease --latest=false \
-                --title "KotobaLive $RELEASE_TAG update files" \
-                --notes "For automatic updates only. [Download the installer or portable ZIP](https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG)."
-            fi
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --notes-file "../releases/$RELEASE_VERSION.md" "${flags[@]}"
-          fi
-          pointer="updates-$CHANNEL"
-          if gh release view "$pointer" >/dev/null 2>&1; then
-            gh release download "$pointer" -p feed.json -D previous
-            node -e 'const seq = f => JSON.parse(require(f).payload).sequence; if(seq("./previous/feed.json") > seq("./feed.json")) throw Error("Stale release")'
-            gh release upload "$pointer" feed.json --clobber
-          else
-            gh release create "$pointer" feed.json --target "$GITHUB_SHA" --prerelease --latest=false --title "$CHANNEL update feed" --notes "Signed update metadata for KotobaLive"
-          fi
+        run: bash ../scripts/publish-release.sh

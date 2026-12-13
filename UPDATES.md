@@ -88,11 +88,30 @@ const discard = () => invoke("update_discard")
 
 ## 发布与运维
 
-1. 按 [贡献规范](CONTRIBUTING.md) 在 beta 或 main 准备版本。首次启用需由维护者离线生成 Ed25519 密钥对，妥善备份私钥。GitHub Actions 的仓库变量 `KOTOBA_UPDATE_PUBLIC_KEY` 填 32 字节原始公钥的小写十六进制，Secret `KOTOBA_UPDATE_PRIVATE_KEY` 填完整 PKCS#8 PEM 多行私钥。私钥只传给发布作业签名步骤。限制标签推送权限。公钥会编译进应用，换钥前须安排旧钥签署的过渡版本。旧版没有此协议时须先手动安装一次。
-2. 可用 workflow_dispatch 试打包，不发布。标签推送校验分支头、版本与公钥，签名作业校验密钥配对。先将 `delta-*` 和签名清单 `feed.json` 发布到独立的非 Latest 预发布页 `delta-v<version>`，再将安装包、便携 ZIP、CUDA 包和 SHA256SUMS.txt 发布到 `v<version>`。正式版成为 Latest，Beta 标为 prerelease。两个版本页均保留原始附件。最后更新 `updates-stable` 或 `updates-beta` 的 feed.json，仅这两个通道页允许覆盖清单。
-3. 客户端读取 `releases/download/updates-<channel>/feed.json`。外层为 `{payload:string,signature:string}`，签名覆盖 payload 原始 UTF-8 字节，签名为十六进制 Ed25519。内部为 `{channel,sequence,version,notes,delta_tag?,files:Asset[],full:Asset}`。可选的 `delta_tag` 仅用于主程序和资源的增量文件，值为 `delta-v<version>`。旧清单缺少该字段时沿用主版本页。v0.1.3-beta.1 客户端会忽略此字段，首次升级遇到增量文件缺失时自动从主版本页下载完整便携包。sequence 取工作流 run number，各通道分别记住最大值，重建工作流时须保持单调递增。notes 优先读取 `releases/<version>.md`，缺省为提交标题。各文件使用长度和 SHA-256 验证。签名针对清单和其中绑定的内容，不提供 Windows Authenticode 证书。
-4. CUDA 版本由 `src-tauri/cuda-version.txt` 指定，同版本复用既有归档和主程序绑定的摘要，按版本并存。模型维护者先将合法分发的预设 GGML 文件放到本仓库的独立 Release，再向 `scripts/update-models.json` 添加记录，字段为 `name`（必须匹配 preset_model_catalog）、`tag`（以 v 开头）、`version`（SemVer）、`size`（字节）、`sha256`。空列表表示没有托管模型更新，不影响现有模型下载和导入。资源用内容摘要生成独立版本。安装版忽略 README。自定义模型、用户词典及数据库不在文件白名单。
+1. 按 [贡献规范](CONTRIBUTING.md) 在 beta 或 main 准备版本。首次启用需由维护者离线生成 Ed25519 密钥对，妥善备份私钥。GitHub Actions 的仓库变量 `KOTOBA_UPDATE_PUBLIC_KEY` 填 32 字节原始公钥的小写十六进制，Secret `KOTOBA_UPDATE_PRIVATE_KEY` 填完整 PKCS#8 PEM 多行私钥。私钥只传给密钥配对检查和签名步骤。限制标签推送权限。公钥会编译进应用，换钥前须安排旧钥签署的过渡版本。旧版没有此协议时须先手动安装一次。
+2. 在主仓库添加 Actions Secret `KOTOBA_RESOURCES_TOKEN`，使用只授权 [KotobaLive-Resources](https://github.com/Mokusei-Hana/KotobaLive-Resources) 的细粒度令牌，授予 Contents 读写。主仓库使用内置令牌。手动运行 Release Windows 时勾选 `check_only` 检查密钥配对和仓库访问，不构建、不发布。未勾选时仅试打包。推送应用标签时先校验凭据、分支头和版本，构建后签名。保持原工作流文件名以延续序号。
+
+   | 主仓库标签或触发条件 | 发布位置 | 附件 |
+   | --- | --- | --- |
+   | main 上的 `vX.Y.Z` | 主仓库 Latest | 安装包、便携 ZIP、SHA256SUMS.txt |
+   | beta 上的 `vX.Y.Z-beta.N` | 资源仓库同名预发布 | 安装包、便携 ZIP、SHA256SUMS.txt |
+   | 每次应用发布 | 资源仓库 `delta-v<version>` | 文件级增量、签名清单与旧版兼容清单 |
+   | 整包及增量就绪后 | 资源仓库 `updates-stable` 或 `updates-beta` | 对应通道的 feed.json |
+   | 首次构建某个 CUDA 版本 | 资源仓库 `cuda-vX.Y.Z` | CUDA 归档与 SHA256SUMS.txt |
+   | `asr-<id>-vX.Y.Z` 或 `pack-<id>-vX.Y.Z` | 资源仓库同名预发布 | 独立模型或可选包与 SHA256SUMS.txt |
+
+   两仓库的 Git 历史独立。源码标签始终留在主仓库，资源仓库由 GitHub 从其默认分支创建分发标签。仅通道指针允许覆盖。若重试时已有应用版本，复用对应增量页的原签名清单。
+
+3. 客户端从资源仓库读取 `releases/download/updates-<channel>/feed.json`。外层为 `{payload:string,signature:string}`，签名覆盖 payload 原始 UTF-8 字节，签名为十六进制 Ed25519。内部为 `{channel,sequence,version,notes,delta_tag?,files:Asset[],full:Asset}`。可选的 `delta_tag` 仅用于主程序和资源的增量文件，值为 `delta-v<version>`。旧清单缺少该字段时沿用主版本页。v0.1.3-beta.1 客户端会忽略此字段，首次升级遇到增量文件缺失时自动从主版本页下载完整便携包。sequence 取工作流 run number，各通道分别记住最大值，重建工作流时须保持单调递增。notes 优先读取 `releases/<version>.md`，缺省为提交标题。各文件使用长度和 SHA-256 验证。签名针对清单和其中绑定的内容，不提供 Windows Authenticode 证书。
+4. CUDA 版本由 `src-tauri/cuda-version.txt` 指定。同版本复用已发布归档，摘要绑定到主程序。ASR 与可选包分别在 `scripts/update-models.json` 和 `scripts/optional-packs.json` 维护数组，每个文件只保留一个当前版本。每条记录填写 `name`（模型须匹配预设文件名）、`version`（X.Y.Z）、`tag`（见表，id 使用小写字母、数字和短横线）、`url`（可公开再分发的 HTTPS 源）、`size`（字节）、`sha256`（小写）和 `notes`（来源、授权和使用说明）。先推资源标签并核对附件，再发引用它的应用。已登记的模型在官方源模式下优先走资源仓库，失败后沿用 Hugging Face 与镜像，自定义源保持不变。空清单保留原下载方式。可选包供手动下载，不自动执行。随附文档按内容摘要独立版本化，安装版略过 README。自定义模型、用户词典及数据库不在更新白名单。
+
 5. 发布前运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked` 和 `node scripts/test-update.mjs`。后者使用临时密钥和模拟新程序，覆盖独立进程替换、启动失败、签名篡改、断电日志恢复。还需用实际签名预发布包在干净 Windows 环境验收安装版和便携版、镜像中断续传、CUDA 设备、字幕运行保护及跨版本数据兼容。
+
+## 旧客户端迁移与清理
+
+- 主仓库 v0.1.0 至 v0.1.2 没有签名更新协议，需手动安装支持新地址的版本。原正式版及附件保持不变。迁移时只有 Beta 有签名清单，Stable 在首次正式发布后才可用。
+- v0.1.3-beta.1 至 beta.3 固定访问主仓库。迁移后的首个 Beta（资源通道仍指向 beta.3 时）在主仓库临时保留一份同标签 ZIP，首次 Stable 使用正式版 ZIP。两个旧通道各更新一次，提供只含主程序和随附文件的签名清单。旧客户端找不到增量文件时自动改用 ZIP，重启后改读资源仓库。后续版本只更新新通道。旧版 CUDA 下载仍依赖对应历史版本页。
+- 保留旧页直到实际安装版与便携版均验证通过。逐项验证旧 Beta 自动升级、Stable/Beta 切换及显式回退、镜像续传、CUDA 安装、字幕运行保护和失败恢复。核对资源仓库的标题、说明和所有附件摘要。确认旧地址停用影响并经维护者明确同意后，才可删除指定冗余 Release。不要删除 Git 标签、历史正式版或仍在使用的过渡入口。停用旧指针后，未升级用户需手动安装。
 
 ## 替换与恢复边界
 

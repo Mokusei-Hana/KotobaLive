@@ -22,7 +22,8 @@ use std::{
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::watch;
 
-const REPO: &str = "https://github.com/Mokusei-Hana/KotobaLive";
+pub(crate) const RESOURCES: &str = "https://github.com/Mokusei-Hana/KotobaLive-Resources";
+pub(crate) const REPO: &str = "https://github.com/Mokusei-Hana/KotobaLive";
 const VERSION: &str = include_str!("../cuda-version.txt");
 const FILES: &[&str] = &[
     "cuda_worker.exe",
@@ -74,11 +75,19 @@ pub enum Network {
 
 impl Network {
     pub(crate) fn resolve(&self, resource: &str) -> AppResult<(reqwest::Client, String)> {
+        self.resolve_from(REPO, resource)
+    }
+
+    pub(crate) fn resolve_from(
+        &self,
+        repo: &str,
+        resource: &str,
+    ) -> AppResult<(reqwest::Client, String)> {
         let mut config = ModelDownloadNetworkConfig {
             proxy_mode: ProxyMode::None,
             ..Default::default()
         };
-        let mut address = format!("{REPO}/{resource}");
+        let mut address = format!("{repo}/{resource}");
         match self {
             Self::Direct => (),
             Self::System => config.proxy_mode = ProxyMode::System,
@@ -323,7 +332,7 @@ async fn download(
     hash: &str,
     bytes: u64,
 ) -> AppResult<PathBuf> {
-    let (client, address) = network.resolve(resource)?;
+    let (client, address) = network.resolve_from(RESOURCES, resource)?;
     let manager = ModelManager::with_client(root.to_owned(), client)?;
     let name = format!("{hash}.bin");
     cuda.run(manager, &address, &name, bytes, move |event| {
@@ -378,8 +387,7 @@ pub async fn component_action(
         Some(path) => path,
         None => {
             let resource = format!(
-                "releases/download/v{}/KotobaLive_CUDA_{}_x64.tar.xz",
-                env!("CARGO_PKG_VERSION"),
+                "releases/download/cuda-v{0}/KotobaLive_CUDA_{0}_x64.tar.xz",
                 version()
             );
             download(app, &cuda, &network, &root, &resource, hash, bytes).await?

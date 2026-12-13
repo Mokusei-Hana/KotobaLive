@@ -13,9 +13,16 @@ if (process.argv[2] === "sign") {
   if (key.asymmetricKeyType !== "ed25519" ||
       Buffer.from(pub.export({ format: "jwk" }).x, "base64url").toString("hex") !== env.KOTOBA_UPDATE_PUBLIC_KEY)
     throw Error("Ed25519 key pair mismatch");
-  const signature = sign(null, Buffer.from(payload), key);
-  if (!verify(null, Buffer.from(payload), pub, signature)) throw Error("Signature failed");
-  writeFileSync("feed.json", JSON.stringify({ payload, signature: signature.toString("hex") }));
+  function writeSigned(path, payload) {
+    const signature = sign(null, Buffer.from(payload), key);
+    if (!verify(null, Buffer.from(payload), pub, signature)) throw Error("Signature failed");
+    writeFileSync(path, JSON.stringify({ payload, signature: signature.toString("hex") }));
+  }
+  writeSigned("feed.json", payload);
+  // Old clients only know the source repo. Offer just the core update there.
+  const legacy = JSON.parse(payload);
+  legacy.files = legacy.files.filter(f => f.kind === "app" || f.kind === "resource");
+  writeSigned("legacy-feed.json", JSON.stringify(legacy));
 } else {
   const { version } = JSON.parse(read("src-tauri/tauri.conf.json"));
   const channel = version.includes("-beta.") ? "beta" : "stable";
@@ -44,9 +51,10 @@ if (process.argv[2] === "sign") {
   // Optional preset model revisions can reference existing immutable release assets.
   for (const model of JSON.parse(read("scripts/update-models.json"))) {
     if (!/^ggml-[\w.-]+\.bin$/.test(model.name) || !/^[a-f0-9]{64}$/.test(model.sha256)
-        || !Number.isSafeInteger(model.size) || model.size <= 0 || !/^v[\w.-]+$/.test(model.tag))
+        || !Number.isSafeInteger(model.size) || model.size <= 0 || !/^(?:asr-[a-z0-9-]+-)?v[\w.-]+$/.test(model.tag))
       throw Error("Invalid model metadata");
-    files.push({ ...model, kind: "model", asset: model.name });
+    const { name, version, tag, size, sha256 } = model;
+    files.push({ name, version, tag, size, sha256, kind: "model", asset: name });
   }
   const full = await describe("app", "full", `KotobaLive_${version}_x64-portable.zip`);
   const log = `releases/${version}.md`;

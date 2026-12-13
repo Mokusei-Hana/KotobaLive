@@ -67,7 +67,9 @@ Revisit full bilingual transcripts with original audio replay, or study saved vo
 
 ## Download & Installation
 
-[GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) provides two CPU-ready apps, one optional CUDA component, and `SHA256SUMS.txt`.
+[Stable](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) · [Beta](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=beta+-delta+-updates) · [CUDA](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=cuda-v) · [Models and optional packages](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)
+
+Choose the installer or portable ZIP and verify it against `SHA256SUMS.txt` on the same page. For Beta, use a `vX.Y.Z-beta.N` release. The `updates-` and `delta-` pages are for automatic updates only.
 
 | Edition | Download File | Hardware / Driver Requirements | Data & Model Storage | Best For |
 | :--- | :--- | :--- | :--- | :--- |
@@ -114,7 +116,7 @@ Measured on Windows 11 Pro (Build 26200), AMD Ryzen 7 9800X3D, 64 GB RAM, NVIDIA
 ## Quick Start & Building from Source
 
 ### Download Prebuilt Release
-1. Download the installer or portable ZIP from [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases).
+1. Download the installer or portable ZIP from [the stable release page](https://github.com/Mokusei-Hana/KotobaLive/releases/latest).
 2. Launch KotobaLive and complete (or skip) the **3-step onboarding**.
 3. Add your favorite idol group / streamer terms under **Presets & Glossary**, pick your browser or game audio source, and start watching.
 
