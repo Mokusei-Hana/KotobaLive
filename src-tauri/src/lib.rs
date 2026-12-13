@@ -451,7 +451,7 @@ pub fn run() {
     };
 
     let app = match tauri::Builder::default()
-        .manage(releases::CudaDownload::default())
+        .manage(releases::ComponentDownload::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(overlay::handle_global_shortcut_event)
@@ -564,6 +564,7 @@ pub fn run() {
             }
 
             update::init(app.handle())?;
+            media::component::init(app.handle());
             overlay.init_window_and_loop(app.handle().clone());
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "Failed to initialize system tray icon");
@@ -621,6 +622,8 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            media::component::media_component_status,
+            media::component::media_component_action,
             media::media_import,
             media::media_capabilities,
             media::media_audio_clip,

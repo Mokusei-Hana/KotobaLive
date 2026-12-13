@@ -892,6 +892,23 @@ export interface ComponentStatus {
   bytes: number;
 }
 
+export type MediaComponentAction =
+  | "enable" | "disable" | "update" | "repair" | "remove" | "pause" | "resume";
+
+export interface MediaComponentStatus {
+  enabled: boolean;
+  installed_version: string | null;
+  has_files: boolean;
+  version: string;
+  bytes: number;
+  downloaded: number;
+  phase: "idle" | "checking" | "downloading" | "paused" | "installing" | "removing" | "failed";
+  restart_required: boolean;
+  message: string;
+  error: string | null;
+  retry: MediaComponentAction | null;
+}
+
 export type UpdateChannel = "stable" | "beta";
 
 export type UpdatePhase =
@@ -1575,6 +1592,12 @@ export const ipc = {
     }),
 
   // ---- Local Media (docs/LOCAL_MEDIA.md) ----
+  mediaComponentStatus: () => invoke<MediaComponentStatus>("media_component_status"),
+  mediaComponentAction: (action: MediaComponentAction) =>
+    invoke<void>("media_component_action", { action }),
+  onMediaComponent: (handler: (status: MediaComponentStatus) => void) =>
+    listen<MediaComponentStatus>("media:component", (event) => handler(event.payload)),
+
   mediaCapabilities: () => invoke<MediaCapabilities>("media_capabilities"),
   mediaImport: (path: string) => invoke<MediaInfo>("media_import", { path }),
   mediaInfo: (mediaId: string) => invoke<MediaInfo>("media_info", { mediaId }),

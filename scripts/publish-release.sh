@@ -10,7 +10,7 @@ portable="KotobaLive_${RELEASE_VERSION}_x64-portable.zip"
 assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "$portable" SHA256SUMS.txt)
 delta="delta-$RELEASE_TAG"
 pointer="updates-$CHANNEL"
-preview=(--prerelease --latest=false)
+preview=(--target main --prerelease --latest=false)
 app=main
 repo=$GITHUB_REPOSITORY
 flags=(--latest --verify-tag)

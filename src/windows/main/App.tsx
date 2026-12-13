@@ -15,6 +15,7 @@ import {
   parseAppError,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
+import { useMediaRuntime } from "@/stores/mediaComponentStore";
 import { useUpdateStore } from "@/stores/updateStore";
 import {
   AppShell,
@@ -174,6 +175,11 @@ export function MainApp({
   } = useAppStore();
 
   const [activeTab, setActiveTab] = useState<MainNavTab>("live");
+  const mediaReady = useMediaRuntime(setNotice);
+  useEffect(() => {
+    if (!mediaReady && activeTab === "media") setActiveTab("live");
+  }, [activeTab, mediaReady]);
+
   const [settingsSection, setSettingsSection] =
     useState<SettingsSectionId>("appearance");
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -925,7 +931,7 @@ export function MainApp({
             isSavedVocab={isSavedVocab}
           />
         }
-        mediaView={
+        mediaView={mediaReady && (
           <LocalMediaView
             config={effectiveConfig}
             occluded={onboardingOpen || runtime.fallbackDialog.open}
@@ -940,7 +946,7 @@ export function MainApp({
             onVocabMutated={refreshDueReviewCount}
             onNotice={setNotice}
           />
-        }
+        )}
         presetsView={
           <PresetsCenterView
             config={effectiveConfig}

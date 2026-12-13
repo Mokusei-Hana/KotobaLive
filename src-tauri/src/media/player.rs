@@ -28,25 +28,30 @@ struct Event {
     error: c_int,
     userdata: u64,
 }
+static API: OnceLock<Api> = OnceLock::new();
+
+pub(super) fn loaded() -> bool {
+    API.get().is_some()
+}
+
 impl Api {
     fn shared() -> AppResult<&'static Self> {
         // On Windows a real VO registers native callbacks/classes in the DLL.
         // Unloading and reloading between handles crashes on the next video open.
         // Pin only a successfully resolved API, so a missing runtime is retryable.
-        static API: OnceLock<Api> = OnceLock::new();
         if let Some(api) = API.get() {
             return Ok(api);
         }
-        let api = Self::load()?;
+        let api = Self::load(&source::runtime("libmpv-2.dll")?)?;
         Ok(API.get_or_init(|| api))
     }
 
-    fn load() -> AppResult<Self> {
+    fn load(path: &std::path::Path) -> AppResult<Self> {
         let err = |e: libloading::Error| AppError::Internal(format!("libmpv: {e}"));
         // SAFETY: resolve the stable libmpv client ABI from the configured runtime.
         // The library outlives the handle and every function pointer.
         unsafe {
-            let lib = Library::new(source::runtime("libmpv-2.dll")?).map_err(err)?;
+            let lib = Library::new(path).map_err(err)?;
             Ok(Self {
                 create: *lib.get(b"mpv_create").map_err(err)?,
                 init: *lib.get(b"mpv_initialize").map_err(err)?,
@@ -64,6 +69,11 @@ impl Api {
         }
     }
 }
+// Resolve the ABI without initializing a video output or pinning the DLL.
+pub(super) fn probe(path: &std::path::Path) -> AppResult<()> {
+    Api::load(path).map(drop)
+}
+
 // Owned by the playback thread. No cross-thread client calls or concurrent Drop.
 pub(super) struct Player {
     api: &'static Api,

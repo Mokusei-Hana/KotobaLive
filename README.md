@@ -67,19 +67,26 @@ Revisit full bilingual transcripts with original audio replay, or study saved vo
 
 ## Download & Installation
 
-[Stable](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) · [Beta](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=beta+-delta+-updates) · [CUDA](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=cuda-v) · [Models and optional packages](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)
+[Stable](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) · [Beta](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=beta+-delta+-updates) · [CUDA](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=cuda-v) · [Local media](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases/tag/pack-media-v1.0.0) · [Models and optional packages](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)
 
 Choose the installer or portable ZIP and verify it against `SHA256SUMS.txt` on the same page. For Beta, use a `vX.Y.Z-beta.N` release. The `updates-` and `delta-` pages are for automatic updates only.
+
+**Upgrading from v0.1.3-beta.1 through beta.3** — These versions use the old update endpoint. Install [beta.4](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases/tag/v0.1.3-beta.4) or later manually. For portable installations, exit the app, replace the program files and keep the existing `data` directory. Select Beta in **Settings → System & Updates** for future previews.
 
 | Edition | Download File | Hardware / Driver Requirements | Data & Model Storage | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **Installer (NSIS)** | `KotobaLive_<ver>_x64-setup.exe` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `%APPDATA%\com.kotobalive.app\` | Daily desktop use out of the box, Start Menu shortcuts, current-user install (no admin rights required) |
 | **Portable (`.zip`)** | `KotobaLive_<ver>_x64-portable.zip` | Any Windows 10/11 x64 PC (AVX2), **no GPU required** | `<app_folder>\data\` (`config.json`, `app.db`, `dictionaries.db`, `models/`, `audio_cache/`, `webview2/`) | Extract-and-run usage on any PC, USB/external drives, self-contained backups |
 | CUDA component | `KotobaLive_CUDA_<component-version>_x64.tar.xz` | NVIDIA compute capability ≥ 7.5 and a CUDA 12.6 compatible driver | `components/` under the data directory | Both editions use the same archive. No Toolkit required. |
+| Local media | `KotobaLive_Media_1.0.0_x64.tar.xz` | Windows x64. Transcription requires a separate local Whisper model. | `components/media/` under the data directory | Play local files, select audio tracks, generate and export subtitles. |
+
+**Optional local media (beta.4 and later)** — Enable Local Media during onboarding or in **Settings → System & Updates**. KotobaLive downloads, verifies and installs FFmpeg, FFprobe and libmpv in the background (about 39.2 MiB). Live captions remain available. The Local Media tab appears when the component is ready.
+
+Use the same settings to pause, resume, change the download source, retry, update or repair. Disabling keeps the files. Uninstalling removes only the runtime and preserves your videos, subtitles, job history, models and preferences. If prompted to restart, exit from the tray and reopen the app.
 
 Choose CUDA in onboarding or local ASR settings to download, verify and install it. Offline users can import the intact `.tar.xz` file. Keep the portable `data` directory when updating. GitHub downloads support direct access, mirror prefixes, system proxies and HTTP/SOCKS5 proxies. Check the official checksum before manually applying downloaded updates.
 
-> **How Portable Mode works**: KotobaLive checks whether an empty `portable` or `portable.txt` marker file exists next to `KotobaLive.exe`. Both portable `.zip` archives include this marker out of the box. You can check the active mode (*Installed* / *Portable*) and exact data directory anytime under **Settings → Shortcuts & Storage**.
+> **How Portable Mode works**: KotobaLive checks whether an empty `portable` or `portable.txt` marker file exists next to `KotobaLive.exe`. Portable `.zip` archives include this marker out of the box. You can check the active mode (*Installed* / *Portable*) and exact data directory anytime under **Settings → System & Updates**.
 
 > **WebView2 Runtime**: Windows 11 and modern Windows 10 systems already include Microsoft Edge WebView2 Runtime. The NSIS installers embed the automatic bootstrapper; if a stripped Windows image lacks WebView2 when running a Portable `.zip`, install the official [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 

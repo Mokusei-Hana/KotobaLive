@@ -89,7 +89,7 @@ export function GithubNetworkDialog({
   onClose,
   value,
   title = "下载网络与代理设置",
-  description = "软件更新与 CUDA 加速组件共用此下载网络配置。",
+  description = "软件更新、CUDA 和本地媒体组件共用此下载网络配置。",
   onSave,
   onSpeedTested,
 }: GithubNetworkDialogProps) {

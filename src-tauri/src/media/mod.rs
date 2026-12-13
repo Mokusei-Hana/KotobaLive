@@ -1,4 +1,5 @@
 mod captions;
+pub(crate) mod component;
 mod pipeline;
 mod player;
 mod scheduler;
@@ -118,6 +119,7 @@ impl Queue {
 }
 #[derive(Default)]
 pub(crate) struct Service {
+    component: component::Component,
     player: session::Controller,
     queue: Mutex<Queue>,
     shutdown: AtomicBool,
@@ -154,11 +156,13 @@ pub async fn media_capabilities() -> serde_json::Value {
 #[tauri::command]
 pub async fn media_audio_clip(
     state: State<'_, AppState>,
+    service: State<'_, Service>,
     media_id: String,
     track: u32,
     start_ms: u64,
     end_ms: u64,
 ) -> AppResult<tauri::ipc::Response> {
+    let _access = service.component.access()?;
     let m = store::file(&state.db, &media_id)?;
     if end_ms <= start_ms || end_ms > m.duration_ms || end_ms - start_ms > 30000 {
         return Err(invalid("Expected a 1–30000 ms range within the media"));
@@ -174,7 +178,12 @@ pub async fn media_audio_clip(
 }
 
 #[tauri::command]
-pub async fn media_import(state: State<'_, AppState>, path: String) -> AppResult<Media> {
+pub async fn media_import(
+    state: State<'_, AppState>,
+    service: State<'_, Service>,
+    path: String,
+) -> AppResult<Media> {
+    let _access = service.component.access()?;
     let m = tauri::async_runtime::spawn_blocking(move || Media::probe(path))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -195,6 +204,7 @@ pub async fn media_open(
     layout: Option<Layout>,
     viewport: Option<Viewport>,
 ) -> AppResult<Playback> {
+    let _access = service.component.access()?;
     service
         .player
         .request(
@@ -262,6 +272,7 @@ pub async fn media_start(
     translate: bool,
     mode: Mode,
 ) -> AppResult<Job> {
+    let _access = service.component.access()?;
     let m = store::file(&state.db, &media_id)?;
     let plan = Plan::new(&state, &m, track, translate)?;
     let mut q = lock(&service.queue)?;
@@ -300,6 +311,7 @@ pub async fn media_job_control(
     job_id: String,
     action: Action,
 ) -> AppResult<Job> {
+    let _access = service.component.access()?;
     let mut q = lock(&service.queue)?;
     let mut j = q
         .jobs

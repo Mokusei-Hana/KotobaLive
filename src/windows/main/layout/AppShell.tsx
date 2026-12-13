@@ -382,6 +382,7 @@ export function AppShell({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [toggleCompanionMode]);
 
+  const mediaReady = Boolean(mediaView);
   const navItems: SegmentedTabItem<MainNavTab>[] = useMemo(
     () => [
       {
@@ -389,11 +390,11 @@ export function AppShell({
         label: "实时",
         icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.5} />,
       },
-      {
-        value: "media",
+      ...(mediaReady ? [{
+        value: "media" as const,
         label: "本地媒体",
         icon: <Film className="h-3.5 w-3.5" strokeWidth={1.5} />,
-      },
+      }] : []),
       {
         value: "review",
         label: "回顾",
@@ -414,7 +415,7 @@ export function AppShell({
         icon: <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />,
       },
     ],
-    [dueReviewCount],
+    [dueReviewCount, mediaReady],
   );
 
   const connectionAlert = useMemo(

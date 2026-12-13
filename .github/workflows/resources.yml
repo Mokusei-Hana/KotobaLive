@@ -37,4 +37,4 @@ jobs:
           GH_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY_OWNER/KotobaLive-Resources" \
-            --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes-file notes.md
+            --target main --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes-file notes.md

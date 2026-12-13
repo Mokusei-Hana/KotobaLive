@@ -77,7 +77,7 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release download "$GITHUB_REF_NAME" -p feed.json --clobber
           else
-            gh release create "$GITHUB_REF_NAME" *.tar.xz *-source.tar SHA256SUMS.txt feed.json \
+            gh release create "$GITHUB_REF_NAME" *.tar.xz *-source.tar SHA256SUMS.txt feed.json --target main \
               --prerelease --latest=false --title "KotobaLive Media ${GITHUB_REF_NAME#pack-media-v}" --notes-file ../scripts/MEDIA-NOTICE.md
           fi
           if gh release view updates-media >/dev/null 2>&1; then

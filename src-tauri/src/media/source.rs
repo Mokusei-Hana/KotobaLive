@@ -10,16 +10,23 @@ pub(super) fn key(value: &impl Serialize) -> AppResult<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+#[cfg(test)]
 pub(super) fn runtime(name: &str) -> AppResult<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    [dir.join("media"), dir.to_owned()]
-        .into_iter()
-        .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()))
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
-        .ok_or_else(|| AppError::NotFound(format!("Missing media runtime: {name}")))
+    std::env::var_os("KOTOBA_TEST_MEDIA_DIR")
+        .map(|dir| PathBuf::from(dir).join(name))
+        .ok_or_else(|| invalid("Set KOTOBA_TEST_MEDIA_DIR to the unpacked media runtime"))
+}
+
+#[cfg(not(test))]
+pub(super) fn runtime(name: &str) -> AppResult<PathBuf> {
+    let root = component::root();
+    let path = root.join("current").join(name);
+    if !root.join("enabled").is_file() || !path.is_file() {
+        return Err(AppError::NotFound(format!(
+            "请在设置中启用或修复本地媒体组件（{name}）"
+        )));
+    }
+    Ok(path)
 }
 
 fn command(name: &str) -> AppResult<Command> {

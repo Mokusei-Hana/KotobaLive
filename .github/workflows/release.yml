@@ -366,14 +366,17 @@ jobs:
           $env:RELEASE_NOTES = git log -1 --pretty=%s
           node scripts/update-feed.mjs
 
-      - name: Verify NSIS contents
+      - name: Verify application contents
         shell: pwsh
         run: |
           $listing = 7z l (Get-Item src-tauri/target/packages/*-setup.exe).FullName | Out-String
           foreach ($file in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','LICENSE','BUILTIN_DICT_LICENSE.md') {
             if (!$listing.Contains($file)) { throw "Missing $file" }
           }
-          if ($listing -match 'cublas|cudart|cuda_worker') { throw "CUDA leaked into the app" }
+          $listing += 7z l (Get-Item src-tauri/target/packages/*-portable.zip).FullName | Out-String
+          if ($listing -match 'cublas|cudart|cuda_worker|ffmpeg\.exe|ffprobe\.exe|libmpv-2\.dll|KotobaLive_Media_') {
+            throw "Optional runtime leaked into the app"
+          }
 
       - uses: actions/upload-artifact@v4
         with:

@@ -343,7 +343,7 @@ export function UpdateSectionCard({
             variant="secondary"
             leftIcon={<Globe className="h-3.5 w-3.5" strokeWidth={1.5} />}
             onClick={() => setNetworkDialogOpen(true)}
-            title="配置软件更新与 CUDA 组件的下载网络、镜像或代理"
+            title="配置软件更新、CUDA 和本地媒体组件的下载网络、镜像或代理"
           >
             下载网络 · {networkSummary}
           </Button>

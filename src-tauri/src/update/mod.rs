@@ -86,7 +86,7 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Envelope {
+pub(crate) struct Envelope {
     payload: String,
     signature: String,
 }
@@ -138,12 +138,16 @@ fn safe(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 impl Envelope {
-    fn verify(&self, channel: Channel) -> AppResult<Feed> {
+    pub(crate) fn verified<T: serde::de::DeserializeOwned>(&self) -> AppResult<T> {
         let key = hex(key().ok_or_else(|| error("构建未配置更新公钥"))?)?;
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
             .verify(self.payload.as_bytes(), &hex(&self.signature)?)
             .map_err(|_| error("清单签名无效"))?;
-        let feed: Feed = serde_json::from_str(&self.payload)?;
+        Ok(serde_json::from_str(&self.payload)?)
+    }
+
+    fn verify(&self, channel: Channel) -> AppResult<Feed> {
+        let feed: Feed = self.verified()?;
         let v = version(&feed.version)?;
         if feed.channel != channel
             || !safe(&feed.version)
@@ -370,6 +374,20 @@ async fn read_feed(response: reqwest::Response) -> AppResult<Option<Envelope>> {
     }
     Ok(Some(serde_json::from_slice(&buf)?))
 }
+pub(crate) async fn request_feed(network: &Network, channel: &str) -> AppResult<Option<Envelope>> {
+    let (client, url) = network.resolve_from(
+        releases::RESOURCES,
+        &format!("releases/download/updates-{channel}/feed.json"),
+    )?;
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| error(e.without_url()))?;
+    read_feed(response).await
+}
+
 async fn check(app: &AppHandle, network: &Network) -> AppResult<()> {
     let mut settings = update_status(app.clone()).settings;
     let channel = settings.channel;
@@ -380,17 +398,7 @@ async fn check(app: &AppHandle, network: &Network) -> AppResult<()> {
     if key().is_none() {
         return Err(error("构建未配置更新公钥"));
     }
-    let (client, url) = network.resolve_from(
-        releases::RESOURCES,
-        &format!("releases/download/updates-{}/feed.json", channel.name()),
-    )?;
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| error(e.without_url()))?;
-    let Some(source) = read_feed(response).await? else {
+    let Some(source) = request_feed(network, channel.name()).await? else {
         change(app, |s| {
             s.phase = Phase::FeedUnavailable;
             let name = match channel {

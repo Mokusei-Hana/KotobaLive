@@ -70,11 +70,7 @@ export function MediaCapabilityBanner({
               ))}
             </div>
             <span className="text-[var(--text-secondary)]">
-              请将匹配架构的二进制与依赖 DLL 放入程序同级{" "}
-              <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[11px] text-[var(--text-primary)]">
-                media/
-              </code>{" "}
-              目录或 PATH；缺失时仍可浏览已保存的字幕与任务。
+              请前往「设置 → 系统与更新」修复本地媒体组件。已保存的字幕和任务仍可浏览。
             </span>
           </div>
           <Button

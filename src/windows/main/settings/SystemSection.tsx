@@ -1,3 +1,4 @@
+import { MediaComponentCard } from "./shared/MediaComponentCard";
 import { useCallback, useEffect, useState } from "react";
 import {
   Copy,
@@ -571,6 +572,8 @@ export function SystemSection({
           await onPatchConfig({ github });
         }}
       />
+
+      <MediaComponentCard github={config.github} onPatchConfig={onPatchConfig} onNotice={onNotice} />
 
       {/* Window & System Tray Behavior */}
       <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
