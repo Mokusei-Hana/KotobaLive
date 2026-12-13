@@ -1,7 +1,7 @@
 name: Publish ASR model or optional package
 on:
   push:
-    tags: ["asr-*-v*", "pack-*-v*"]
+    tags: ["asr-*-v*", "pack-*-v*", "!pack-media-v*"]
 
 permissions:
   contents: read

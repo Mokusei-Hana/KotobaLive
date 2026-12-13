@@ -13,16 +13,9 @@ if (process.argv[2] === "sign") {
   if (key.asymmetricKeyType !== "ed25519" ||
       Buffer.from(pub.export({ format: "jwk" }).x, "base64url").toString("hex") !== env.KOTOBA_UPDATE_PUBLIC_KEY)
     throw Error("Ed25519 key pair mismatch");
-  function writeSigned(path, payload) {
-    const signature = sign(null, Buffer.from(payload), key);
-    if (!verify(null, Buffer.from(payload), pub, signature)) throw Error("Signature failed");
-    writeFileSync(path, JSON.stringify({ payload, signature: signature.toString("hex") }));
-  }
-  writeSigned("feed.json", payload);
-  // Old clients only know the source repo. Offer just the core update there.
-  const legacy = JSON.parse(payload);
-  legacy.files = legacy.files.filter(f => f.kind === "app" || f.kind === "resource");
-  writeSigned("legacy-feed.json", JSON.stringify(legacy));
+  const signature = sign(null, Buffer.from(payload), key);
+  if (!verify(null, Buffer.from(payload), pub, signature)) throw Error("Signature failed");
+  writeFileSync("feed.json", JSON.stringify({ payload, signature: signature.toString("hex") }));
 } else {
   const { version } = JSON.parse(read("src-tauri/tauri.conf.json"));
   const channel = version.includes("-beta.") ? "beta" : "stable";
