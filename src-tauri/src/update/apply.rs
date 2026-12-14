@@ -142,6 +142,7 @@ fn apply(
                     releases::verified(&f.blob(base), &f.sha256)?,
                     &f.sha256,
                     &f.version,
+                    |_| {},
                 )?;
             } else {
                 replace(&f.blob(base), &f.target(base, &plan.data), Some(f))?;

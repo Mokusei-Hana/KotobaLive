@@ -1381,6 +1381,10 @@ export const ipc = {
   /** 预留给后端实现：测试 Whisper 模型下载源（官方 / HF-Mirror / 自定义 + 代理）的延迟与下载速度 */
   modelSourceSpeedTest: (input: ModelSourceSpeedTestInput) =>
     invoke<SpeedTestResult>("asr_model_source_speed_test", { input }),
+  exportLogs: () => invoke<boolean>("export_logs"),
+  openIssue: () => invoke<void>("open_issue"),
+  onCudaStage: (handler: (stage: string) => void) =>
+    listen<string>("cuda:stage", (e) => handler(e.payload)),
   componentAction: (action: string, path?: string) =>
     invoke<string>("component_action", { action, path }),
   onGithubProgress: (handler: (event: ModelDownloadProgressEvent) => void) =>

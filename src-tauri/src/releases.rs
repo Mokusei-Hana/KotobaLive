@@ -196,8 +196,32 @@ pub(crate) fn verified(path: &Path, hash: &str) -> AppResult<fs::File> {
     Ok(file)
 }
 
-fn install(root: &Path, file: fs::File, hash: &str) -> AppResult<()> {
-    install_version(root, file, hash, version())
+fn step<T>(name: &str, path: &Path, job: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+    let start = std::time::Instant::now();
+    tracing::info!(stage=name, path=%path.display(), "CUDA 开始");
+    match job() {
+        Ok(value) => {
+            tracing::info!(
+                stage = name,
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "CUDA 完成"
+            );
+            Ok(value)
+        }
+        Err(err) => {
+            tracing::error!(stage=name, path=%path.display(), error=?err, "CUDA 失败");
+            let hint = match &err {
+                AppError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    "。请检查目录写入权限和安全软件拦截记录"
+                }
+                _ => "",
+            };
+            Err(AppError::Asr(format!(
+                "CUDA {name}失败（{}）：{err}{hint}",
+                path.display()
+            )))
+        }
+    }
 }
 
 pub(crate) fn install_version(
@@ -205,14 +229,32 @@ pub(crate) fn install_version(
     file: fs::File,
     hash: &str,
     target: &str,
+    report: impl Fn(&str),
 ) -> AppResult<()> {
-    let stage = unpack(root, file)?;
-    if !FILES.iter().all(|file| stage.path().join(file).is_file()) {
-        return Err(AppError::Asr("CUDA 组件包不完整".into()));
-    }
-    Worker::start(stage.path(), Path::new("--probe"))?;
-    fs::write(stage.path().join("installed"), hash)?;
-    replace_dir(root, stage.path(), &root.join(target))
+    report("正在解压 CUDA 组件…");
+    let stage = step("解压组件", root, || unpack(root, file))?;
+    let dir = stage.path();
+    step("检查组件文件", dir, || {
+        for name in FILES {
+            if !dir.join(name).is_file() {
+                return Err(AppError::Asr(format!(
+                    "缺少 {name}，请检查安全软件拦截记录"
+                )));
+            }
+        }
+        Ok(())
+    })?;
+    report("正在测试 CUDA 设备…");
+    step("设备自检", &dir.join("cuda_worker.exe"), || {
+        Worker::start(dir, Path::new("--probe"))?;
+        Ok(())
+    })?;
+    step("写入安装标记", &dir.join("installed"), || {
+        Ok(fs::write(dir.join("installed"), hash)?)
+    })?;
+    report("正在替换 CUDA 组件…");
+    let dest = root.join(target);
+    step("替换组件", &dest, || replace_dir(root, dir, &dest))
 }
 
 pub(crate) fn unpack(root: &Path, file: fs::File) -> AppResult<tempfile::TempDir> {
@@ -223,15 +265,35 @@ pub(crate) fn unpack(root: &Path, file: fs::File) -> AppResult<tempfile::TempDir
     Ok(stage)
 }
 
+fn move_component(from: &Path, to: &Path) -> io::Result<()> {
+    for delay in [80, 200, 500, 1000] {
+        match fs::rename(from, to) {
+            #[cfg(windows)]
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                tracing::warn!(from=%from.display(), to=%to.display(), error=%e, delay, "组件移动受阻，稍后重试");
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
+
 pub(crate) fn replace_dir(root: &Path, stage: &Path, dest: &Path) -> AppResult<()> {
     let backup = tempfile::tempdir_in(root)?;
     let old = backup.path().join("previous");
     if dest.exists() {
-        fs::rename(dest, &old)?;
+        move_component(dest, &old)?;
     }
-    if let Err(err) = fs::rename(stage, dest) {
+    if let Err(err) = move_component(stage, dest) {
         if old.exists() {
-            fs::rename(&old, dest)?;
+            if let Err(restore) = move_component(&old, dest) {
+                let saved = backup.keep();
+                return Err(AppError::Asr(format!(
+                    "替换失败：{err}，回滚失败：{restore}，原组件保存在 {}",
+                    saved.display()
+                )));
+            }
         }
         return Err(err.into());
     }
@@ -350,7 +412,9 @@ pub async fn component_action(
         return crate::update::manual(app).await;
     }
     let root = state.paths.data_dir.join("components");
-    fs::create_dir_all(&root)?;
+    step("准备组件目录", &root, || {
+        Ok(fs::create_dir_all(&root)?)
+    })?;
     let _file_lock = crate::asr::models::ModelFileLock::try_acquire(&root, "release", "GitHub")
         .map_err(|_| AppError::Asr("组件目录已被占用，请等待其他下载或安装完成".into()))?;
     let network = state.config.get()?.github;
@@ -377,7 +441,12 @@ pub async fn component_action(
     }
     let (hash, bytes) = pin()?;
     let online = path.is_none();
+    let cache = root.join(format!("{hash}.bin"));
     let file = match path {
+        None if cache.is_file() => {
+            tracing::info!("复用 CUDA 下载包，重新校验");
+            cache
+        }
         Some(path) => path,
         None => {
             let resource = format!(
@@ -386,25 +455,43 @@ pub async fn component_action(
             );
             let (client, address) = network.resolve_from(RESOURCES, &resource)?;
             let manager = ModelManager::with_client(root.clone(), client)?;
-            cuda.run(
-                manager,
-                &address,
-                &format!("{hash}.bin"),
-                bytes,
-                move |event| {
-                    let _ = app.emit("github:progress", event);
-                },
-            )
-            .await?
-            .ok_or_else(|| AppError::Asr("CUDA 下载已中断".into()))?
+            let progress_app = app.clone();
+            tracing::info!(bytes, "开始下载 CUDA 组件");
+            let downloaded = cuda
+                .run(
+                    manager,
+                    &address,
+                    &format!("{hash}.bin"),
+                    bytes,
+                    move |event| {
+                        let _ = progress_app.emit("github:progress", event);
+                    },
+                )
+                .await
+                .inspect_err(|err| tracing::error!(error=%err, "CUDA 下载失败"))?
+                .ok_or_else(|| AppError::Asr("CUDA 下载已中断".into()))?;
+            tracing::info!(bytes, "CUDA 组件下载完成");
+            downloaded
         }
     };
     blocking(move || {
-        let result = verified(&file, hash).and_then(|f| install(&root, f, hash));
+        let report = |message: &str| {
+            let _ = app.emit("cuda:stage", message);
+        };
+        report("正在校验 CUDA 组件包…");
+        let archive = step("校验组件包", &file, || {
+            verified(&file, hash).inspect_err(|e| {
+                if online && matches!(e, AppError::Asr(_)) {
+                    let _ = fs::remove_file(&file);
+                }
+            })
+        })?;
+        install_version(&root, archive, hash, version(), report)?;
         if online {
-            let _ = fs::remove_file(file);
+            if let Err(error) = fs::remove_file(&file) {
+                tracing::warn!(%error, path=%file.display(), "清理 CUDA 下载包失败");
+            }
         }
-        result?;
         Ok("CUDA 组件已安装并通过设备测试".into())
     })
     .await
@@ -413,6 +500,35 @@ pub async fn component_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_after_temporary_lock() -> AppResult<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dest = root.join("current");
+        let stage = root.join("stage");
+        fs::create_dir(&dest)?;
+        fs::create_dir(&stage)?;
+        fs::write(stage.join("installed"), "new")?;
+        // FILE_FLAG_BACKUP_SEMANTICS opens a directory without sharing delete access.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x02000000)
+            .open(&dest)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(lock);
+        });
+        replace_dir(root, &stage, &dest)?;
+        release.join().unwrap();
+        assert_eq!(fs::read_to_string(dest.join("installed"))?, "new");
+        assert!(replace_dir(root, &stage, &dest).is_err());
+        assert!(dest.join("installed").is_file());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cuda_download_controls() -> AppResult<()> {
@@ -532,6 +648,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires packaged CUDA component and compatible NVIDIA device"]
+    fn install_packaged_cuda() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let file = PathBuf::from(format!(
+            "target/packages/KotobaLive_CUDA_{}_x64.tar.xz",
+            version()
+        ));
+        let (hash, _) = pin()?;
+        install_version(
+            dir.path(),
+            verified(&file, hash)?,
+            hash,
+            version(),
+            |stage| println!("{stage}"),
+        )?;
+        assert!(dir.path().join(version()).join("installed").is_file());
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires packaged CUDA component, compatible NVIDIA device, KOTO_MODEL and 16kHz mono KOTO_WAV"]
     async fn component_inference() -> AppResult<()> {
@@ -575,7 +711,7 @@ mod tests {
             version()
         ));
         let (hash, _) = pin()?;
-        install(root, verified(&file, hash)?, hash)?;
+        install_version(root, verified(&file, hash)?, hash, version(), |_| {})?;
         let dir = installed().unwrap();
         use crate::asr::local_whisper::Engine;
         let (engine, active) =

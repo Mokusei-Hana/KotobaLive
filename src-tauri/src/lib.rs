@@ -3,6 +3,7 @@ pub mod audio;
 pub mod commands;
 pub mod config;
 pub mod db;
+mod diagnostics;
 pub mod dictionary;
 pub mod error;
 pub mod glossary;
@@ -187,15 +188,16 @@ impl TauriAsrEventSink {
                 Err(_) => "unknown".to_string(),
             });
         self.storage.set_live_session(Some(session_id.clone()));
-        self.storage.enqueue_begin_session_auto_glossary(NewSessionInput {
-            id: session_id.clone(),
-            title: source_label.clone(),
-            source_label,
-            source_mode,
-            asr_provider,
-            glossary_profile_id: None,
-            started_at,
-        });
+        self.storage
+            .enqueue_begin_session_auto_glossary(NewSessionInput {
+                id: session_id.clone(),
+                title: source_label.clone(),
+                source_label,
+                source_mode,
+                asr_provider,
+                glossary_profile_id: None,
+                started_at,
+            });
 
         *guard = Some(session_id.clone());
         drop(guard);
@@ -691,6 +693,8 @@ pub fn run() {
             speed_test::github_speed_test,
             speed_test::asr_model_source_speed_test,
             releases::component_action,
+            diagnostics::export_logs,
+            diagnostics::open_issue,
             commands::asr_download_model,
             commands::asr_cancel_download,
             commands::asr_delete_model,

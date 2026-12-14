@@ -402,17 +402,22 @@ export function LocalWhisperModelManager({
   const [modelSpeedNote, setModelSpeedNote] = useState<string | null>(null);
   const [operation, setOperation] = useState("");
   const [progress, setProgress] = useState<ModelDownloadProgressEvent>();
+  const [cudaStage, setCudaStage] = useState("");
   const [controlPending, setControlPending] = useState<"" | "pause" | "resume" | "cancel">("");
   const [feedback, setFeedback] = useState("");
   const [retry, setRetry] = useState("");
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void ipc.componentStatus().then(setComponent).catch((err) => setFeedback(parseAppError(err).message));
+    const stages = ipc.onCudaStage(setCudaStage);
     const subscription = ipc.onGithubProgress((event) => {
       setProgress(event);
       setControlPending("");
     });
-    return () => { void subscription.then((off) => off()); };
+    return () => {
+      void stages.then((off) => off());
+      void subscription.then((off) => off());
+    };
   }, []);
 
   const handleCudaSpeedTest = async () => {
@@ -517,6 +522,7 @@ export function LocalWhisperModelManager({
       if (!["save", "test"].includes(action)) setRetry(action);
     } finally {
       setOperation("");
+      setCudaStage("");
       setProgress(undefined);
       setControlPending("");
     }
@@ -1115,7 +1121,7 @@ export function LocalWhisperModelManager({
               ? Math.max(2.5, rawPct)
               : 0
             : 0;
-          const statusLabel =
+          const statusLabel = cudaStage || (
             controlPending === "pause"
               ? "正在暂停 CUDA 下载…"
               : controlPending === "resume"
@@ -1130,7 +1136,7 @@ export function LocalWhisperModelManager({
                         ? "正在测试连接…"
                         : progress?.status === "completed" || operation === "import"
                           ? "正在校验并安装组件…"
-                          : "正在处理…";
+                          : "正在处理…");
 
           return (
             <div
