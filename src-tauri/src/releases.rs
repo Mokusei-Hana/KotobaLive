@@ -62,9 +62,12 @@ fn pin() -> AppResult<(&'static str, u64)> {
 pub fn installed() -> Option<PathBuf> {
     let dir = ROOT.get()?.join(version());
     let (hash, _) = pin().ok()?;
-    (fs::read_to_string(dir.join("installed")).ok()? == hash
-        && FILES.iter().all(|file| dir.join(file).is_file()))
-    .then_some(dir)
+    cuda_complete(&dir, hash).then_some(dir)
+}
+
+pub(crate) fn cuda_complete(dir: &Path, hash: &str) -> bool {
+    fs::read_to_string(dir.join("installed")).ok().as_deref() == Some(hash)
+        && FILES.iter().all(|file| dir.join(file).is_file())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

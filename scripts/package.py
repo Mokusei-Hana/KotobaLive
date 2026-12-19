@@ -41,6 +41,7 @@ elif argv[1] == "app":
         folder = portable.stem + "/"
         archive.write(release / "kotobalive.exe", folder + "KotobaLive.exe")
         archive.writestr(folder + "portable", "")
+        archive.write(src / "windows/Uninstall.ps1", folder + "Uninstall.ps1")
         for file in [root / "LICENSE", root / "README.md", root / "README_ZH.md",
                      src / "resources/BUILTIN_DICT_LICENSE.md", *(src / "vc-runtime").glob("*.dll")]:
             archive.write(file, folder + file.name)

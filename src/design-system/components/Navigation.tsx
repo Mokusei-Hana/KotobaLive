@@ -1,4 +1,8 @@
-import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useState } from "react";
+import {
+  SegmentedControl as AstryxSegmentedControl,
+  SegmentedControlItem as AstryxSegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
 import { ChevronDown } from "lucide-react";
 
 export interface SegmentedTabItem<T extends string = string> {
@@ -27,84 +31,32 @@ export function SegmentedTabs<T extends string = string>({
   className = "",
   "aria-label": ariaLabel,
 }: SegmentedTabsProps<T>) {
-  const trackRadius =
-    variant === "pill"
-      ? "rounded-full p-[3px]"
-      : "rounded-[var(--radius-control)] p-[2px]";
-  const itemRadius =
-    variant === "pill"
-      ? "rounded-full px-3 h-7"
-      : "rounded-[calc(var(--radius-control)-2px)] px-2.5 h-[26px]";
-
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const activeIdx = items.findIndex((item) => item.value === value);
-  const focusableIdx = activeIdx >= 0 ? activeIdx : 0;
-
-  const handleTabKeyDown = (
-    event: KeyboardEvent<HTMLButtonElement>,
-    idx: number,
-  ) => {
-    if (disabled || items.length === 0) return;
-    let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") {
-      nextIdx = (idx + 1) % items.length;
-    } else if (event.key === "ArrowLeft") {
-      nextIdx = (idx - 1 + items.length) % items.length;
-    } else if (event.key === "Home") {
-      nextIdx = 0;
-    } else if (event.key === "End") {
-      nextIdx = items.length - 1;
-    }
-    if (nextIdx === null) return;
-    const target = items[nextIdx];
-    if (!target) return;
-    event.preventDefault();
-    onChange(target.value);
-    tabRefs.current[nextIdx]?.focus();
-  };
-
   return (
-    <div
-      role="tablist"
-      aria-label={ariaLabel}
-      className={`inline-flex items-center gap-0.5 border border-[var(--border-subtle)] bg-[var(--bg-subtle)] ${trackRadius} ${className}`}
+    <AstryxSegmentedControl
+      label={ariaLabel ?? "切换标签"}
+      size="sm"
+      value={value}
+      isDisabled={disabled}
+      onChange={(nextValue) => {
+        if (!disabled) onChange(nextValue as T);
+      }}
+      className={`kl-astryx-segmented ${
+        variant === "pill" ? "kl-astryx-segmented-pill" : ""
+      } ${className}`}
     >
-      {items.map((item, idx) => {
-        const active = item.value === value;
-        return (
-          <button
-            key={item.value}
-            ref={(el) => {
-              tabRefs.current[idx] = el;
-            }}
-            type="button"
-            role="tab"
-            disabled={disabled}
-            aria-selected={active}
-            tabIndex={disabled ? -1 : idx === focusableIdx ? 0 : -1}
-            onClick={() => {
-              if (!disabled) onChange(item.value);
-            }}
-            onKeyDown={(event) => handleTabKeyDown(event, idx)}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium transition-[background-color,color,box-shadow] duration-[150ms] ${
-              disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
-            } ${itemRadius} ${
-              active
-                ? "bg-[var(--accent-soft)] text-[var(--accent-text)] shadow-[inset_0_0_0_1px_var(--accent-border)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-            {item.badge !== undefined && (
-              <span className="kl-tabular rounded-full bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] leading-none text-[var(--text-muted)]">
-                {item.badge}
-              </span>
-            )}
-          </button>
-        );
-      })}
-    </div>
+      {items.map((item) => (
+        <AstryxSegmentedControlItem
+          key={item.value}
+          value={item.value}
+          icon={item.icon}
+          label={
+            item.badge !== undefined
+              ? `${item.label} (${item.badge})`
+              : item.label
+          }
+        />
+      ))}
+    </AstryxSegmentedControl>
   );
 }
 

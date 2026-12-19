@@ -431,9 +431,14 @@ export function VirtualizedSubtitleList({
                   utteranceId={utterance.utterance_id}
                   onMeasure={handleMeasure}
                 >
+                  <div className="pb-2">
                   <article
                     data-utterance-id={utterance.utterance_id}
-                    className="group flex items-start gap-2.5 border-b border-[var(--border-subtle)] py-3.5 transition-colors duration-[130ms]"
+                    className={`kl-subtitle-card group flex items-start gap-2.5 rounded-[var(--radius-panel)] px-3.5 py-3 ${
+                      isRowSelected
+                        ? "!border-[var(--accent-border)] !bg-[color-mix(in_srgb,var(--accent-soft)_58%,var(--bg-surface))]"
+                        : ""
+                    }`}
                   >
                     {/* Left meta: compact timestamp + audio clip replay */}
                     <div className="flex w-[54px] shrink-0 flex-col items-end gap-1 pt-1.5">
@@ -521,7 +526,7 @@ export function VirtualizedSubtitleList({
                           className={`mt-1.5 leading-relaxed ${
                             displayMode === "translated_only"
                               ? "text-[18px] font-medium text-[var(--text-primary)]"
-                              : "text-[15.5px] text-[var(--text-primary)] opacity-85"
+                              : "border-l-2 border-[var(--accent-border)] pl-2.5 text-[15.5px] text-[var(--text-primary)] opacity-88"
                           }`}
                         >
                           {utterance.translation || "正在翻译…"}
@@ -535,6 +540,7 @@ export function VirtualizedSubtitleList({
                       )}
                     </div>
                   </article>
+                  </div>
                 </SubtitleRowMeasurer>
               );
             })}

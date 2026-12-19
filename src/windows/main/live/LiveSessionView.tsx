@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Banner as AstryxBanner } from "@astryxdesign/core/Banner";
 import {
   Check,
   ChevronDown,
@@ -8,7 +9,6 @@ import {
   Settings,
   SlidersHorizontal,
   Trash2,
-  X,
 } from "lucide-react";
 import {
   type AnchorRectLike,
@@ -16,7 +16,7 @@ import {
   type WordLookupSavePayload,
   type WordLookupSentenceContext,
 } from "@/components";
-import { Button, EmptyState, IconButton, Popover } from "@/design-system";
+import { Badge, Button, EmptyState, IconButton, Popover } from "@/design-system";
 import type {
   AppConfig,
   ScenePreset,
@@ -392,7 +392,8 @@ export function LiveSessionView({
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Minimal Subtle Subtitle Micro-Bar: Scene Selector + Furigana | Conditional Preview + Clear */}
-      <div className="mx-auto flex w-full max-w-4xl shrink-0 items-center justify-between gap-2 px-5 pt-3 text-xs">
+      <div className="mx-auto w-full max-w-4xl shrink-0 px-5 pt-3 text-xs">
+        <div className="kl-microbar-surface flex items-center justify-between gap-2 rounded-[var(--radius-panel)] px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <Popover
             open={sceneMenuOpen}
@@ -523,6 +524,7 @@ export function LiveSessionView({
             </IconButton>
           )}
         </div>
+        </div>
       </div>
 
       {/* Collapsible Low-Overhead Target Window Preview (Default Collapsed) */}
@@ -550,31 +552,48 @@ export function LiveSessionView({
       ) : (
         <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 items-center justify-center px-5 py-6">
           <EmptyState
-            className="w-full max-w-md"
-            icon={<Radio className="h-4 w-4" strokeWidth={1.5} />}
+            className="w-full max-w-lg"
+            icon={<Radio className="h-5 w-5" strokeWidth={1.6} />}
             title={
               runtime.audioStatus.running
                 ? "正在监听声音，等待说话…"
-                : "准备就绪"
+                : "实时字幕已就绪"
             }
             description={
               runtime.audioStatus.running
-                ? "检测到人声后会自动显示字幕；点击任意日语词可查词义与读音。"
-                : "在下方选好声音来源和字幕翻译模式，点击「开始字幕」即可开始。"
+                ? "检测到人声后会自动显示双语字幕；点击任意日语词可查看词典与 AI 语境解析。"
+                : "在下方选好声音来源与翻译模式，点击「开始字幕」即可启动实时识别。"
             }
             action={
-              !config.appearance.onboarding_completed ? (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  leftIcon={
-                    <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  }
-                  onClick={onNavigateSettings}
-                >
-                  前往初始配置
-                </Button>
-              ) : undefined
+              <div className="flex flex-col items-center gap-3">
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <Badge tone="accent">
+                    场景 · {activePreset?.name ?? "偶像直播"}
+                  </Badge>
+                  <Badge tone="neutral">
+                    {config.asr.provider === "local_whisper"
+                      ? "本地 Whisper"
+                      : config.asr.provider === "deepgram"
+                        ? "Deepgram 流式"
+                        : "云端转录"}
+                  </Badge>
+                  <Badge tone={config.translation.enabled ? "live" : "neutral"}>
+                    {config.translation.enabled ? "实时翻译已开启" : "仅显示原文"}
+                  </Badge>
+                </div>
+                {!config.appearance.onboarding_completed && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    leftIcon={
+                      <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    }
+                    onClick={onNavigateSettings}
+                  >
+                    前往初始配置
+                  </Button>
+                )}
+              </div>
             }
           />
         </div>
@@ -583,32 +602,25 @@ export function LiveSessionView({
       {/* Gentle non-blocking guidance when bilingual translation is enabled without an API key */}
       {missingApiKey && !keyNoticeDismissed && (
         <div className="shrink-0 px-4 pt-1">
-          <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[color-mix(in_srgb,var(--status-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_10%,transparent)] px-3 py-2 text-xs text-[var(--text-primary)]">
-            <div className="flex min-w-0 items-center gap-2">
-              <KeyRound
-                className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]"
-                strokeWidth={1.6}
-              />
-              <span className="truncate">
-                已开启字幕翻译，填写「{effectiveEndpoint.name}」的 API 密钥后即可自动显示译文（本地模型无需密钥）
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={onNavigateTranslationSettings}
-              >
-                去设置翻译
-              </Button>
-              <IconButton
-                size="sm"
-                aria-label="关闭提示"
-                onClick={() => setKeyNoticeDismissed(true)}
-              >
-                <X className="h-3.5 w-3.5" strokeWidth={1.6} />
-              </IconButton>
-            </div>
+          <div className="mx-auto w-full max-w-4xl">
+            <AstryxBanner
+              status="warning"
+              container="card"
+              icon={<KeyRound className="h-4 w-4" strokeWidth={1.6} />}
+              title={`已开启字幕翻译，填写「${effectiveEndpoint.name}」的 API 密钥后即可自动显示译文（本地模型无需密钥）`}
+              isDismissable
+              dismissLabel="关闭提示"
+              onDismiss={() => setKeyNoticeDismissed(true)}
+              endContent={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={onNavigateTranslationSettings}
+                >
+                  去设置翻译
+                </Button>
+              }
+            />
           </div>
         </div>
       )}

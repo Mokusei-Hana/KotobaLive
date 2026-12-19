@@ -130,6 +130,8 @@
 
 ### 开发者本地构建
 
+需要生成 Windows 安装包和便携包时，请参阅 [Windows 本地编译指南](BUILD_WINDOWS.md)，其中包含可直接复制的 PowerShell 命令、更新公钥与 CUDA 组件配置。
+
 **环境要求**：
 - Node.js 20+ 与 pnpm 9+
 - Rust 1.82+（`x86_64-pc-windows-msvc`）

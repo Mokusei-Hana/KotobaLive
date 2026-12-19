@@ -2,6 +2,12 @@
 
 面向 Gemini 的接入说明。Rust 模块 `src-tauri/src/update` 管理任务、策略和持久化。任何窗口都只需订阅事件和调用命令，不需要实现下载、验签、文件操作、定时器或进程控制。界面尚未接入。
 
+## Windows 卸载
+
+安装版从 Windows「已安装的应用」或安装目录的 uninstall.exe 卸载。默认保留用户数据，勾选删除应用数据并再次确认后才执行完全卸载。便携版右键 Uninstall.ps1，选择「使用 PowerShell 运行」，按提示选择保留或删除数据。完全卸载包含模型、CUDA、媒体组件、配置、学习记录和缓存。请先退出程序并等待更新完成。
+
+NSIS 和便携包共用 src-tauri/windows/Uninstall.ps1。更新器只替换签名清单中的文件，不替换卸载器。旧安装需要用新版安装包覆盖安装一次才能更新卸载逻辑，旧便携包可从新版便携包复制该脚本。清理时保留无法识别的更新文件，若存在 journal.json，须先启动应用完成回滚。
+
 ## Tauri v2 契约
 
 所有命令通过 `invoke` 调用。参数用 camelCase，返回结构和事件字段用 snake_case。除 `update_status` 返回快照外，其他命令返回 `Promise<void>`。失败沿用项目 `{code:string, message:string}`，包括 INVALID_INPUT、IO_ERROR、JSON_ERROR、ASR_ERROR。互斥、字幕运行等前置条件拒绝时保留已有状态，直接展示调用错误。检查、下载失败另有 failed 事件。不要解析中文错误来决定是否强制重启。

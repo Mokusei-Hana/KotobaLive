@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Banner as AstryxBanner } from "@astryxdesign/core/Banner";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
@@ -36,7 +37,6 @@ import {
   Square,
   Sun,
   Unlock,
-  X,
 } from "lucide-react";
 import {
   Badge,
@@ -719,15 +719,18 @@ export function AppShell({
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
+    <div className="kl-main-ambient flex h-screen flex-col overflow-hidden text-[var(--text-primary)]">
       {/* Unified 50px Header — Plan A+C (No Admin Sidebar) */}
-      <header className="sticky top-0 z-30 grid h-[50px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-window)] px-4">
+      <header className="kl-main-header sticky top-0 z-30 grid h-[50px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-[var(--border-subtle)] px-4">
         {/* Left: Brand Identity + LiveDot */}
         <div className="flex min-w-0 items-center gap-2">
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-solid)] text-[var(--accent-on-solid)]">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-solid)] text-[var(--accent-on-solid)] shadow-[0_2px_8px_-2px_color-mix(in_srgb,var(--accent-solid)_55%,transparent)]">
             <AudioLines className="h-3.5 w-3.5" strokeWidth={1.7} />
           </span>
-          <span className="truncate text-[13.5px] font-semibold tracking-tight">
+          <span
+            className="truncate text-[13.5px] font-bold tracking-tight"
+            style={{ fontFamily: "var(--font-heading, var(--font-sans))" }}
+          >
             KotobaLive
           </span>
           <LiveDot
@@ -843,75 +846,67 @@ export function AppShell({
 
       {/* Non-intrusive Ready-to-Restart Update Bar (Standard Mode only) */}
       {showReadyBanner && (
-        <div
-          role="status"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--status-live)_26%,transparent)] bg-[color-mix(in_srgb,var(--status-live)_8%,transparent)] px-4 py-2 text-xs"
-        >
-          <div className="flex min-w-0 items-center gap-2 text-[var(--text-primary)]">
-            <RotateCw
-              className="h-3.5 w-3.5 shrink-0 text-[var(--status-live)]"
-              strokeWidth={1.7}
-            />
-            <span className="truncate">
-              新版本{" "}
-              <strong className="kl-font-mono">
-                v{updateStatus.target ?? ""}
-              </strong>{" "}
-              已准备就绪，重启后即可完成安装。
-              {isCaptureRunning && (
-                <span className="ml-1.5 text-[var(--status-warn-text)]">
-                  （请先停止实时字幕）
-                </span>
-              )}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Button size="sm" variant="ghost" onClick={openUpdatePanel}>
-              查看详情
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={updateBusyAction !== null}
-              loading={updateBusyAction === "defer"}
-              onClick={() => {
-                void deferUpdate()
-                  .then(() =>
-                    onNotice?.("已推迟更新，可在「设置 → 系统与更新」随时重启安装"),
-                  )
-                  .catch((err) =>
-                    onNotice?.(null, `操作失败：${(err as Error).message}`),
-                  );
-              }}
-            >
-              稍后
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={isCaptureRunning || updateBusyAction !== null}
-              loading={updateBusyAction === "restart"}
-              title={
-                isCaptureRunning
-                  ? "请先停止实时字幕后再重启更新"
-                  : "立即重启并安装更新"
-              }
-              onClick={() => {
-                void restartUpdate().catch((err) =>
-                  onNotice?.(null, `重启更新失败：${(err as Error).message}`),
-                );
-              }}
-            >
-              立即重启
-            </Button>
-            <IconButton
-              size="sm"
-              aria-label="收起更新提示"
-              onClick={() => dismissUpdateBanner(bannerKey)}
-            >
-              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </IconButton>
-          </div>
+        <div className="shrink-0 px-4 pt-2">
+          <AstryxBanner
+            status="success"
+            container="card"
+            icon={<RotateCw className="h-4 w-4" strokeWidth={1.7} />}
+            title={
+              <span>
+                新版本{" "}
+                <strong className="kl-font-mono">
+                  v{updateStatus.target ?? ""}
+                </strong>{" "}
+                已准备就绪，重启后即可完成安装
+                {isCaptureRunning ? "（请先停止实时字幕）" : ""}
+              </span>
+            }
+            isDismissable
+            dismissLabel="收起更新提示"
+            onDismiss={() => dismissUpdateBanner(bannerKey)}
+            endContent={
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button size="sm" variant="ghost" onClick={openUpdatePanel}>
+                  查看详情
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={updateBusyAction !== null}
+                  loading={updateBusyAction === "defer"}
+                  onClick={() => {
+                    void deferUpdate()
+                      .then(() =>
+                        onNotice?.("已推迟更新，可在「设置 → 系统与更新」随时重启安装"),
+                      )
+                      .catch((err) =>
+                        onNotice?.(null, `操作失败：${(err as Error).message}`),
+                      );
+                  }}
+                >
+                  稍后
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={isCaptureRunning || updateBusyAction !== null}
+                  loading={updateBusyAction === "restart"}
+                  title={
+                    isCaptureRunning
+                      ? "请先停止实时字幕后再重启更新"
+                      : "立即重启并安装更新"
+                  }
+                  onClick={() => {
+                    void restartUpdate().catch((err) =>
+                      onNotice?.(null, `重启更新失败：${(err as Error).message}`),
+                    );
+                  }}
+                >
+                  立即重启
+                </Button>
+              </div>
+            }
+          />
         </div>
       )}
 

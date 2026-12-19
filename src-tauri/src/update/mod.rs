@@ -351,7 +351,7 @@ fn diff(base: &Path, data: &Path, portable: bool, feed: &Feed) -> Vec<Asset> {
             }
             let dest = f.target(base, data);
             match f.kind {
-                Kind::Cuda => fs::read_to_string(dest).ok().as_deref() != Some(&f.sha256),
+                Kind::Cuda => !releases::cuda_complete(dest.parent().unwrap(), &f.sha256),
                 _ => !f.matches(&dest),
             }
         })

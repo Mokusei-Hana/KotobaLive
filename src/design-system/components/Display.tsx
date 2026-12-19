@@ -1,4 +1,9 @@
 import type { HTMLAttributes, ReactNode } from "react";
+import {
+  Badge as AstryxBadge,
+  type BadgeVariant as AstryxBadgeVariant,
+} from "@astryxdesign/core/Badge";
+import { Card as AstryxCard } from "@astryxdesign/core/Card";
 
 export type BadgeTone = "neutral" | "accent" | "live" | "warn" | "danger";
 
@@ -9,15 +14,12 @@ export interface BadgeProps {
   className?: string;
 }
 
-const BADGE_STYLES: Record<BadgeTone, string> = {
-  neutral:
-    "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
-  accent:
-    "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)]",
-  live: "bg-[color-mix(in_srgb,var(--status-live)_13%,transparent)] text-[var(--status-live-text)] border-[color-mix(in_srgb,var(--status-live)_30%,transparent)]",
-  warn: "bg-[color-mix(in_srgb,var(--status-warn)_13%,transparent)] text-[var(--status-warn-text)] border-[color-mix(in_srgb,var(--status-warn)_30%,transparent)]",
-  danger:
-    "bg-[color-mix(in_srgb,var(--status-danger)_13%,transparent)] text-[var(--status-danger-text)] border-[color-mix(in_srgb,var(--status-danger)_30%,transparent)]",
+const BADGE_VARIANT_MAP: Record<BadgeTone, AstryxBadgeVariant> = {
+  neutral: "neutral",
+  accent: "purple",
+  live: "green",
+  warn: "yellow",
+  danger: "red",
 };
 
 export function Badge({
@@ -27,12 +29,12 @@ export function Badge({
   className = "",
 }: BadgeProps) {
   return (
-    <span
-      className={`kl-tabular inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium leading-tight ${BADGE_STYLES[tone]} ${className}`}
-    >
-      {icon}
-      {children}
-    </span>
+    <AstryxBadge
+      variant={BADGE_VARIANT_MAP[tone]}
+      icon={icon}
+      label={children}
+      className={`kl-tabular ${className}`}
+    />
   );
 }
 
@@ -89,24 +91,25 @@ export function EmptyState({
   className = "",
 }: EmptyStateProps) {
   return (
-    <div
-      className={`flex flex-col items-center justify-center gap-2 rounded-[var(--radius-panel)] border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-6 py-8 text-center ${className}`}
+    <AstryxCard
+      padding={6}
+      className={`kl-astryx-empty-card flex flex-col items-center justify-center gap-2.5 !rounded-[16px] text-center ${className}`}
     >
       {icon && (
-        <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] shadow-[0_6px_16px_-6px_var(--accent-soft-strong)]">
           {icon}
         </div>
       )}
-      <p className="text-[13px] font-medium text-[var(--text-primary)]">
+      <p className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
         {title}
       </p>
       {description && (
-        <p className="max-w-sm text-xs text-[var(--text-secondary)]">
+        <p className="max-w-sm text-xs leading-relaxed text-[var(--text-secondary)]">
           {description}
         </p>
       )}
-      {action && <div className="mt-1">{action}</div>}
-    </div>
+      {action && <div className="mt-1.5">{action}</div>}
+    </AstryxCard>
   );
 }
 

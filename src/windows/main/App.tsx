@@ -1,4 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Theme } from "@astryxdesign/core/theme";
+import { stoneTheme } from "@astryxdesign/theme-stone";
 import type { WordLookupSavePayload } from "@/components";
 import { Button, Toast, broadcastThemePreview, useThemeSync } from "@/design-system";
 import {
@@ -877,7 +879,7 @@ export function MainApp({
   const toastTone = errorMessage ? "danger" : "info";
 
   return (
-    <>
+    <Theme theme={stoneTheme} mode={resolvedMode}>
       {tauriMode && !configLoaded && bootstrapError && (
         <div
           role="alert"
@@ -1027,6 +1029,6 @@ export function MainApp({
         tone={toastTone}
         onDismiss={() => setNotice(null, null)}
       />
-    </>
+    </Theme>
   );
 }
