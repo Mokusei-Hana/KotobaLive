@@ -441,8 +441,8 @@ export function VirtualizedSubtitleList({
                     }`}
                   >
                     {/* Left meta: compact timestamp + audio clip replay */}
-                    <div className="flex w-[54px] shrink-0 flex-col items-end gap-1 pt-1.5">
-                      <time className="kl-tabular kl-font-mono text-[10.5px] leading-none text-[var(--text-muted)] opacity-75">
+                    <div className="flex w-[66px] shrink-0 flex-col items-end gap-1.5 pt-1">
+                      <time className="kl-tabular kl-font-mono rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium leading-none text-[var(--accent-text)]">
                         {formatClockTime(utterance.timestamp_ms)}
                       </time>
 

@@ -80,17 +80,30 @@ html:not(.overlay-window)[data-mode="dark"] {
   box-shadow: 0 1px 0 var(--border-subtle);
 }
 
-/* Astryx SegmentedControl compact desktop sizing */
+/* Astryx SegmentedControl compact desktop sizing & concentric border-radius */
 .kl-astryx-segmented {
   font-size: 12px;
+  border-radius: 10px !important;
+  padding: 3px !important;
+}
+
+.kl-astryx-segmented .astryx-segmented-control-item {
+  border-radius: 7px !important;
 }
 
 .kl-astryx-segmented-pill {
-  border-radius: 999px;
+  border-radius: 9999px !important;
+  padding: 3px !important;
+}
+
+.kl-astryx-segmented-pill .astryx-segmented-control-item {
+  border-radius: 9999px !important;
 }
 
 /* Stone elevated floating control dock */
 .kl-astryx-dock {
+  --astryx-card-padding: 0px;
+  padding: 10px 14px !important;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   box-shadow:

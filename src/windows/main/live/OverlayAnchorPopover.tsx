@@ -259,9 +259,9 @@ export function OverlayAnchorPopover({
           }`}
         >
           {anchor.active && anchor.auto_hidden ? (
-            <EyeOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+            <EyeOff className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />
           ) : (
-            <Magnet className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+            <Magnet className="h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400" strokeWidth={1.7} />
           )}
           <span className="max-w-[110px] truncate">
             {anchor.active ? shortAnchorLabel(anchor) : "字幕吸附"}

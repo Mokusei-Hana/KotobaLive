@@ -22,27 +22,27 @@ const SECTION_ITEMS: readonly SegmentedTabItem<SettingsSectionId>[] = [
   {
     value: "appearance",
     label: "外观与悬浮窗",
-    icon: <Palette className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <Palette className="h-3.5 w-3.5 text-pink-500 dark:text-pink-400" strokeWidth={1.7} />,
   },
   {
     value: "asr",
     label: "语音识别",
-    icon: <AudioLines className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <AudioLines className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />,
   },
   {
     value: "translation",
     label: "翻译与 AI 解析",
-    icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <Languages className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />,
   },
   {
     value: "dictionaries",
     label: "离线词典",
-    icon: <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <BookOpen className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />,
   },
   {
     value: "system",
     label: "系统与更新",
-    icon: <Keyboard className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <Keyboard className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />,
   },
 ];
 

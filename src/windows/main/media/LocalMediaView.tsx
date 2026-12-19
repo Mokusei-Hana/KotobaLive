@@ -474,19 +474,40 @@ export function LocalMediaView({
 
         <div className="flex shrink-0 items-center gap-1.5">
           {!playback && controller.selectedJob && (
-            <Button
-              size="sm"
-              variant="secondary"
-              loading={controller.openingPlayer}
-              disabled={Boolean(
-                controller.capabilities && !controller.capabilities.libmpv,
-              )}
-              leftIcon={<Play className="h-3 w-3" strokeWidth={1.8} />}
-              onClick={() => void handleOpenPlayer("embedded")}
-              className="!h-7 !px-2 !text-[11.5px]"
-            >
-              内嵌播放
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={controller.openingPlayer}
+                disabled={Boolean(
+                  controller.capabilities && !controller.capabilities.libmpv,
+                )}
+                leftIcon={<Play className="h-3 w-3" strokeWidth={1.8} />}
+                onClick={() => void handleOpenPlayer("embedded")}
+                title={
+                  controller.capabilities && !controller.capabilities.libmpv
+                    ? "缺少 libmpv-2.dll，无法播放；仍可浏览与导出已识别字幕"
+                    : "在主窗口内嵌打开播放器"
+                }
+                className="!h-7 !px-2.5 !text-[11.5px]"
+              >
+                内嵌播放
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={controller.openingPlayer}
+                disabled={Boolean(
+                  controller.capabilities && !controller.capabilities.libmpv,
+                )}
+                leftIcon={<ExternalLink className="h-3 w-3" strokeWidth={1.6} />}
+                onClick={() => void handleOpenPlayer("detached")}
+                title="以独立原生窗口打开播放器"
+                className="!h-7 !px-2 !text-[11.5px]"
+              >
+                独立窗口
+              </Button>
+            </>
           )}
           <Button
             size="sm"

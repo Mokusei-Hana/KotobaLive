@@ -119,9 +119,11 @@ export function MediaPlaybackDock({
 
   const canOpenPlayer = Boolean(selectedJob) && (!capabilities || capabilities.libmpv);
 
-  if (!playback && !selectedJob) return null;
+  // Hide the bottom playback dock when no player session is active so it never blocks the subtitle list.
+  // Users can launch embedded or detached playback directly from the top toolbar.
+  if (!playback) return null;
 
-  const activeSubtitles = playback?.subtitles ?? videoSubtitles;
+  const activeSubtitles = playback.subtitles ?? videoSubtitles;
   const durationMs = playback?.duration_ms || playbackMedia?.duration_ms || 0;
   const effectivePosMs = draggingMs ?? positionMs;
   const progressPct =

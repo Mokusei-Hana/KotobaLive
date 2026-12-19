@@ -194,12 +194,12 @@ export function AppearanceSection({
                   },
                   {
                     value: "light",
-                    label: "星幕浅色",
+                    label: "浅色",
                     icon: <Sun className="h-3.5 w-3.5" strokeWidth={1.5} />,
                   },
                   {
                     value: "dark",
-                    label: "夜幕深色",
+                    label: "深色",
                     icon: <Moon className="h-3.5 w-3.5" strokeWidth={1.5} />,
                   },
                 ]}

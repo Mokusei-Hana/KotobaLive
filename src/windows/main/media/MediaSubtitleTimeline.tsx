@@ -200,12 +200,12 @@ const SubtitleRow = memo(function SubtitleRow({
           void onEnsureTokens(trimmedText);
         }
       }}
-      className={`group flex items-start gap-2.5 rounded-[var(--radius-panel)] border px-3 py-2 transition-[background-color,border-color] duration-[130ms] ${
+      className={`group flex items-start gap-2.5 rounded-[var(--radius-panel)] border px-3 py-2 transition-[background-color,border-color,box-shadow] duration-[130ms] ${
         isActive
-          ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[0_2px_10px_-6px_var(--accent-soft-strong)]"
           : cue.isPreview
             ? "border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/75"
-            : "border-transparent bg-[var(--bg-surface)] hover:border-[var(--border-subtle)]"
+            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent-border)] hover:shadow-[0_4px_14px_-10px_rgba(15,23,42,0.16)]"
       }`}
     >
       {/* Clickable Timestamp -> Seek */}
@@ -213,10 +213,10 @@ const SubtitleRow = memo(function SubtitleRow({
         type="button"
         onClick={() => onSeekToCue(cue.start_ms)}
         title={`点击跳转到 ${formatMediaTime(cue.start_ms)}`}
-        className={`kl-tabular kl-font-mono mt-0.5 shrink-0 cursor-pointer rounded-[6px] px-1.5 py-0.5 text-[11px] transition-colors ${
+        className={`kl-tabular kl-font-mono mt-0.5 shrink-0 cursor-pointer rounded-full border px-2 py-0.5 text-[11px] font-medium transition-[background-color,border-color,color] duration-[130ms] ${
           isActive
-            ? "bg-[var(--accent-solid)] font-semibold text-[var(--accent-on-solid)]"
-            : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+            ? "border-transparent bg-[var(--accent-solid)] font-semibold text-[var(--accent-on-solid)] shadow-[0_2px_6px_-2px_var(--accent-solid)]"
+            : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-soft-strong)]"
         }`}
       >
         {formatMediaTime(cue.start_ms)}
@@ -249,10 +249,10 @@ const SubtitleRow = memo(function SubtitleRow({
 
         {displayMode !== "original_only" && cue.translation && (
           <p
-            className={`mt-0.5 text-[13px] leading-relaxed break-words ${
+            className={`mt-1 text-[13px] leading-relaxed break-words ${
               displayMode === "translated_only"
                 ? "text-[var(--text-primary)]"
-                : "text-[var(--text-secondary)]"
+                : "border-l-2 border-[var(--accent-border)] pl-2 text-[var(--text-secondary)]"
             }`}
           >
             {cue.translation}

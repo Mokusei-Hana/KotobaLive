@@ -408,8 +408,8 @@ export function LiveSessionView({
                 className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,border-color] duration-[130ms] hover:border-[var(--border-strong)] cursor-pointer"
               >
                 <ActivePresetIcon
-                  className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]"
-                  strokeWidth={1.6}
+                  className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400"
+                  strokeWidth={1.7}
                 />
                 <span className="max-w-[120px] truncate">
                   {activePreset?.name ?? "偶像直播"}
@@ -505,7 +505,7 @@ export function LiveSessionView({
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <MonitorPlay className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+              <MonitorPlay className="h-3.5 w-3.5 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />
               <span>{previewOpen ? "收起预览" : "窗口预览"}</span>
             </button>
           )}

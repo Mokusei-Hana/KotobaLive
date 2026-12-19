@@ -250,8 +250,7 @@ export function LiveControlDock({
 
         {/* Single-row primary consumer control dock */}
         <AstryxCard
-          padding={0}
-          className="kl-astryx-dock flex flex-wrap items-center gap-2 !rounded-[var(--radius-window)] px-3 py-2.5 lg:flex-nowrap"
+          className="kl-astryx-dock flex flex-wrap items-center gap-2.5 !rounded-[16px] lg:flex-nowrap"
         >
           {/* 1. Sound source selector + target slot (pre-spaced 18px icon slot for Stage 4) + 48px level bar */}
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -266,22 +265,32 @@ export function LiveControlDock({
                 {
                   value: "process_loopback",
                   label: "指定软件",
-                  icon: <AppWindow className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                  icon: (
+                    <AppWindow
+                      className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400"
+                      strokeWidth={1.7}
+                    />
+                  ),
                 },
                 {
                   value: "system_device",
                   label: "电脑声音",
                   icon: (
                     <MonitorSpeaker
-                      className="h-3.5 w-3.5"
-                      strokeWidth={1.5}
+                      className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400"
+                      strokeWidth={1.7}
                     />
                   ),
                 },
                 {
                   value: "microphone",
                   label: "麦克风",
-                  icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                  icon: (
+                    <Mic
+                      className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400"
+                      strokeWidth={1.7}
+                    />
+                  ),
                 },
               ]}
             />
