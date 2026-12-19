@@ -3,6 +3,7 @@ import type {
   ReactNode,
   SelectHTMLAttributes,
 } from "react";
+import { Switch as AstryxSwitch } from "@astryxdesign/core/Switch";
 import { ChevronDown } from "lucide-react";
 
 export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
@@ -116,48 +117,17 @@ export function Switch({
   description,
   disabled = false,
   "aria-label": ariaLabel,
-  "aria-labelledby": ariaLabelledBy,
 }: SwitchProps) {
+  const hasVisibleLabel = Boolean(label);
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={ariaLabel}
-      aria-labelledby={ariaLabelledBy}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className="group inline-flex items-center gap-2.5 text-left disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
-    >
-      <span
-        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-[160ms] ${
-          checked
-            ? "border-transparent bg-[var(--accent-solid)]"
-            : "border-[var(--border-strong)] bg-[var(--bg-subtle)]"
-        }`}
-      >
-        <span
-          className={`inline-block h-3.5 w-3.5 rounded-full transition-transform duration-[160ms] ${
-            checked
-              ? "translate-x-[17px] bg-[var(--accent-on-solid)]"
-              : "translate-x-[2px] bg-[var(--text-muted)]"
-          }`}
-        />
-      </span>
-      {(label || description) && (
-        <span className="flex flex-col">
-          {label && (
-            <span className="text-[13px] font-medium text-[var(--text-primary)]">
-              {label}
-            </span>
-          )}
-          {description && (
-            <span className="text-[11.5px] text-[var(--text-muted)]">
-              {description}
-            </span>
-          )}
-        </span>
-      )}
-    </button>
+    <AstryxSwitch
+      value={checked}
+      onChange={(next) => onChange(next)}
+      label={label ?? ariaLabel ?? "开关"}
+      isLabelHidden={!hasVisibleLabel}
+      description={description}
+      isDisabled={disabled}
+      labelPosition="end"
+    />
   );
 }

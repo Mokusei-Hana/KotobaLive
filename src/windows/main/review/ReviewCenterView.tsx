@@ -76,17 +76,17 @@ export function ReviewCenterView({
             {
               value: "history",
               label: "会话历史",
-              icon: <History className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              icon: <History className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />,
             },
             {
               value: "vocab",
               label: "生词本",
-              icon: <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              icon: <BookOpen className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />,
             },
             {
               value: "flashcards",
               label: "闪卡复习",
-              icon: <Layers className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              icon: <Layers className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />,
               badge: dueCount > 0 ? dueCount : undefined,
             },
           ]}

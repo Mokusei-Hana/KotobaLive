@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      check_only:
+        description: "Verify release credentials without building or publishing"
+        type: boolean
+        default: false
       tag_label:
         description: "Dry-run artifact version label (workflow_dispatch does not publish a GitHub Release)"
         required: false
@@ -14,17 +18,46 @@ on:
 permissions:
   contents: read
 
+env:
+  RESOURCE_REPO: ${{ github.repository_owner }}/KotobaLive-Resources
+  KOTOBA_UPDATE_PUBLIC_KEY: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY }}
+
 jobs:
+  credentials:
+    runs-on: ubuntu-latest
+    steps:
+      - if: inputs.check_only || github.event_name == 'push'
+        name: Check signing key against the client public key
+        env:
+          KOTOBA_UPDATE_PRIVATE_KEY: ${{ secrets.KOTOBA_UPDATE_PRIVATE_KEY }}
+        run: |
+          node -e 'const key = require("node:crypto").createPrivateKey(process.env.KOTOBA_UPDATE_PRIVATE_KEY);
+            const raw = Buffer.from(require("node:crypto").createPublicKey(key).export({format:"jwk"}).x, "base64url");
+            if(key.asymmetricKeyType !== "ed25519" || raw.toString("hex") !== process.env.KOTOBA_UPDATE_PUBLIC_KEY)
+              throw Error("Signing key mismatch")'
+      - if: inputs.check_only || github.event_name == 'push'
+        name: Check resource repository access
+        env:
+          GH_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
+        run: |
+          test "$(gh api "repos/$RESOURCE_REPO" --jq '.permissions.push')" = true
+          gh release list -R "$RESOURCE_REPO" --limit 1
+
   build:
+    needs: credentials
+    if: inputs.check_only != true
     name: Build Windows
     runs-on: windows-latest
     outputs:
+      channel: ${{ steps.metadata.outputs.channel }}
       tag: ${{ steps.metadata.outputs.tag }}
       version: ${{ steps.metadata.outputs.version }}
       cuda: ${{ steps.component.outputs.asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release metadata
         id: metadata
@@ -86,6 +119,16 @@ jobs:
             throw "Official release tag '$tag' (version '$version') does not match tauri.conf.json / Cargo.toml version '$tauriVersion'."
           }
 
+          $channel = "stable"
+          if ($isTag) {
+            if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-beta\.[1-9]\d*)?$') { throw "Expected vX.Y.Z or vX.Y.Z-beta.N" }
+            $branch = "main"
+            if ($tag.Contains("-beta.")) { $branch = "beta"; $channel = "beta" }
+            if ((git rev-parse HEAD) -ne (git rev-parse "origin/$branch")) { throw "Tag must point to $branch HEAD" }
+            if ($env:KOTOBA_UPDATE_PUBLIC_KEY -cnotmatch '^[0-9a-f]{64}$') { throw "Missing Ed25519 public key" }
+            if ((Get-Content package.json -Raw | ConvertFrom-Json).version -cne $version) { throw "package.json version mismatch" }
+          }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$tauriVersion" >> $env:GITHUB_OUTPUT
 
@@ -100,12 +143,10 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid CUDA version" }
           $asset = "KotobaLive_CUDA_${version}_x64.tar.xz"
           "asset=$asset" >> $env:GITHUB_OUTPUT
-          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json -NoEnumerate
-          $existing = $(foreach ($page in $pages) { foreach ($release in $page) {
-            if (!$release.draft -and $release.assets.name -contains $asset) { $release }
-          } }) | Select-Object -First 1
-          if ($existing) {
-            gh release download $existing.tag_name --pattern $asset --dir src-tauri/target/packages
+          $tag = "cuda-v$version"
+          $tags = gh api --paginate "repos/$env:RESOURCE_REPO/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name'
+          if ($tags -contains $tag) {
+            gh release download $tag -R $env:RESOURCE_REPO --pattern $asset --dir src-tauri/target/packages
             "reuse=true" >> $env:GITHUB_OUTPUT
           }
 
@@ -316,17 +357,26 @@ jobs:
 
       - run: cargo test --locked
         working-directory: src-tauri
+      - run: node scripts/test-update.mjs
       - run: pnpm tauri build --bundles nsis
       - run: python scripts/package.py app
+      - name: Prepare incremental files and channel metadata
+        shell: pwsh
+        run: |
+          $env:RELEASE_NOTES = git log -1 --pretty=%s
+          node scripts/update-feed.mjs
 
-      - name: Verify NSIS contents
+      - name: Verify application contents
         shell: pwsh
         run: |
           $listing = 7z l (Get-Item src-tauri/target/packages/*-setup.exe).FullName | Out-String
           foreach ($file in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','LICENSE','BUILTIN_DICT_LICENSE.md') {
             if (!$listing.Contains($file)) { throw "Missing $file" }
           }
-          if ($listing -match 'cublas|cudart|cuda_worker') { throw "CUDA leaked into the app" }
+          $listing += 7z l (Get-Item src-tauri/target/packages/*-portable.zip).FullName | Out-String
+          if ($listing -match 'cublas|cudart|cuda_worker|ffmpeg\.exe|ffprobe\.exe|libmpv-2\.dll|KotobaLive_Media_') {
+            throw "Optional runtime leaked into the app"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -336,35 +386,38 @@ jobs:
             src-tauri/target/packages/*-portable.zip
             src-tauri/target/packages/${{ steps.component.outputs.asset }}
             src-tauri/target/packages/SHA256SUMS.txt
+            src-tauri/target/packages/delta-*
+            src-tauri/target/packages/feed-payload.json
           if-no-files-found: error
 
   release:
     needs: build
+    concurrency: publish-${{ needs.build.outputs.channel }}
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
+      CHANNEL: ${{ needs.build.outputs.channel }}
       RELEASE_TAG: ${{ needs.build.outputs.tag }}
       RELEASE_VERSION: ${{ needs.build.outputs.version }}
       CUDA_ASSET: ${{ needs.build.outputs.cuda }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: kotobalive-${{ needs.build.outputs.tag }}-windows-x64
           path: release-dist
+      - name: Sign immutable update metadata
+        working-directory: release-dist
+        env:
+          KOTOBA_UPDATE_PRIVATE_KEY: ${{ secrets.KOTOBA_UPDATE_PRIVATE_KEY }}
+        run: node ../scripts/update-feed.mjs sign
       - name: Verify and publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RESOURCE_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
         working-directory: release-dist
-        run: |
-          set -euo pipefail
-          sha256sum --check SHA256SUMS.txt
-          assets=("KotobaLive_${RELEASE_VERSION}_x64-setup.exe" "KotobaLive_${RELEASE_VERSION}_x64-portable.zip" "$CUDA_ASSET" SHA256SUMS.txt)
-          notes="Both the installer and portable ZIP include CPU inference. Select CUDA during setup or in ASR settings for automatic installation. For offline use import $CUDA_ASSET in either edition. Keep the NVIDIA driver up to date. No Toolkit required."
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release already exists. Preserve its published binaries and embedded component digest."
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "KotobaLive $RELEASE_TAG" --notes "$notes"
-          fi
+        run: bash ../scripts/publish-release.sh

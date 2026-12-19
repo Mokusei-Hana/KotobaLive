@@ -17,6 +17,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "002_history_and_vocab",
         include_str!("../../migrations/002_history_and_vocab.sql"),
     ),
+    (
+        3,
+        "003_media",
+        include_str!("../../migrations/003_media.sql"),
+    ),
 ];
 
 #[derive(Clone)]

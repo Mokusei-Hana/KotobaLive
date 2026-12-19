@@ -865,12 +865,98 @@ export type GithubNetwork = {
   url?: string;
 };
 
+export interface SpeedTestResult {
+  ok: boolean;
+  /** 首字节响应延迟（毫秒） */
+  latency_ms: number | null;
+  /** 实测下载速率（字节/秒） */
+  bytes_per_sec: number | null;
+  /** 实际命中的节点或主机名（可选） */
+  resolved_host?: string | null;
+  /** 附加说明或失败原因 */
+  message?: string | null;
+}
+
+export interface ModelSourceSpeedTestInput {
+  mirror_mode: ModelMirrorMode;
+  custom_mirror_url?: string | null;
+  proxy_mode: ProxyMode;
+  custom_proxy_url?: string | null;
+}
+
 export interface ComponentStatus {
   installed: boolean;
   supported: boolean;
   device: string | null;
   version: string;
   bytes: number;
+}
+
+export type MediaComponentAction =
+  | "enable" | "disable" | "update" | "repair" | "remove" | "pause" | "resume";
+
+export interface MediaComponentStatus {
+  enabled: boolean;
+  installed_version: string | null;
+  has_files: boolean;
+  version: string;
+  bytes: number;
+  downloaded: number;
+  phase: "idle" | "checking" | "downloading" | "paused" | "installing" | "removing" | "failed";
+  restart_required: boolean;
+  message: string;
+  error: string | null;
+  retry: MediaComponentAction | null;
+}
+
+export type UpdateChannel = "stable" | "beta";
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "feed_unavailable"
+  | "current"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "deferred"
+  | "restarting"
+  | "applied"
+  | "rolled_back"
+  | "failed";
+
+export type UpdateAssetKind = "app" | "resource" | "model" | "cuda";
+
+export interface UpdateAsset {
+  kind: UpdateAssetKind;
+  name: string;
+  version: string;
+  asset: string;
+  tag: string | null;
+  sha256: string;
+  size: number;
+}
+
+export interface UpdateSettings {
+  channel: UpdateChannel;
+  automatic: boolean;
+  sequence: [number, number];
+}
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  settings: UpdateSettings;
+  portable: boolean;
+  configured: boolean;
+  current: string;
+  target: string | null;
+  notes: string;
+  changes: UpdateAsset[];
+  file: string;
+  downloaded: number;
+  total: number;
+  fallback: boolean;
+  message: string;
 }
 
 export type ModelDownloadStatus =
@@ -915,6 +1001,167 @@ export function parseAppError(err: unknown): SerializedAppError {
     code: "UNKNOWN_ERROR",
     message: typeof err === "string" ? err : String(err),
   };
+}
+
+// ---- Local Media Types (docs/LOCAL_MEDIA.md) ----
+
+export interface MediaCapabilities {
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  libmpv: boolean;
+  block_ms: number;
+}
+
+export interface MediaTrack {
+  index: number;
+  codec: string;
+  language: string | null;
+  title: string | null;
+  channels: number;
+  sample_rate: number;
+}
+
+export interface MediaInfo {
+  id: string;
+  path: string;
+  duration_ms: number;
+  format: string;
+  video_codec: string | null;
+  width: number;
+  height: number;
+  tracks: MediaTrack[];
+}
+
+export type MediaLayout = "embedded" | "detached";
+
+export interface MediaViewport {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type MediaSubtitleMode =
+  | "off"
+  | "original_only"
+  | "translated_only"
+  | "bilingual";
+
+export interface MediaVideoStyle {
+  font_family: string;
+  font_size: number;
+  translation_size: number;
+  original_color: string;
+  translation_color: string;
+  outline_color: string;
+  outline_width: number;
+  bottom_margin: number;
+  bold: boolean;
+}
+
+export interface MediaVideoSubtitles {
+  mode: MediaSubtitleMode;
+  style: MediaVideoStyle;
+}
+
+export interface MediaPosition {
+  session_id: number;
+  revision: number;
+  position_ms: number;
+}
+
+export interface MediaPlayback extends MediaPosition {
+  media_id: string;
+  track: number;
+  duration_ms: number;
+  paused: boolean;
+  speed: number;
+  volume: number;
+  ended: boolean;
+  layout: MediaLayout;
+  fullscreen: boolean;
+  subtitle_job_id: string | null;
+  subtitles: MediaVideoSubtitles;
+}
+
+export type MediaControlAction =
+  | { type: "play" | "pause" | "close" | "status" }
+  | { type: "seek" | "speed" | "volume" | "track"; value: number }
+  | { type: "layout"; value: MediaLayout }
+  | { type: "fullscreen"; value: boolean }
+  | { type: "subtitle_job"; value: string }
+  | {
+      type: "subtitles";
+      value: {
+        mode?: MediaSubtitleMode;
+        style?: Partial<MediaVideoStyle>;
+      };
+    };
+
+export type MediaJobMode = "watch" | "full";
+export type MediaJobAction = "pause" | "resume" | "cancel" | "watch" | "full";
+export type MediaJobStatus =
+  | "queued"
+  | "running"
+  | "waiting"
+  | "blocked"
+  | "paused"
+  | "cancelled"
+  | "completed"
+  | "failed";
+
+export interface MediaError {
+  code: string;
+  message: string;
+}
+
+export interface MediaSubtitleCounts {
+  committed_count: number;
+  preview_count: number;
+  subtitle_revision: number;
+}
+
+export interface MediaJob extends MediaSubtitleCounts {
+  id: string;
+  media_id: string;
+  track: number;
+  translate: boolean;
+  language: string;
+  mode: MediaJobMode;
+  status: MediaJobStatus;
+  total: number;
+  completed: number;
+  current_block: number | null;
+  error: MediaError | null;
+}
+
+export interface MediaCue {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  translation: string | null;
+}
+
+export interface MediaCueEvent extends MediaSubtitleCounts {
+  job_id: string;
+  block: number;
+  cues: MediaCue[];
+}
+
+export interface MediaSubtitleSnapshot extends MediaSubtitleCounts {
+  job_id: string;
+  preview_block: number | null;
+  preview: MediaCue[];
+  committed: MediaCue[];
+}
+
+export interface MediaOpenArgs {
+  mediaId: string;
+  track: number;
+  jobId?: string;
+  layout?: MediaLayout;
+  viewport?: MediaViewport | null;
 }
 
 export const ipc = {
@@ -1128,10 +1375,44 @@ export const ipc = {
     invoke<LocalModelInfo>("asr_import_local_model", { path, name }),
   componentStatus: () => invoke<ComponentStatus>("component_status"),
   githubTest: (network: GithubNetwork) => invoke<void>("github_test", { network }),
+  /** 预留给后端实现：测试 GitHub / CUDA / 软件更新下载源的延迟与下载速度 */
+  githubSpeedTest: (network: GithubNetwork) =>
+    invoke<SpeedTestResult>("github_speed_test", { network }),
+  /** 预留给后端实现：测试 Whisper 模型下载源（官方 / HF-Mirror / 自定义 + 代理）的延迟与下载速度 */
+  modelSourceSpeedTest: (input: ModelSourceSpeedTestInput) =>
+    invoke<SpeedTestResult>("asr_model_source_speed_test", { input }),
+  exportLogs: () => invoke<boolean>("export_logs"),
+  openIssue: () => invoke<void>("open_issue"),
+  onCudaStage: (handler: (stage: string) => void) =>
+    listen<string>("cuda:stage", (e) => handler(e.payload)),
   componentAction: (action: string, path?: string) =>
     invoke<string>("component_action", { action, path }),
   onGithubProgress: (handler: (event: ModelDownloadProgressEvent) => void) =>
     listen<ModelDownloadProgressEvent>("github:progress", (e) => handler(e.payload)),
+
+  updateStatus: () => invoke<UpdateStatus>("update_status"),
+  updateConfigure: (channel: UpdateChannel, automatic: boolean) =>
+    invoke<void>("update_configure", { channel, automatic }),
+  updateCheck: () => invoke<void>("update_check"),
+  updateDownload: (options?: {
+    components?: string[];
+    allowDowngrade?: boolean;
+  }) =>
+    invoke<void>("update_download", {
+      ...(options?.components !== undefined
+        ? { components: options.components }
+        : {}),
+      ...(options?.allowDowngrade !== undefined
+        ? { allowDowngrade: options.allowDowngrade }
+        : {}),
+    }),
+  updateDefer: () => invoke<void>("update_defer"),
+  updateRestart: () => invoke<void>("update_restart"),
+  updateDiscard: () => invoke<void>("update_discard"),
+  onUpdateState: (
+    handler: (status: UpdateStatus) => void,
+  ): Promise<UnlistenFn> =>
+    listen<UpdateStatus>("update:state", (e) => handler(e.payload)),
   asrGetBackendInfo: () => invoke<ActiveBackendInfo>("asr_get_backend_info"),
   asrSelectBackend: (preference: LocalComputeBackend) =>
     invoke<ActiveBackendInfo>("asr_select_backend", { preference }),
@@ -1313,4 +1594,83 @@ export const ipc = {
       defaultName: defaultName ?? null,
       extension: extension ?? null,
     }),
+
+  // ---- Local Media (docs/LOCAL_MEDIA.md) ----
+  mediaComponentStatus: () => invoke<MediaComponentStatus>("media_component_status"),
+  mediaComponentAction: (action: MediaComponentAction) =>
+    invoke<void>("media_component_action", { action }),
+  onMediaComponent: (handler: (status: MediaComponentStatus) => void) =>
+    listen<MediaComponentStatus>("media:component", (event) => handler(event.payload)),
+
+  mediaCapabilities: () => invoke<MediaCapabilities>("media_capabilities"),
+  mediaImport: (path: string) => invoke<MediaInfo>("media_import", { path }),
+  mediaInfo: (mediaId: string) => invoke<MediaInfo>("media_info", { mediaId }),
+  mediaOpen: (args: MediaOpenArgs) =>
+    invoke<MediaPlayback>("media_open", {
+      mediaId: args.mediaId,
+      track: args.track,
+      ...(args.jobId !== undefined ? { jobId: args.jobId } : {}),
+      ...(args.layout !== undefined ? { layout: args.layout } : {}),
+      ...(args.viewport !== undefined && args.viewport !== null
+        ? { viewport: args.viewport }
+        : {}),
+    }),
+  mediaControl: (action: MediaControlAction, sessionId?: number) =>
+    invoke<MediaPlayback | null>("media_control", {
+      action,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    }),
+  mediaViewport: (sessionId: number, rect: MediaViewport | null) =>
+    invoke<void>("media_viewport", { sessionId, rect }),
+  mediaAudioClip: (
+    mediaId: string,
+    track: number,
+    startMs: number,
+    endMs: number,
+  ) =>
+    invoke<ArrayBuffer>("media_audio_clip", {
+      mediaId,
+      track,
+      startMs,
+      endMs,
+    }),
+  mediaStart: (args: {
+    mediaId: string;
+    track: number;
+    translate: boolean;
+    mode: MediaJobMode;
+  }) => invoke<MediaJob>("media_start", args),
+  mediaJobs: () => invoke<MediaJob[]>("media_jobs"),
+  mediaJobControl: (jobId: string, action: MediaJobAction) =>
+    invoke<MediaJob>("media_job_control", { jobId, action }),
+  mediaSubtitles: (jobId: string, startMs?: number, endMs?: number) =>
+    invoke<MediaCue[]>("media_subtitles", {
+      jobId,
+      ...(startMs !== undefined ? { startMs } : {}),
+      ...(endMs !== undefined ? { endMs } : {}),
+    }),
+  mediaSubtitleSnapshot: (jobId: string) =>
+    invoke<MediaSubtitleSnapshot>("media_subtitle_snapshot", { jobId }),
+  mediaExport: (jobId: string, path: string) =>
+    invoke<number>("media_export", { jobId, path }),
+  onMediaPlayback: (
+    handler: (playback: MediaPlayback | null) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaPlayback | null>("media:playback", (e) => handler(e.payload)),
+  onMediaPosition: (
+    handler: (position: MediaPosition) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaPosition>("media:position", (e) => handler(e.payload)),
+  onMediaJob: (handler: (job: MediaJob) => void): Promise<UnlistenFn> =>
+    listen<MediaJob>("media:job", (e) => handler(e.payload)),
+  onMediaPreview: (
+    handler: (event: MediaCueEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaCueEvent>("media:preview", (e) => handler(e.payload)),
+  onMediaSubtitles: (
+    handler: (event: MediaCueEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<MediaCueEvent>("media:subtitles", (e) => handler(e.payload)),
+  onMediaCompleted: (handler: (job: MediaJob) => void): Promise<UnlistenFn> =>
+    listen<MediaJob>("media:completed", (e) => handler(e.payload)),
 };

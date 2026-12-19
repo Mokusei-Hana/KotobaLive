@@ -68,17 +68,26 @@
 
 ## 下载与安装
 
-[GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 提供两种内置 CPU 的主程序、可选的 CUDA 组件以及 `SHA256SUMS.txt`。
+[正式版下载](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) · [Beta 下载](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=beta+-delta+-updates) · [CUDA 组件](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases?q=cuda-v) · [本地媒体组件](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases/tag/pack-media-v1.0.0) · [模型与可选包](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases)
+
+选择版本页的安装包或便携 ZIP，用同页的 `SHA256SUMS.txt` 校验。Beta 请选择 `vX.Y.Z-beta.N`。以 `updates-`、`delta-` 开头的页面仅供自动更新使用。
+
+**旧版迁移**　v0.1.3-beta.1 至 beta.3 使用旧更新地址，请手动安装 [beta.4](https://github.com/Mokusei-Hana/KotobaLive-Resources/releases/tag/v0.1.3-beta.4) 或更高版本。便携版请完全退出后替换程序文件，保留原有 `data` 目录。随后可在「设置 → 系统与更新」选择 Beta 通道。
 
 | 版本类型 | 发布产物 | 硬件与驱动要求 | 数据与模型存储位置 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **安装版（NSIS）** | `KotobaLive_<版本>_x64-setup.exe` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `%APPDATA%\com.kotobalive.app\` | 日常桌面开箱即用，自动创建开始菜单快捷方式，当前用户安装无需管理员权限 |
 | **便携版（`.zip`）** | `KotobaLive_<版本>_x64-portable.zip` | 所有 Windows 10/11 (x64 AVX2) 电脑，**无显卡要求** | `<程序目录>\data\`（含 `config.json`、`app.db`、`dictionaries.db`、`models/`、`audio_cache/` 与 `webview2/`） | 任意电脑解压即用、不写系统用户目录、适合 U 盘/移动硬盘或整目录打包迁移 |
 | CUDA 组件 | `KotobaLive_CUDA_<组件版本>_x64.tar.xz` | NVIDIA 计算能力 ≥ 7.5，兼容 CUDA 12.6 的驱动 | 数据目录下的 `components/` | 两种主程序共用同一个下载包，无需 Toolkit |
+| 本地媒体组件 | `KotobaLive_Media_1.0.0_x64.tar.xz` | Windows x64，生成字幕另需本地 Whisper 模型 | 数据目录下的 `components/media/` | 离线播放本地音视频、切换音轨、生成和导出字幕 |
+
+**本地媒体（从 beta.4 起可选）**　首次引导或「设置 → 系统与更新」中打开开关，后台会下载约 39.2 MiB 的 FFmpeg、FFprobe 和 libmpv，自动校验并安装。安装期间仍可使用实时字幕。组件就绪后才会显示「本地媒体」入口。
+
+在同一处可暂停、续传、更换下载网络、重试、检查并更新或修复。禁用会保留组件，卸载仅清理组件文件，保留原片、字幕、任务历史、模型和配置。若提示待重启，请从托盘完全退出后重新打开。
 
 首次引导或「语音识别 → 本地」中选择 CUDA 即可下载、校验并安装，也可直接导入完整的 `.tar.xz` 文件。升级便携版时保留 `data` 目录即可复用组件。GitHub 下载支持直连、镜像前缀、系统代理及 HTTP/SOCKS5 代理。程序更新下载后请与官方校验值核对，再手动运行或解压。
 
-> **便携模式机制**：启动时自动检测 `KotobaLive.exe` 同级目录是否存在 `portable` 或 `portable.txt` 标记文件（便携版压缩包均已内置空 `portable` 文件）。你随时可以在「**设置 → 快捷键与存储**」中查看当前运行模式（安装版 / 便携版）与实际数据目录路径。
+> **便携模式机制**：启动时自动检测 `KotobaLive.exe` 同级目录是否存在 `portable` 或 `portable.txt` 标记文件（便携版压缩包均已内置空 `portable` 文件）。你随时可以在「**设置 → 系统与更新**」中查看当前运行模式（安装版 / 便携版）与实际数据目录路径。
 
 > **WebView2 运行时说明**：Windows 11 与常规 Windows 10 均已自带 Microsoft Edge WebView2 Runtime。NSIS 安装包已集成自动引导器；若在精简版系统上直接运行便携版提示缺少 WebView2，可前往微软官方页面下载安装 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。
 
@@ -92,7 +101,7 @@
 | **处理器** | 支持 `AVX2 + FMA + F16C` 指令集的 x86-64 处理器（2014 年后主流 Intel / AMD CPU） |
 | **单应用进程捕获** | 需 **Windows 10 Build ≥ 20348** 或 **Windows 11**。消费版 Windows 10 22H2（Build 19045）低于该版本，应用会自动探测并在用户确认后降级为**整机输出环回**（麦克风模式全版本可用）。 |
 | **全屏与反作弊边界** | 仅使用标准 Windows DWM 透明置顶窗口，**不进行 DLL 注入或 DirectX / OpenGL Hook**。支持浏览器全屏直播与**无边框窗口化全屏（Borderless Fullscreen）**游戏；独占全屏请切为无边框全屏。虽无进程注入行为，仍不作绝对反作弊兼容性承诺，游玩强内核级反作弊竞技网游前请自行确认策略。 |
-| **首次开箱轻引导** | 首次启动自动弹出可跳过的 **3 步开箱轻引导**，依次完成语音识别方式（本地模型/云端）、可选翻译 API 与音源/悬浮窗配置，随时可在「设置 → 快捷键与存储」重跑。 |
+| **首次开箱轻引导** | 首次启动自动弹出可跳过的 **3 步开箱轻引导**，依次完成语音识别方式（本地模型/云端）、可选翻译 API 与音源/悬浮窗配置，随时可在「设置 → 系统与更新」重跑。 |
 
 ### 实测性能摘要（Release 构建）
 
@@ -115,11 +124,13 @@
 ## 快速开始与本地构建
 
 ### 下载发布版
-1. 在 [GitHub Releases](https://github.com/Mokusei-Hana/KotobaLive/releases) 下载安装版或便携版。
+1. 在 [正式版下载页](https://github.com/Mokusei-Hana/KotobaLive/releases/latest) 下载安装版或便携版。
 2. 启动后跟随 **3 步开箱轻引导**（随时可跳过）配置识别与翻译。
 3. 在「预设与术语」中添加常看偶像团/主播的专有名词，回到「实时」页选择浏览器或游戏音频源即可开播。
 
 ### 开发者本地构建
+
+需要生成 Windows 安装包和便携包时，请参阅 [Windows 本地编译指南](BUILD_WINDOWS.md)，其中包含可直接复制的 PowerShell 命令、更新公钥与 CUDA 组件配置。
 
 **环境要求**：
 - Node.js 20+ 与 pnpm 9+

@@ -1,4 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Theme } from "@astryxdesign/core/theme";
+import { stoneTheme } from "@astryxdesign/theme-stone";
 import type { WordLookupSavePayload } from "@/components";
 import { Button, Toast, broadcastThemePreview, useThemeSync } from "@/design-system";
 import {
@@ -15,6 +17,8 @@ import {
   parseAppError,
 } from "@/lib/ipc";
 import { useAppStore } from "@/stores/appStore";
+import { useMediaRuntime } from "@/stores/mediaComponentStore";
+import { useUpdateStore } from "@/stores/updateStore";
 import {
   AppShell,
   FALLBACK_APP_CONFIG,
@@ -27,6 +31,7 @@ import {
   type LiveSessionViewProps,
   ProcessLoopbackFallbackDialog,
 } from "./live";
+import { LocalMediaView } from "./media";
 import { OnboardingFlow } from "./onboarding";
 import { PresetsCenterView } from "./presets";
 import { ReviewCenterView } from "./review";
@@ -172,6 +177,11 @@ export function MainApp({
   } = useAppStore();
 
   const [activeTab, setActiveTab] = useState<MainNavTab>("live");
+  const mediaReady = useMediaRuntime(setNotice);
+  useEffect(() => {
+    if (!mediaReady && activeTab === "media") setActiveTab("live");
+  }, [activeTab, mediaReady]);
+
   const [settingsSection, setSettingsSection] =
     useState<SettingsSectionId>("appearance");
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -293,11 +303,24 @@ export function MainApp({
       })
       .catch(() => () => {});
 
+    const unlistenUpdate = useUpdateStore
+      .getState()
+      .observe()
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return () => {};
+        }
+        return fn;
+      })
+      .catch(() => () => {});
+
     return () => {
       disposed = true;
       void unlistenVis.then((fn) => fn());
       void unlistenLock.then((fn) => fn());
       void unlistenOpenSettings.then((fn) => fn());
+      void unlistenUpdate.then((fn) => fn());
     };
   }, [
     applyRemoteOverlayLocked,
@@ -856,7 +879,7 @@ export function MainApp({
   const toastTone = errorMessage ? "danger" : "info";
 
   return (
-    <>
+    <Theme theme={stoneTheme} mode={resolvedMode}>
       {tauriMode && !configLoaded && bootstrapError && (
         <div
           role="alert"
@@ -890,6 +913,8 @@ export function MainApp({
         onToggleOverlayLocked={handleToggleOverlayLocked}
         runtime={runtime}
         dueReviewCount={effectiveDueReviewCount}
+        onOpenUpdateSettings={() => openSettingsSection("system")}
+        onNotice={setNotice}
         liveView={
           <LiveSessionView
             config={effectiveConfig}
@@ -908,6 +933,22 @@ export function MainApp({
             isSavedVocab={isSavedVocab}
           />
         }
+        mediaView={mediaReady && (
+          <LocalMediaView
+            config={effectiveConfig}
+            occluded={onboardingOpen || runtime.fallbackDialog.open}
+            onToggleFurigana={handleToggleFurigana}
+            onNavigateAsrSettings={() => openSettingsSection("asr")}
+            onNavigateTranslationSettings={() =>
+              openSettingsSection("translation")
+            }
+            onNavigateDictionarySettings={() =>
+              openSettingsSection("dictionaries")
+            }
+            onVocabMutated={refreshDueReviewCount}
+            onNotice={setNotice}
+          />
+        )}
         presetsView={
           <PresetsCenterView
             config={effectiveConfig}
@@ -941,6 +982,9 @@ export function MainApp({
               resolvedThemeMode={resolvedMode}
               appDataDir={health?.app_data_dir}
               isPortable={health?.is_portable}
+              isCaptureRunning={
+                runtime.audioStatus.running || runtime.captureBusy
+              }
               initialSection={settingsSection}
               onPatchConfig={handlePatchConfig}
               onSetTheme={handleSetTheme}
@@ -985,6 +1029,6 @@ export function MainApp({
         tone={toastTone}
         onDismiss={() => setNotice(null, null)}
       />
-    </>
+    </Theme>
   );
 }

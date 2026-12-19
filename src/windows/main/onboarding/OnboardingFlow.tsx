@@ -1,3 +1,4 @@
+import { MediaComponentCard } from "../settings/shared/MediaComponentCard";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -252,7 +253,8 @@ export function OnboardingFlow({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
+      // A nested dialog (for example download settings) handles its own Escape.
+      if (event.key === "Escape" && !busy && document.querySelectorAll('[role="dialog"][aria-modal="true"]').length === 1) {
         void handleSkip();
       }
     };
@@ -717,6 +719,8 @@ export function OnboardingFlow({
                   ]}
                 />
               </div>
+
+              <MediaComponentCard compact github={config.github} onPatchConfig={onPatchConfig} onNotice={onNotice} />
 
               {asrMode === "local" ? (
                 <LocalWhisperModelManager

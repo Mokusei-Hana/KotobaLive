@@ -1376,16 +1376,27 @@ impl ModelManager {
 
             if verify_ggml_magic {
                 let check_path = part_path.to_path_buf();
-                let valid = tokio::task::spawn_blocking(move || has_valid_ggml_magic(&check_path))
-                    .await
-                    .map_err(|e| {
-                        DownloadAttemptError::Failed(format!("模型文件头校验任务异常: {e}"))
-                    })?
-                    .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
+                let hosted = if active_source.is_none() {
+                    let name = final_path.file_name().unwrap_or_default().to_string_lossy();
+                    hosted_model(&name).map_err(|e| DownloadAttemptError::Failed(e.to_string()))?
+                } else {
+                    None
+                };
+                let valid = tokio::task::spawn_blocking(move || {
+                    if let Some(model) = hosted {
+                        if crate::releases::verified(&check_path, &model.sha256).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    has_valid_ggml_magic(&check_path)
+                })
+                .await
+                .map_err(|e| DownloadAttemptError::Failed(format!("模型校验任务异常: {e}")))?
+                .map_err(|e| DownloadAttemptError::Failed(e.to_string()))?;
                 if !valid {
                     remove_part_and_meta_async(part_path).await;
                     return Err(DownloadAttemptError::Failed(
-                        "下载内容不是有效的 Whisper GGML 模型文件（文件头校验失败），已清理临时文件"
+                        "Whisper GGML 模型文件头或摘要校验失败，已清理临时文件"
                             .to_string(),
                     ));
                 }
@@ -1736,12 +1747,25 @@ pub fn rewrite_hf_url(official_url: &str, mirror_base: &str) -> AppResult<String
     Ok(parsed.to_string())
 }
 
+#[derive(Deserialize)]
+struct HostedModel {
+    name: String,
+    tag: String,
+    sha256: String,
+}
+
+fn hosted_model(name: &str) -> AppResult<Option<HostedModel>> {
+    let models: Vec<HostedModel> =
+        serde_json::from_str(include_str!("../../../scripts/update-models.json"))?;
+    Ok(models.into_iter().find(|model| model.name == name))
+}
+
 fn resolve_model_download_targets(
     spec: &PresetModelSpec,
     network: &ModelDownloadNetworkConfig,
 ) -> AppResult<Vec<DownloadTarget>> {
-    match network.model_mirror {
-        ModelMirrorMode::Official => Ok(vec![
+    let mut targets = match network.model_mirror {
+        ModelMirrorMode::Official => vec![
             DownloadTarget {
                 url: spec.download_url.to_string(),
                 source: Some(ModelMirrorMode::Official),
@@ -1750,8 +1774,8 @@ fn resolve_model_download_targets(
                 url: spec.mirror_url.to_string(),
                 source: Some(ModelMirrorMode::HfMirror),
             },
-        ]),
-        ModelMirrorMode::HfMirror => Ok(vec![
+        ],
+        ModelMirrorMode::HfMirror => vec![
             DownloadTarget {
                 url: spec.mirror_url.to_string(),
                 source: Some(ModelMirrorMode::HfMirror),
@@ -1760,20 +1784,33 @@ fn resolve_model_download_targets(
                 url: spec.download_url.to_string(),
                 source: Some(ModelMirrorMode::Official),
             },
-        ]),
+        ],
         ModelMirrorMode::Custom => {
-            let custom_base = network
-                .custom_mirror_url
-                .as_deref()
-                .unwrap_or("")
-                .trim();
+            let custom_base = network.custom_mirror_url.as_deref().unwrap_or("").trim();
             let rewritten = rewrite_hf_url(spec.download_url, custom_base)?;
-            Ok(vec![DownloadTarget {
+            vec![DownloadTarget {
                 url: rewritten,
                 source: Some(ModelMirrorMode::Custom),
-            }])
+            }]
+        }
+    };
+    if network.model_mirror == ModelMirrorMode::Official {
+        if let Some(model) = hosted_model(spec.file_name)? {
+            targets.insert(
+                0,
+                DownloadTarget {
+                    url: format!(
+                        "{}/releases/download/{}/{}",
+                        crate::releases::RESOURCES,
+                        model.tag,
+                        model.name
+                    ),
+                    source: None,
+                },
+            );
         }
     }
+    Ok(targets)
 }
 
 pub fn resolve_model_download_urls(
@@ -2374,7 +2411,7 @@ mod tests {
             },
         )
         .expect("official urls");
-        assert_eq!(official_urls, vec![spec.download_url, spec.mirror_url]);
+        assert!(official_urls.ends_with(&[spec.download_url.to_owned(), spec.mirror_url.to_owned()]));
 
         let mirror_urls = resolve_model_download_urls(
             spec,

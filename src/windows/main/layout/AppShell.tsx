@@ -6,16 +6,21 @@ import {
   useRef,
   useState,
 } from "react";
+import { Banner as AstryxBanner } from "@astryxdesign/core/Banner";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   AppWindow,
+  ArrowDownToLine,
   AudioLines,
   BookOpen,
   Check,
   Eye,
   EyeOff,
+  Film,
   History,
   Languages,
+  Loader2,
   Lock,
   Maximize2,
   Mic,
@@ -25,6 +30,7 @@ import {
   Moon,
   Play,
   Radio,
+  RotateCw,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -50,6 +56,8 @@ import type {
   SubtitleDisplayMode,
   ThemeMode,
 } from "@/lib/ipc";
+import { getUpdateBannerKey, isUpdateDowngrade } from "@/lib/updateUtils";
+import { useUpdateStore } from "@/stores/updateStore";
 import {
   type AudioSourceKind,
   type MainNavTab,
@@ -74,8 +82,14 @@ export interface AppShellProps {
   runtime: WorkbenchRuntime;
   /** Optional due-review badge count for Review tab (T12 / T14a integration hook). */
   dueReviewCount?: number;
+  /** Navigate directly to Settings -> System & Updates section. */
+  onOpenUpdateSettings?: () => void;
+  /** Optional toast notice handler for quick update actions. */
+  onNotice?: (status: string | null, error?: string | null) => void;
   /** Live tab content. */
   liveView: ReactNode;
+  /** Local media tab content. */
+  mediaView?: ReactNode;
   /** Presets & Glossary tab content. */
   presetsView: ReactNode;
   /** Optional Review tab override (T14a). */
@@ -163,7 +177,10 @@ export function AppShell({
   onToggleOverlayLocked,
   runtime,
   dueReviewCount,
+  onOpenUpdateSettings,
+  onNotice,
   liveView,
+  mediaView,
   presetsView,
   reviewView,
   settingsView,
@@ -177,6 +194,87 @@ export function AppShell({
   const savedStandardSizeRef = useRef<{ width: number; height: number } | null>(
     null,
   );
+
+  const updateStatus = useUpdateStore((s) => s.status);
+  const updateBusyAction = useUpdateStore((s) => s.busyAction);
+  const dismissedBannerKey = useUpdateStore((s) => s.dismissedBannerKey);
+  const deferUpdate = useUpdateStore((s) => s.defer);
+  const restartUpdate = useUpdateStore((s) => s.restart);
+  const dismissUpdateBanner = useUpdateStore((s) => s.dismissBanner);
+
+  const isCaptureRunning = runtime.audioStatus.running || runtime.captureBusy;
+  const openUpdatePanel = useCallback(() => {
+    if (onOpenUpdateSettings) {
+      onOpenUpdateSettings();
+    } else {
+      onTabChange("settings");
+    }
+  }, [onOpenUpdateSettings, onTabChange]);
+
+  const updatePill = useMemo(() => {
+    if (!updateStatus.configured) return null;
+    switch (updateStatus.phase) {
+      case "available": {
+        const downgrade = isUpdateDowngrade(
+          updateStatus.current,
+          updateStatus.target,
+        );
+        return {
+          label: downgrade
+            ? `可回退 v${updateStatus.target ?? ""}`
+            : `新版本 v${updateStatus.target ?? ""}`,
+          tone: downgrade ? ("warn" as const) : ("accent" as const),
+          icon: <ArrowDownToLine className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      }
+      case "downloading": {
+        const pct =
+          updateStatus.total > 0
+            ? Math.min(
+                100,
+                Math.round((updateStatus.downloaded / updateStatus.total) * 100),
+              )
+            : null;
+        return {
+          label: pct !== null ? `更新中 ${pct}%` : "下载更新…",
+          tone: "accent" as const,
+          icon: (
+            <Loader2
+              className="h-3 w-3 shrink-0 animate-spin"
+              strokeWidth={1.8}
+            />
+          ),
+        };
+      }
+      case "ready":
+        return {
+          label: "待重启更新",
+          tone: "live" as const,
+          icon: <RotateCw className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      case "deferred":
+        return {
+          label: "待重启更新",
+          tone: "warn" as const,
+          icon: <RotateCw className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      case "rolled_back":
+        return {
+          label: "更新已回滚",
+          tone: "danger" as const,
+          icon: <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.7} />,
+        };
+      default:
+        return null;
+    }
+  }, [updateStatus]);
+
+  const bannerKey = getUpdateBannerKey(updateStatus);
+  const showReadyBanner =
+    updateStatus.configured &&
+    updateStatus.phase === "ready" &&
+    activeTab !== "settings" &&
+    dismissedBannerKey !== bannerKey;
 
   const activePreset = useMemo(
     () =>
@@ -284,17 +382,23 @@ export function AppShell({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [toggleCompanionMode]);
 
+  const mediaReady = Boolean(mediaView);
   const navItems: SegmentedTabItem<MainNavTab>[] = useMemo(
     () => [
       {
         value: "live",
         label: "实时",
-        icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.5} />,
+        icon: <Radio className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400" strokeWidth={1.7} />,
       },
+      ...(mediaReady ? [{
+        value: "media" as const,
+        label: "本地媒体",
+        icon: <Film className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />,
+      }] : []),
       {
         value: "review",
         label: "回顾",
-        icon: <History className="h-3.5 w-3.5" strokeWidth={1.5} />,
+        icon: <History className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />,
         badge:
           dueReviewCount !== undefined && dueReviewCount > 0
             ? dueReviewCount
@@ -303,15 +407,15 @@ export function AppShell({
       {
         value: "presets",
         label: "预设与术语",
-        icon: <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />,
+        icon: <SlidersHorizontal className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />,
       },
       {
         value: "settings",
         label: "设置",
-        icon: <Settings className="h-3.5 w-3.5" strokeWidth={1.5} />,
+        icon: <Settings className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" strokeWidth={1.7} />,
       },
     ],
-    [dueReviewCount],
+    [dueReviewCount, mediaReady],
   );
 
   const connectionAlert = useMemo(
@@ -577,9 +681,9 @@ export function AppShell({
               onClick={onToggleOverlayVisible}
             >
               {overlayVisible ? (
-                <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Eye className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />
               ) : (
-                <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <EyeOff className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" strokeWidth={1.6} />
               )}
             </IconButton>
 
@@ -592,9 +696,9 @@ export function AppShell({
               onClick={onToggleOverlayLocked}
             >
               {overlayLocked ? (
-                <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Lock className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />
               ) : (
-                <Unlock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Unlock className="h-3.5 w-3.5 text-teal-500 dark:text-teal-400" strokeWidth={1.6} />
               )}
             </IconButton>
 
@@ -602,7 +706,7 @@ export function AppShell({
               size="sm"
               variant="secondary"
               active
-              leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+              leftIcon={<Maximize2 className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />}
               onClick={toggleCompanionMode}
               title="展开完整主窗口（Ctrl+Shift+M）"
             >
@@ -615,15 +719,18 @@ export function AppShell({
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
+    <div className="kl-main-ambient flex h-screen flex-col overflow-hidden text-[var(--text-primary)]">
       {/* Unified 50px Header — Plan A+C (No Admin Sidebar) */}
-      <header className="sticky top-0 z-30 grid h-[50px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-window)] px-4">
+      <header className="kl-main-header sticky top-0 z-30 grid h-[50px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-[var(--border-subtle)] px-4">
         {/* Left: Brand Identity + LiveDot */}
         <div className="flex min-w-0 items-center gap-2">
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-solid)] text-[var(--accent-on-solid)]">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-solid)] text-[var(--accent-on-solid)] shadow-[0_2px_8px_-2px_color-mix(in_srgb,var(--accent-solid)_55%,transparent)]">
             <AudioLines className="h-3.5 w-3.5" strokeWidth={1.7} />
           </span>
-          <span className="truncate text-[13.5px] font-semibold tracking-tight">
+          <span
+            className="truncate text-[13.5px] font-bold tracking-tight"
+            style={{ fontFamily: "var(--font-heading, var(--font-sans))" }}
+          >
             KotobaLive
           </span>
           <LiveDot
@@ -646,7 +753,7 @@ export function AppShell({
           items={navItems}
         />
 
-        {/* Right: Alert (if any) + Theme + Overlay + Lock + Mini Mode */}
+        {/* Right: Alert (if any) + Update Pill + Theme + Overlay + Lock + Mini Mode */}
         <div className="flex min-w-0 items-center justify-end gap-1.5">
           {connectionAlert && (
             <Badge
@@ -655,6 +762,26 @@ export function AppShell({
             >
               {connectionAlert.label}
             </Badge>
+          )}
+
+          {updatePill && (
+            <button
+              type="button"
+              onClick={openUpdatePanel}
+              title="点击前往「设置 → 系统与更新」查看更新详情"
+              className={`kl-tabular inline-flex h-7 max-w-[140px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-opacity hover:opacity-85 ${
+                updatePill.tone === "live"
+                  ? "border-[color-mix(in_srgb,var(--status-live)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-live)_13%,transparent)] text-[var(--status-live-text)]"
+                  : updatePill.tone === "warn"
+                    ? "border-[color-mix(in_srgb,var(--status-warn)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-warn)_13%,transparent)] text-[var(--status-warn-text)]"
+                    : updatePill.tone === "danger"
+                      ? "border-[color-mix(in_srgb,var(--status-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--status-danger)_13%,transparent)] text-[var(--status-danger-text)]"
+                      : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+              }`}
+            >
+              {updatePill.icon}
+              <span className="truncate">{updatePill.label}</span>
+            </button>
           )}
 
           <IconButton
@@ -666,11 +793,11 @@ export function AppShell({
             onClick={onCycleTheme}
           >
             {config.theme === "system" ? (
-              <Monitor className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Monitor className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />
             ) : config.theme === "dark" ? (
-              <Moon className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Moon className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" strokeWidth={1.7} />
             ) : (
-              <Sun className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Sun className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />
             )}
           </IconButton>
 
@@ -683,9 +810,9 @@ export function AppShell({
             onClick={onToggleOverlayVisible}
           >
             {overlayVisible ? (
-              <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Eye className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />
             ) : (
-              <EyeOff className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <EyeOff className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" strokeWidth={1.6} />
             )}
           </IconButton>
 
@@ -698,16 +825,16 @@ export function AppShell({
             onClick={onToggleOverlayLocked}
           >
             {overlayLocked ? (
-              <Lock className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Lock className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />
             ) : (
-              <Unlock className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <Unlock className="h-3.5 w-3.5 text-teal-500 dark:text-teal-400" strokeWidth={1.6} />
             )}
           </IconButton>
 
           <Button
             size="sm"
             variant="secondary"
-            leftIcon={<Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
+            leftIcon={<Minimize2 className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />}
             onClick={toggleCompanionMode}
             title="切换为迷你控制条（Ctrl+Shift+M）"
             className="ml-0.5"
@@ -717,9 +844,76 @@ export function AppShell({
         </div>
       </header>
 
+      {/* Non-intrusive Ready-to-Restart Update Bar (Standard Mode only) */}
+      {showReadyBanner && (
+        <div className="shrink-0 px-4 pt-2">
+          <AstryxBanner
+            status="success"
+            container="card"
+            icon={<RotateCw className="h-4 w-4" strokeWidth={1.7} />}
+            title={
+              <span>
+                新版本{" "}
+                <strong className="kl-font-mono">
+                  v{updateStatus.target ?? ""}
+                </strong>{" "}
+                已准备就绪，重启后即可完成安装
+                {isCaptureRunning ? "（请先停止实时字幕）" : ""}
+              </span>
+            }
+            isDismissable
+            dismissLabel="收起更新提示"
+            onDismiss={() => dismissUpdateBanner(bannerKey)}
+            endContent={
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button size="sm" variant="ghost" onClick={openUpdatePanel}>
+                  查看详情
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={updateBusyAction !== null}
+                  loading={updateBusyAction === "defer"}
+                  onClick={() => {
+                    void deferUpdate()
+                      .then(() =>
+                        onNotice?.("已推迟更新，可在「设置 → 系统与更新」随时重启安装"),
+                      )
+                      .catch((err) =>
+                        onNotice?.(null, `操作失败：${(err as Error).message}`),
+                      );
+                  }}
+                >
+                  稍后
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={isCaptureRunning || updateBusyAction !== null}
+                  loading={updateBusyAction === "restart"}
+                  title={
+                    isCaptureRunning
+                      ? "请先停止实时字幕后再重启更新"
+                      : "立即重启并安装更新"
+                  }
+                  onClick={() => {
+                    void restartUpdate().catch((err) =>
+                      onNotice?.(null, `重启更新失败：${(err as Error).message}`),
+                    );
+                  }}
+                >
+                  立即重启
+                </Button>
+              </div>
+            }
+          />
+        </div>
+      )}
+
       {/* Main Content Viewport */}
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {activeTab === "live" && liveView}
+        {activeTab === "media" && mediaView}
         {activeTab === "presets" && presetsView}
         {activeTab === "review" &&
           (reviewView ?? (

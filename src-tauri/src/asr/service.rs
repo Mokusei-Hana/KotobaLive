@@ -71,10 +71,16 @@ pub struct AsrManager {
     /// Serializes `start` / `stop` / `switch_provider` transitions so concurrent IPC calls
     /// never race across async model loading/WebSocket handshakes or leak sessions.
     lifecycle_lock: AsyncMutex<()>,
+    pub(crate) media_model: Arc<AsyncMutex<()>>,
     active_session: AsyncMutex<Option<ActiveAsrSession>>,
 }
 
 impl AsrManager {
+    pub(crate) fn realtime_busy(&self) -> bool {
+        self.lifecycle_lock.try_lock().is_err()
+            || self.active_session.try_lock().map_or(true, |s| s.is_some())
+    }
+
     pub fn new(
         models_dir: PathBuf,
         config: Arc<ConfigStore>,
@@ -100,6 +106,7 @@ impl AsrManager {
             glossary_version: AtomicU64::new(0),
             glossary_lock: AsyncMutex::new(()),
             lifecycle_lock: AsyncMutex::new(()),
+            media_model: Arc::new(AsyncMutex::new(())),
             active_session: AsyncMutex::new(None),
         })
     }
@@ -498,6 +505,8 @@ impl AsrManager {
         model_id_override: Option<String>,
         downstream_tx: Option<mpsc::Sender<AsrOutput>>,
     ) -> AppResult<()> {
+        // Holding lifecycle_lock signals the media scheduler to abort and unload.
+        let _exclusive = self.media_model.lock().await;
         self.stop_locked().await?;
 
         let session_started_at_ms = crate::db::now_unix_ms();
@@ -848,7 +857,7 @@ fn merge_running_backend_with_pref(
     }
 }
 
-fn resolve_effective_language(cfg: &AppConfig) -> String {
+pub(crate) fn resolve_effective_language(cfg: &AppConfig) -> String {
     let active_preset = cfg
         .scene_presets
         .iter()

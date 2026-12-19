@@ -330,8 +330,8 @@ export function HistoryTimelineList({
                   }`}
                 >
                   {/* Left rail: timestamp + audio replay */}
-                  <div className="flex w-[60px] shrink-0 flex-col items-end gap-1 pt-1">
-                    <time className="kl-tabular kl-font-mono text-[11px] leading-none text-[var(--text-muted)]">
+                  <div className="flex w-[64px] shrink-0 flex-col items-end gap-1.5 pt-0.5">
+                    <time className="kl-tabular kl-font-mono rounded-full border border-sky-500/20 bg-sky-500/[0.08] px-2 py-0.5 text-[10.5px] font-medium leading-none text-sky-700 dark:border-sky-400/25 dark:bg-sky-400/12 dark:text-sky-300">
                       {formatUtteranceTimestamp(
                         utterance.timestamp_ms,
                         sessionStartedAt,
@@ -399,7 +399,7 @@ export function HistoryTimelineList({
                     </div>
 
                     {utterance.translation && (
-                      <p className="mt-1 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                      <p className="mt-1.5 border-l-2 border-[var(--accent-border)] pl-2.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
                         <HighlightedText
                           text={utterance.translation}
                           query={highlightQuery}

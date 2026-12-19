@@ -21,7 +21,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  Badge,
   Button,
   Collapsible,
   IconButton,
@@ -178,6 +177,33 @@ function buildBridgeRect(
     width: Math.round(Math.min(popoverRect.width, bridgeWidth) * 10) / 10,
     height: Math.round((gapBottom - gapTop + 4) * 10) / 10,
   };
+}
+
+function getPosBadgeClass(pos: string): string {
+  if (pos.includes("動")) {
+    return "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/15 dark:text-sky-300";
+  }
+  if (pos.includes("名")) {
+    return "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-400/15 dark:text-emerald-300";
+  }
+  if (pos.includes("形容")) {
+    return "border-amber-500/25 bg-amber-500/12 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300";
+  }
+  return "border-violet-500/25 bg-violet-500/12 text-violet-700 dark:border-violet-400/30 dark:bg-violet-400/15 dark:text-violet-300";
+}
+
+function getDictTagClass(tag: string): string {
+  const lower = tag.toLowerCase();
+  if (lower.startsWith("v") || lower.includes("動")) {
+    return "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:border-sky-400/25 dark:bg-sky-400/14 dark:text-sky-300";
+  }
+  if (lower.startsWith("n") || lower.includes("名")) {
+    return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-400/14 dark:text-emerald-300";
+  }
+  if (lower.startsWith("adj") || lower.includes("形")) {
+    return "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-400/14 dark:text-amber-300";
+  }
+  return "border-indigo-500/25 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/25 dark:bg-indigo-400/14 dark:text-indigo-300";
 }
 
 export function WordLookupPopover({
@@ -924,14 +950,14 @@ export function WordLookupPopover({
       } rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] ${className}`}
     >
       {/* Header: lemma, reading, inflection note, POS micro-badge & close button */}
-      <div className="flex shrink-0 items-start justify-between gap-2.5 px-3.5 pb-2.5 pt-3">
+      <div className="flex shrink-0 items-start justify-between gap-2.5 bg-gradient-to-br from-violet-500/[0.06] via-sky-500/[0.04] to-transparent px-3.5 pb-2.5 pt-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <h3 className="kl-font-jp break-all text-[17px] font-semibold leading-snug tracking-[-0.01em] text-[var(--text-primary)]">
               {headword}
             </h3>
             {showReading && (
-              <span className="kl-font-jp text-[12.5px] font-normal text-[var(--text-secondary)]">
+              <span className="kl-font-jp text-[12.5px] font-medium text-sky-600 dark:text-sky-300">
                 {reading}
               </span>
             )}
@@ -949,12 +975,11 @@ export function WordLookupPopover({
                 </span>
               )}
               {token.pos && (
-                <Badge
-                  tone="neutral"
-                  className="!px-1.5 !py-[1px] !text-[10.5px] font-normal"
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-[1px] text-[10.5px] font-medium leading-tight ${getPosBadgeClass(token.pos)}`}
                 >
                   {token.pos}
-                </Badge>
+                </span>
               )}
             </div>
           )}
@@ -977,18 +1002,21 @@ export function WordLookupPopover({
           <Button
             size="sm"
             variant="secondary"
-            active={isSaved}
             loading={isSavingCurrent}
             disabled={isCurrentLookupPending}
             leftIcon={
               isSaved ? (
-                <BookmarkCheck className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <BookmarkCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-300" strokeWidth={1.7} />
               ) : (
-                <Bookmark className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Bookmark className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" strokeWidth={1.6} />
               )
             }
             onClick={() => void handleSaveVocab()}
-            className="flex-1 justify-center"
+            className={`flex-1 justify-center ${
+              isSaved
+                ? "!border-emerald-500/35 !bg-emerald-500/12 !text-emerald-700 hover:!bg-emerald-500/18 dark:!border-emerald-400/35 dark:!bg-emerald-400/15 dark:!text-emerald-300"
+                : "!border-amber-500/25 !bg-amber-500/[0.08] !text-amber-800 hover:!border-amber-500/40 hover:!bg-amber-500/[0.14] dark:!border-amber-400/25 dark:!bg-amber-400/10 dark:!text-amber-200 dark:hover:!bg-amber-400/18"
+            }`}
           >
             {isSaved ? "已收藏" : "收藏生词"}
           </Button>
@@ -996,16 +1024,19 @@ export function WordLookupPopover({
           <Button
             size="sm"
             variant="secondary"
-            active={aiOpen || aiStatus === "streaming"}
             leftIcon={
               aiStatus === "streaming" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-600 dark:text-violet-300" strokeWidth={1.6} />
               ) : (
-                <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <Sparkles className="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" strokeWidth={1.6} />
               )
             }
             onClick={handleToggleAiExplain}
-            className="flex-1 justify-center"
+            className={`flex-1 justify-center ${
+              aiOpen || aiStatus === "streaming"
+                ? "!border-violet-500/45 !bg-gradient-to-r !from-violet-500/20 !to-fuchsia-500/15 !text-violet-800 dark:!border-violet-400/45 dark:!from-violet-400/25 dark:!to-fuchsia-400/20 dark:!text-violet-200"
+                : "!border-violet-500/25 !bg-gradient-to-r !from-violet-500/[0.09] !to-sky-500/[0.08] !text-violet-700 hover:!border-violet-500/40 hover:!from-violet-500/[0.15] hover:!to-sky-500/[0.13] dark:!border-violet-400/25 dark:!from-violet-400/12 dark:!to-sky-400/10 dark:!text-violet-200"
+            }`}
           >
             AI 语境解析
           </Button>
@@ -1209,13 +1240,13 @@ export function WordLookupPopover({
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
                       <BookOpen
-                        className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
-                        strokeWidth={1.5}
+                        className="h-3 w-3 shrink-0 text-sky-600 dark:text-sky-400"
+                        strokeWidth={1.6}
                       />
                       <span className="truncate text-[11px] font-medium tracking-[0.01em] text-[var(--text-secondary)]">
                         {group.dictionaryTitle}
                       </span>
-                      <span className="kl-tabular text-[10.5px] text-[var(--text-muted)]">
+                      <span className="kl-tabular rounded-full bg-sky-500/10 px-1.5 py-[0.5px] text-[10px] font-medium text-sky-700 dark:bg-sky-400/15 dark:text-sky-300">
                         {group.entries.length}
                       </span>
                     </span>
@@ -1240,13 +1271,13 @@ export function WordLookupPopover({
                             className={entryIdx > 0 ? "pt-2.5 mt-2.5" : "pt-0.5"}
                           >
                             {(showEntryHead || entry.tags.length > 0) && (
-                              <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                              <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                                 {showEntryHead && (
-                                  <span className="kl-font-jp text-[12px] font-medium text-[var(--text-primary)]">
+                                  <span className="kl-font-jp text-[12.5px] font-semibold text-[var(--text-primary)]">
                                     {entry.expression}
                                     {entry.reading &&
                                       entry.reading !== entry.expression && (
-                                        <span className="ml-1 font-normal text-[var(--text-muted)]">
+                                        <span className="ml-1.5 text-[11.5px] font-normal text-sky-600 dark:text-sky-300">
                                           {entry.reading}
                                         </span>
                                       )}
@@ -1255,7 +1286,7 @@ export function WordLookupPopover({
                                 {entry.tags.slice(0, 4).map((tag, tagIdx) => (
                                   <span
                                     key={`${tag}-${tagIdx}`}
-                                    className="rounded-[5px] bg-[var(--bg-subtle)] px-1.5 py-[1px] text-[10px] leading-tight text-[var(--text-muted)]"
+                                    className={`rounded-full border px-1.5 py-[1px] text-[10px] font-medium leading-tight ${getDictTagClass(tag)}`}
                                   >
                                     {tag}
                                   </span>
@@ -1271,7 +1302,7 @@ export function WordLookupPopover({
                                     className="flex items-baseline gap-1.5 text-[12.5px] leading-[1.58] text-[var(--text-primary)]"
                                   >
                                     {entry.glosses.length > 1 && (
-                                      <span className="kl-tabular shrink-0 text-[11px] font-medium text-[var(--text-muted)]">
+                                      <span className="kl-tabular shrink-0 text-[11px] font-semibold text-indigo-500/80 dark:text-indigo-300/80">
                                         {glossIdx + 1}.
                                       </span>
                                     )}

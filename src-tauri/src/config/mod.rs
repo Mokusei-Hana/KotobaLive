@@ -674,8 +674,9 @@ pub enum ProxyMode {
     Custom,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct ModelDownloadNetworkConfig {
+    #[serde(rename = "mirror_mode")]
     pub model_mirror: ModelMirrorMode,
     pub custom_mirror_url: Option<String>,
     pub proxy_mode: ProxyMode,

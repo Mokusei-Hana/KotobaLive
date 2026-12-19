@@ -14,9 +14,9 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_STYLES: Record<ButtonVariant, string> = {
   primary:
-    "bg-[var(--accent-solid)] text-[var(--accent-on-solid)] border border-transparent hover:bg-[var(--accent-hover)] font-semibold",
+    "bg-[var(--accent-solid)] text-[var(--accent-on-solid)] border border-transparent hover:bg-[var(--accent-hover)] shadow-[0_2px_8px_-2px_color-mix(in_srgb,var(--accent-solid)_42%,transparent)] font-semibold",
   secondary:
-    "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] font-medium",
+    "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] font-medium",
   ghost:
     "bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] font-medium",
   danger:

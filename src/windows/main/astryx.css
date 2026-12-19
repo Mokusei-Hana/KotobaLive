@@ -1,0 +1,170 @@
+@import "@astryxdesign/theme-stone/fonts.css";
+@import "@astryxdesign/core/astryx.css";
+@import "@astryxdesign/theme-stone/theme.css";
+
+/* ==========================================================================
+   KotobaLive × Astryx Stone Theme Integration (Main Window Only)
+   Maps Stone's warm mineral surface contrast & Figtree/Montserrat typography
+   onto KotobaLive's existing tokens without altering layout or overlay transparency.
+   ========================================================================== */
+
+html:not(.overlay-window) {
+  --font-sans: "Figtree", "Inter", "Segoe UI Variable Text", "Microsoft YaHei UI",
+    "Yu Gothic UI", "Noto Sans JP", system-ui, sans-serif;
+  --font-heading: "Montserrat", "Figtree", "Microsoft YaHei UI", "Noto Sans JP",
+    system-ui, sans-serif;
+
+  /* Stone Light mineral palette */
+  --bg-window: #f0f0f7;
+  --bg-surface: #ffffff;
+  --bg-subtle: #e6e6ee;
+  --bg-elevated: #ffffff;
+
+  --border-subtle: #e2e2e8;
+  --border-strong: #c9c9d4;
+
+  --text-primary: #25252a;
+  --text-secondary: #5f5f64;
+  --text-muted: #84848c;
+
+  --shadow-window: 0 20px 48px -16px rgba(37, 37, 42, 0.14), 0 3px 10px rgba(37, 37, 42, 0.04);
+  --shadow-dock: 0 14px 32px -12px rgba(37, 37, 42, 0.15), 0 2px 6px rgba(37, 37, 42, 0.05);
+  --shadow-popover: 0 18px 40px -10px rgba(37, 37, 42, 0.18);
+}
+
+html:not(.overlay-window)[data-mode="dark"] {
+  /* Stone Dark mineral palette */
+  --bg-window: #101018;
+  --bg-surface: #1b1b21;
+  --bg-subtle: #2b2b33;
+  --bg-elevated: #25252a;
+
+  --border-subtle: rgba(240, 240, 249, 0.1);
+  --border-strong: rgba(240, 240, 249, 0.19);
+
+  --text-primary: #f0f0f9;
+  --text-secondary: #ababb3;
+  --text-muted: #777780;
+
+  --shadow-window: 0 24px 54px -14px rgba(0, 0, 0, 0.68);
+  --shadow-dock: 0 16px 36px -10px rgba(0, 0, 0, 0.62);
+  --shadow-popover: 0 20px 44px -10px rgba(0, 0, 0, 0.72);
+}
+
+[data-astryx-theme] {
+  --font-family-body: var(--font-sans);
+  --font-family-heading: var(--font-heading);
+  --font-family-code: var(--font-mono);
+  --color-accent: var(--accent-solid);
+}
+
+/* Clean Stone canvas with a subtle top-left accent wash (inspired by the Web preview) */
+.kl-main-ambient {
+  background-color: var(--bg-window);
+  background-image:
+    radial-gradient(680px 300px at 10% 0%, color-mix(in srgb, var(--accent-solid) 9%, transparent), transparent 68%),
+    radial-gradient(540px 260px at 92% 100%, color-mix(in srgb, var(--accent-solid) 6%, transparent), transparent 72%);
+}
+
+:root[data-mode="dark"] .kl-main-ambient {
+  background-image:
+    radial-gradient(720px 320px at 12% 0%, color-mix(in srgb, var(--accent-solid) 14%, transparent), transparent 68%),
+    radial-gradient(580px 260px at 90% 100%, color-mix(in srgb, var(--accent-solid) 10%, transparent), transparent 72%);
+}
+
+/* Stone crisp surface header */
+.kl-main-header {
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 1px 0 var(--border-subtle);
+}
+
+/* Astryx SegmentedControl compact desktop sizing & concentric border-radius */
+.kl-astryx-segmented {
+  font-size: 12px;
+  border-radius: 10px !important;
+  padding: 3px !important;
+}
+
+.kl-astryx-segmented .astryx-segmented-control-item {
+  border-radius: 7px !important;
+}
+
+.kl-astryx-segmented-pill {
+  border-radius: 9999px !important;
+  padding: 3px !important;
+}
+
+.kl-astryx-segmented-pill .astryx-segmented-control-item {
+  border-radius: 9999px !important;
+}
+
+/* Stone elevated floating control dock */
+.kl-astryx-dock {
+  --astryx-card-padding: 0px;
+  padding: 10px 14px !important;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow:
+    var(--shadow-dock),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+:root[data-mode="dark"] .kl-astryx-dock {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow:
+    var(--shadow-dock),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Stone refined EmptyState stage card */
+.kl-astryx-empty-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow:
+    0 18px 40px -22px rgba(37, 37, 42, 0.16),
+    0 2px 6px rgba(37, 37, 42, 0.04);
+}
+
+:root[data-mode="dark"] .kl-astryx-empty-card {
+  background: var(--bg-elevated);
+  box-shadow:
+    0 22px 44px -20px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Stone crisp subtitle cards */
+.kl-subtitle-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(37, 37, 42, 0.04);
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.kl-subtitle-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 20px -12px rgba(37, 37, 42, 0.14);
+}
+
+:root[data-mode="dark"] .kl-subtitle-card {
+  background: var(--bg-surface);
+  box-shadow: 0 2px 8px -4px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-mode="dark"] .kl-subtitle-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+/* Subtle top micro-bar surface inside LiveSessionView */
+.kl-microbar-surface {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: 0 1px 3px rgba(37, 37, 42, 0.04);
+}
+
+:root[data-mode="dark"] .kl-microbar-surface {
+  background: var(--bg-surface);
+}

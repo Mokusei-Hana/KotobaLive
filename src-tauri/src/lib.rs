@@ -3,17 +3,21 @@ pub mod audio;
 pub mod commands;
 pub mod config;
 pub mod db;
+mod diagnostics;
 pub mod dictionary;
 pub mod error;
 pub mod glossary;
+mod media;
 pub mod nlp;
 pub mod overlay;
 pub mod paths;
-mod releases;
 pub mod preview;
+mod releases;
+mod speed_test;
 pub mod storage;
 pub mod translate;
 pub mod tray;
+mod update;
 pub mod vocab;
 
 use std::path::Path;
@@ -184,15 +188,16 @@ impl TauriAsrEventSink {
                 Err(_) => "unknown".to_string(),
             });
         self.storage.set_live_session(Some(session_id.clone()));
-        self.storage.enqueue_begin_session_auto_glossary(NewSessionInput {
-            id: session_id.clone(),
-            title: source_label.clone(),
-            source_label,
-            source_mode,
-            asr_provider,
-            glossary_profile_id: None,
-            started_at,
-        });
+        self.storage
+            .enqueue_begin_session_auto_glossary(NewSessionInput {
+                id: session_id.clone(),
+                title: source_label.clone(),
+                source_label,
+                source_mode,
+                asr_provider,
+                glossary_profile_id: None,
+                started_at,
+            });
 
         *guard = Some(session_id.clone());
         drop(guard);
@@ -412,6 +417,14 @@ fn show_windows_warning_dialog(title: &str, message: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    match update::bootstrap() {
+        Ok(false) => (),
+        Ok(true) => return,
+        Err(err) => {
+            eprintln!("Update failed: {err}");
+            return;
+        }
+    }
     let mut context = tauri::generate_context!();
     let portable_paths = match paths::probe_portable_startup() {
         paths::PortableStartupProbe::Installed => None,
@@ -440,7 +453,7 @@ pub fn run() {
     };
 
     let app = match tauri::Builder::default()
-        .manage(releases::CudaDownload::default())
+        .manage(releases::ComponentDownload::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(overlay::handle_global_shortcut_event)
@@ -530,6 +543,7 @@ pub fn run() {
                 "KotobaLive backend initialized"
             );
 
+            app.manage(media::Service::new(&db)?);
             app.manage(AppState {
                 paths,
                 config,
@@ -551,6 +565,8 @@ pub fn run() {
                 apply_windows_window_icons(&main);
             }
 
+            update::init(app.handle())?;
+            media::component::init(app.handle());
             overlay.init_window_and_loop(app.handle().clone());
             if let Err(err) = tray::init_tray(app.handle()) {
                 tracing::warn!(error = %err, "Failed to initialize system tray icon");
@@ -608,6 +624,21 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            media::component::media_component_status,
+            media::component::media_component_action,
+            media::media_import,
+            media::media_capabilities,
+            media::media_audio_clip,
+            media::media_info,
+            media::media_open,
+            media::media_control,
+            media::media_viewport,
+            media::media_start,
+            media::media_jobs,
+            media::media_job_control,
+            media::media_subtitles,
+            media::media_subtitle_snapshot,
+            media::media_export,
             commands::app_ping,
             commands::config_get,
             commands::config_update,
@@ -650,9 +681,20 @@ pub fn run() {
             commands::audio_get_status,
             commands::preview_capture_window,
             commands::asr_list_local_models,
+            update::update_status,
+            update::update_check,
+            update::update_configure,
+            update::update_download,
+            update::update_defer,
+            update::update_discard,
+            update::update_restart,
             releases::component_status,
             releases::github_test,
+            speed_test::github_speed_test,
+            speed_test::asr_model_source_speed_test,
             releases::component_action,
+            diagnostics::export_logs,
+            diagnostics::open_issue,
             commands::asr_download_model,
             commands::asr_cancel_download,
             commands::asr_delete_model,
@@ -728,6 +770,9 @@ pub fn run() {
     };
 
     app.run(|app, event| {
+        if let tauri::RunEvent::Ready = event {
+            update::healthy(app);
+        }
         if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             if !tray::is_shutdown_completed() {
                 api.prevent_exit();

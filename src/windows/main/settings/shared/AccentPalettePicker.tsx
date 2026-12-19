@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Pipette, ShieldCheck } from "lucide-react";
+import { Check, Pipette } from "lucide-react";
 import {
-  Badge,
   OSHI_PRESETS,
   type ResolvedThemeMode,
   deriveAccentPalette,
@@ -50,7 +49,6 @@ export function AccentPalettePicker({
   );
 
   const isCustomActive = accentPreset === "custom";
-  const passesAa = palette.solidContrast >= 4.5 && palette.textContrast >= 4.5;
 
   const commitCustomHex = (raw: string) => {
     setHexDraft(raw);
@@ -188,23 +186,11 @@ export function AccentPalettePicker({
         </label>
       </div>
 
-      {/* Custom HEX Direct Entry + Live OKLCH WCAG AA Contrast Guardrail */}
+      {/* Custom HEX Direct Entry */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)]">
-            <ShieldCheck
-              className="h-3.5 w-3.5 text-[var(--accent-text)]"
-              strokeWidth={1.5}
-            />
-            <span>{palette.guardrailNote}</span>
-          </span>
-          <Badge tone={passesAa ? "live" : "warn"}>
-            实底 {palette.solidContrast.toFixed(1)}:1
-          </Badge>
-          <Badge tone={palette.textContrast >= 4.5 ? "accent" : "warn"}>
-            文字 {palette.textContrast.toFixed(1)}:1
-          </Badge>
-        </div>
+        <span className="text-xs text-[var(--text-secondary)]">
+          自定义色值
+        </span>
 
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-[var(--text-muted)]">HEX</span>

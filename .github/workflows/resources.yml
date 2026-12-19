@@ -1,0 +1,40 @@
+name: Publish ASR model or optional package
+on:
+  push:
+    tags: ["asr-*-v*", "pack-*-v*", "!pack-media-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the selected resource
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          [[ $tag =~ ^(asr|pack)-[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          catalog=scripts/optional-packs.json
+          if [[ $tag == asr-* ]]; then catalog=scripts/update-models.json; fi
+          jq -e --arg tag "$tag" '[.[] | select(.tag==$tag)] | select(length==1) | .[0]' "$catalog" > item.json
+          jq -e '.name | test("^[A-Za-z0-9][A-Za-z0-9._-]+$")' item.json
+          jq -er '.notes | strings | select(length>0)' item.json > notes.md
+          name=$(jq -r .name item.json)
+          [[ $tag == *-v"$(jq -r .version item.json)" && $name != SHA256SUMS.txt ]]
+          mkdir dist
+          curl --proto '=https' --fail --location --retry 3 -o "dist/$name" -- "$(jq -r .url item.json)"
+          cd dist
+          test "$(stat -c %s "$name")" = "$(jq -r .size ../item.json)"
+          sha256sum "$name" > SHA256SUMS.txt
+          test "$(cut -d ' ' -f1 SHA256SUMS.txt)" = "$(jq -r .sha256 ../item.json)"
+      - name: Publish immutable resource
+        env:
+          GH_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY_OWNER/KotobaLive-Resources" \
+            --target main --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes-file notes.md

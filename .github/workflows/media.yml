@@ -1,0 +1,92 @@
+name: Local media runtime
+on:
+  push:
+    branches: [beta]
+    paths: ["scripts/package-media.sh", "scripts/MEDIA-NOTICE.md", ".github/workflows/media.yml"]
+    tags: ["pack-media-v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build optional Windows runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 nasm 7zip
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            bash scripts/package-media.sh "${GITHUB_REF_NAME#pack-media-v}"
+          else
+            bash scripts/package-media.sh 0.0.0
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: media-runtime
+          path: media-dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-runtime
+      - name: Exercise probe, decode and libmpv ABI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          tar -xf (Get-Item *.tar.xz).FullName
+          ./ffmpeg.exe -v error -f lavfi -i sine=d=1 -c:a pcm_s16le test.mkv
+          ./ffprobe.exe -v error -show_streams test.mkv
+          ./ffmpeg.exe -v error -i test.mkv -ac 1 -ar 16000 -af aresample=async=1:first_pts=0 -f f32le test.raw
+          if ((Get-Item test.raw).Length -lt 63000) { throw "PCM decode failed" }
+          python -c "import ctypes, pathlib; mpv=ctypes.CDLL(str(pathlib.Path('libmpv-2.dll').resolve())); assert mpv.mpv_client_api_version() >> 16 == 2"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: smoke
+    runs-on: ubuntu-latest
+    concurrency: publish-media
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-runtime
+          path: media-dist
+      - name: Sign media manifest
+        working-directory: media-dist
+        env:
+          KOTOBA_UPDATE_PUBLIC_KEY: ${{ vars.KOTOBA_UPDATE_PUBLIC_KEY }}
+          KOTOBA_UPDATE_PRIVATE_KEY: ${{ secrets.KOTOBA_UPDATE_PRIVATE_KEY }}
+        run: node ../scripts/update-feed.mjs sign
+      - name: Publish version then advance the signed media feed
+        working-directory: media-dist
+        env:
+          GH_TOKEN: ${{ secrets.KOTOBA_RESOURCES_TOKEN }}
+          GH_REPO: ${{ github.repository_owner }}/KotobaLive-Resources
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release download "$GITHUB_REF_NAME" -p feed.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" *.tar.xz *-source.tar SHA256SUMS.txt feed.json --target main \
+              --prerelease --latest=false --title "KotobaLive Media ${GITHUB_REF_NAME#pack-media-v}" --notes-file ../scripts/MEDIA-NOTICE.md
+          fi
+          if gh release view updates-media >/dev/null 2>&1; then
+            gh release download updates-media -p feed.json -D previous
+            old=$(jq -r '.payload|fromjson|.version' previous/feed.json)
+            new=$(jq -r '.payload|fromjson|.version' feed.json)
+            printf '%s\n' "$old" "$new" | sort -V -C
+            gh release upload updates-media feed.json --clobber
+          else
+            gh release create updates-media feed.json --prerelease --latest=false \
+              --title "Local media update feed" --notes "Signed runtime metadata for KotobaLive."
+          fi

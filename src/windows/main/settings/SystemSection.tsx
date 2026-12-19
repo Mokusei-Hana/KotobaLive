@@ -1,3 +1,4 @@
+import { MediaComponentCard } from "./shared/MediaComponentCard";
 import { useCallback, useEffect, useState } from "react";
 import {
   Copy,
@@ -20,6 +21,7 @@ import {
   parseAppError,
 } from "@/lib/ipc";
 import { isTauriRuntime } from "../layout";
+import { UpdateSectionCard } from "./UpdateSectionCard";
 import { DEFAULT_SHORTCUTS, formatMb } from "./types";
 
 export interface SystemSectionProps {
@@ -27,6 +29,7 @@ export interface SystemSectionProps {
   config: AppConfig;
   appDataDir?: string;
   isPortable?: boolean;
+  isCaptureRunning?: boolean;
   onPatchConfig: (patch: ConfigPatch) => Promise<AppConfig>;
   onUpdateShortcuts: (
     shortcuts: ShortcutSettings,
@@ -226,6 +229,7 @@ export function SystemSection({
   config,
   appDataDir,
   isPortable,
+  isCaptureRunning = false,
   onPatchConfig,
   onUpdateShortcuts,
   onReopenOnboarding,
@@ -249,6 +253,18 @@ export function SystemSection({
   );
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  const exportLogs = async () => {
+    setExporting(true);
+    try {
+      if (await ipc.exportLogs()) onNotice("日志已导出，请检查隐私信息后再分享");
+    } catch (err) {
+      onNotice(null, parseAppError(err).message);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   useEffect(() => {
     setMaxMbDraft(config.storage.audio_cache_max_mb);
@@ -559,6 +575,34 @@ export function SystemSection({
 
   return (
     <div className="flex flex-col gap-5">
+      {/* In-App Software Updates */}
+      <UpdateSectionCard
+        githubNetwork={config.github}
+        isCaptureRunning={isCaptureRunning}
+        onNotice={onNotice}
+        onSaveGithubNetwork={async (github) => {
+          await onPatchConfig({ github });
+        }}
+      />
+
+      <MediaComponentCard github={config.github} onPatchConfig={onPatchConfig} onNotice={onNotice} />
+
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
+        <div className="min-w-0 flex-1 basis-64">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">日志与问题反馈</h2>
+          <p className="mt-1 text-xs leading-5 text-[var(--text-muted)]">
+            导出最近 3 份应用日志。提交 Issue 会打开 GitHub 草稿，日志不会自动上传。
+            公开分享前，请检查文件路径、设备名和其他个人信息。
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" loading={exporting} onClick={() => void exportLogs()}>导出日志</Button>
+          <Button size="sm" variant="ghost" onClick={() => void ipc.openIssue().catch((err) => onNotice(null, parseAppError(err).message))}>
+            提交 Issue ↗
+          </Button>
+        </div>
+      </section>
+
       {/* Window & System Tray Behavior */}
       <section className="rounded-[var(--radius-panel)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="border-b border-[var(--border-subtle)] px-4 py-3">

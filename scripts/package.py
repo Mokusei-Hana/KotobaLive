@@ -41,11 +41,12 @@ elif argv[1] == "app":
         folder = portable.stem + "/"
         archive.write(release / "kotobalive.exe", folder + "KotobaLive.exe")
         archive.writestr(folder + "portable", "")
+        archive.write(src / "windows/Uninstall.ps1", folder + "Uninstall.ps1")
         for file in [root / "LICENSE", root / "README.md", root / "README_ZH.md",
                      src / "resources/BUILTIN_DICT_LICENSE.md", *(src / "vc-runtime").glob("*.dll")]:
             archive.write(file, folder + file.name)
     with (out / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as sums:
-        for file in (setup, portable, cuda):
+        for file in (setup, portable):
             sums.write(f"{digest(file)}  {file.name}\n")
 elif argv[1] != "pin":
     raise SystemExit("Usage: package.py cuda|pin|app")

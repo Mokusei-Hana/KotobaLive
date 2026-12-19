@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { Card as AstryxCard } from "@astryxdesign/core/Card";
+import { Divider as AstryxDivider } from "@astryxdesign/core/Divider";
 import {
   AlertTriangle,
   AppWindow,
@@ -82,6 +84,8 @@ function AudioLevelMicroBar({ running }: { running: boolean }) {
     : 0;
   const peakPct = running ? Math.min(100, Math.round(level.peak * 100)) : 0;
 
+  const barWeights = [0.55, 0.88, 1, 0.78, 0.52];
+
   return (
     <div
       aria-label={running ? "声音输入音量" : "声音输入待机"}
@@ -92,22 +96,32 @@ function AudioLevelMicroBar({ running }: { running: boolean }) {
             : "监听中，暂未检测到声音"
           : "开始字幕后显示实时声音电平"
       }
-      className="relative h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-[var(--bg-subtle)]"
+      className="flex h-5 w-7 shrink-0 items-center justify-center gap-[2.5px] px-0.5"
     >
-      <div
-        className={`h-full rounded-full transition-[width,opacity] duration-[60ms] ${
-          running
-            ? "bg-[var(--accent-solid)] opacity-100"
-            : "bg-[var(--border-strong)] opacity-35"
-        }`}
-        style={{ width: running ? `${Math.max(4, rmsPct)}%` : "100%" }}
-      />
-      {running && peakPct > 0 && (
-        <div
-          className="absolute top-0 h-full w-0.5 bg-[var(--text-primary)] opacity-55"
-          style={{ left: `${Math.min(98, peakPct)}%` }}
-        />
-      )}
+      {barWeights.map((weight, idx) => {
+        const barPct = running
+          ? Math.max(
+              18,
+              Math.min(
+                100,
+                Math.round(
+                  rmsPct * weight + (idx === 2 ? peakPct * 0.2 : 0),
+                ),
+              ),
+            )
+          : 22;
+        return (
+          <span
+            key={idx}
+            className={`w-[3px] rounded-full transition-[height,opacity] duration-[70ms] ${
+              running
+                ? "bg-[var(--accent-solid)] opacity-90"
+                : "bg-[var(--border-strong)] opacity-45"
+            }`}
+            style={{ height: `${barPct}%` }}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -235,7 +249,9 @@ export function LiveControlDock({
         )}
 
         {/* Single-row primary consumer control dock */}
-        <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-window)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2.5 shadow-[var(--shadow-dock)] lg:flex-nowrap">
+        <AstryxCard
+          className="kl-astryx-dock flex flex-wrap items-center gap-2.5 !rounded-[16px] lg:flex-nowrap"
+        >
           {/* 1. Sound source selector + target slot (pre-spaced 18px icon slot for Stage 4) + 48px level bar */}
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <SegmentedTabs<AudioSourceKind>
@@ -249,22 +265,32 @@ export function LiveControlDock({
                 {
                   value: "process_loopback",
                   label: "指定软件",
-                  icon: <AppWindow className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                  icon: (
+                    <AppWindow
+                      className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400"
+                      strokeWidth={1.7}
+                    />
+                  ),
                 },
                 {
                   value: "system_device",
                   label: "电脑声音",
                   icon: (
                     <MonitorSpeaker
-                      className="h-3.5 w-3.5"
-                      strokeWidth={1.5}
+                      className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400"
+                      strokeWidth={1.7}
                     />
                   ),
                 },
                 {
                   value: "microphone",
                   label: "麦克风",
-                  icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.5} />,
+                  icon: (
+                    <Mic
+                      className="h-3.5 w-3.5 text-rose-500 dark:text-rose-400"
+                      strokeWidth={1.7}
+                    />
+                  ),
                 },
               ]}
             />
@@ -319,9 +345,10 @@ export function LiveControlDock({
             <AudioLevelMicroBar running={isRunning} />
           </div>
 
-          <span
-            aria-hidden="true"
-            className="hidden h-5 w-px shrink-0 bg-[var(--border-subtle)] lg:inline-block"
+          <AstryxDivider
+            orientation="vertical"
+            variant="subtle"
+            className="hidden !h-5 shrink-0 lg:block"
           />
 
           {/* 2. Prominent Subtitle Translation Mode (Original / Bilingual / Translated) */}
@@ -372,7 +399,7 @@ export function LiveControlDock({
               </Button>
             )}
           </div>
-        </div>
+        </AstryxCard>
       </div>
     </div>
   );

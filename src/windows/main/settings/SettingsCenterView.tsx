@@ -22,27 +22,27 @@ const SECTION_ITEMS: readonly SegmentedTabItem<SettingsSectionId>[] = [
   {
     value: "appearance",
     label: "外观与悬浮窗",
-    icon: <Palette className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <Palette className="h-3.5 w-3.5 text-pink-500 dark:text-pink-400" strokeWidth={1.7} />,
   },
   {
     value: "asr",
     label: "语音识别",
-    icon: <AudioLines className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <AudioLines className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.7} />,
   },
   {
     value: "translation",
     label: "翻译与 AI 解析",
-    icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <Languages className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.7} />,
   },
   {
     value: "dictionaries",
     label: "离线词典",
-    icon: <BookOpen className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    icon: <BookOpen className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />,
   },
   {
     value: "system",
-    label: "快捷键与存储",
-    icon: <Keyboard className="h-3.5 w-3.5" strokeWidth={1.5} />,
+    label: "系统与更新",
+    icon: <Keyboard className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />,
   },
 ];
 
@@ -51,7 +51,7 @@ const SECTION_HINTS: Record<SettingsSectionId, string> = {
   asr: "本地多后端 Whisper 模型库与云端流式识别配置",
   translation: "全局共享服务商端点池、双角色模型与高级 Prompt 模板",
   dictionaries: "内置词典与 Yomitan 离线词典导入及查询排序",
-  system: "全局快捷键录制、临时音频配额管理与首次引导",
+  system: "软件内更新、全局快捷键录制、临时音频配额与首次引导",
 };
 
 export function SettingsCenterView({
@@ -59,6 +59,7 @@ export function SettingsCenterView({
   resolvedThemeMode,
   appDataDir,
   isPortable,
+  isCaptureRunning = false,
   initialSection = "appearance",
   onPatchConfig,
   onSetTheme,
@@ -142,6 +143,7 @@ export function SettingsCenterView({
               config={config}
               appDataDir={appDataDir}
               isPortable={isPortable}
+              isCaptureRunning={isCaptureRunning}
               onPatchConfig={onPatchConfig}
               onUpdateShortcuts={onUpdateShortcuts}
               onReopenOnboarding={onReopenOnboarding}

@@ -66,13 +66,13 @@ export function PresetsCenterView({
             {
               value: "scene_presets",
               label: "场景预设",
-              icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              icon: <Sparkles className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" strokeWidth={1.7} />,
               badge: config.scene_presets.length,
             },
             {
               value: "glossary",
               label: "自定义术语库",
-              icon: <BookMarked className="h-3.5 w-3.5" strokeWidth={1.5} />,
+              icon: <BookMarked className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.7} />,
               badge: profiles.length,
             },
           ]}
